@@ -8,12 +8,15 @@ services:
   warning:
     build:
       context: ./warning-system
+      args:
+        APP_BASE_PATH: ${APP_BASE_PATH:-}
       additional_contexts:
         integration: ./warning-integration
         theme: ./frontend/src
       dockerfile_inline: |
         FROM node:24-bookworm-slim AS build
         WORKDIR /app
+        ARG APP_BASE_PATH=
         COPY package*.json ./
         RUN npm ci
         COPY tsconfig.json vite.config.ts index.html ./

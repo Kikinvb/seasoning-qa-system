@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import io
+import os
 import re
 from datetime import date
 from functools import lru_cache
@@ -11,7 +12,7 @@ import jieba
 from psycopg.types.json import Jsonb
 
 FORMATS = {".pdf", ".docx", ".xlsx", ".csv"}
-SEED_FILE = Path("/seed/食品安全知识库_知识条目.csv")
+SEED_FILE = Path(os.getenv("SEED_FILE", "/seed/食品安全知识库_知识条目.csv"))
 STANDARD = re.compile(r"\bGB\s*(?:/\s*T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－]\s*\d{4})?", re.I)
 CLAUSE = re.compile(r"第[零一二三四五六七八九十百千0-9]+条")
 

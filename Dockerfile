@@ -1,9 +1,10 @@
 FROM node:22-slim AS frontend
+ARG APP_BASE_PATH=
 WORKDIR /build
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
-RUN npm run build
+RUN npm run build -- --base=${APP_BASE_PATH}/
 
 FROM python:3.12-slim
 WORKDIR /app

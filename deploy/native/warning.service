@@ -1,0 +1,26 @@
+[Unit]
+Description=Seasoning warning service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=seasoning
+Group=seasoning
+WorkingDirectory=/opt/seasoning-qa/warning
+EnvironmentFile=/etc/seasoning/warning.env
+EnvironmentFile=/etc/seasoning/model.env
+Environment=PATH=/opt/node-v24.22.3-linux-x64/bin:/usr/bin:/bin
+ExecStart=/opt/node-v24.22.3-linux-x64/bin/node --import tsx server/index.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/seasoning /var/cache/seasoning
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

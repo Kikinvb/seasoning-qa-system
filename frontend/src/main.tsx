@@ -8,6 +8,7 @@ import type {Root, PhrasingContent} from 'mdast'
 import './theme.css'
 import './style.css'
 import Help from './Help'
+import {apiUrl} from './urls'
 
 const logo = new URL('./logo.svg', import.meta.url).href
 
@@ -53,7 +54,7 @@ function remarkCitations(count: number) {
 const statuses: Record<string, string> = {pending: '等待导入', processing: '解析与索引中', ok: '已就绪', failed: '导入失败'}
 
 async function request(path: string, init?: RequestInit) {
-  const response = await fetch('/api' + path, init)
+  const response = await fetch(apiUrl(path), init)
   if (response.status === 401 && !path.startsWith('/auth/')) {location.reload(); throw new Error('登录已失效，请重新登录。')}
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
@@ -334,7 +335,7 @@ function App({user}: {user: User}) {
         })}
       </nav>}
       <div className={adminPages.has(page) ? 'unified-content unified-admin' : 'unified-content'}>
-      {page === 'warning' || warningTabs.has(page) ? <iframe className="warning-frame" title={pageTitles[page]} src={'/api/warning-ui/?view=' + (page === 'warning' ? 'dashboard' : page)}/> : page === 'chat' ? <div className="chat-layout">
+      {page === 'warning' || warningTabs.has(page) ? <iframe className="warning-frame" title={pageTitles[page]} src={apiUrl('/warning-ui/?view=') + (page === 'warning' ? 'dashboard' : page)}/> : page === 'chat' ? <div className="chat-layout">
         <aside className={chatSidebarOpen ? 'chat-sidebar' : 'chat-sidebar chat-sidebar-collapsed'} aria-label="会话侧栏" style={{width: chatSidebarOpen ? chatSidebarWidth : undefined}}>
           <div className="chat-sidebar-actions">
             {chatSidebarOpen && <button className="new-chat-button" disabled={busy} onClick={() => void openChat()}>
@@ -425,7 +426,7 @@ function App({user}: {user: User}) {
         <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
         <div className="task-summary">{Object.entries(statuses).map(([key,label]) => <button key={key} className={taskStatus === key ? 'selected' : ''} onClick={() => setTaskStatus(taskStatus === key ? '' : key)}><strong>{sources.filter(s => s.parse_status === key).length}</strong><span>{label}</span></button>)}</div>
         <div className="library-toolbar"><h2>任务记录</h2><select className="library-category" aria-label="筛选任务状态" value={taskStatus} onChange={e => setTaskStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(statuses).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></div>
-        {sources.filter(s => !taskStatus || s.parse_status === taskStatus).map(source => <article className="source task-row" key={source.id}><div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p><small>{source.documents} 份文档 · {source.chunks} 条切片</small>{source.parse_error && <p className="task-error">{source.parse_error}</p>}</div><div className="actions"><a href={'/api/sources/'+source.id+'/file'}>原文件</a>{source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>重试导入</button>}</div></article>)}
+        {sources.filter(s => !taskStatus || s.parse_status === taskStatus).map(source => <article className="source task-row" key={source.id}><div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p><small>{source.documents} 份文档 · {source.chunks} 条切片</small>{source.parse_error && <p className="task-error">{source.parse_error}</p>}</div><div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>{source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>重试导入</button>}</div></article>)}
         {!sources.some(s => !taskStatus || s.parse_status === taskStatus) && <div className="library-empty">暂无匹配的导入任务</div>}
       </section> : <section className="library">
         <h1>知识库维护</h1><p>上传、更新和发布资料，维护知识库的有效版本。</p>
@@ -473,7 +474,7 @@ function App({user}: {user: User}) {
           <div><strong>{source.filename}</strong><p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p><p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>{source.parse_error && <p>{source.parse_error}</p>}</div>
           <div className="actions">
             <button onClick={() => {setDetailId(source.id); setEditing(undefined)}}>详情与版本</button>
-            <a href={'/api/sources/' + source.id + '/file'}>原文件</a>
+            <a href={apiUrl('/sources/') + source.id + '/file'}>原文件</a>
             {managing && source.source_type !== 'foodmate' && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={async e => {const file=e.target.files?.[0]; e.target.value=''; if (!file) return; const form=new FormData(); form.append('file',file); setUploading(true); try {await changeSource('/sources/'+source.id+'/replacement',{method:'POST',body:form})} finally {setUploading(false)}}}/></label>}
             {managing && <button onClick={() => {setEditing({...source}); setDetailId(undefined)}}>编辑与发布</button>}
             {managing && source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/' + source.id + '/retry', {method: 'POST'})}>重试</button>}
@@ -496,7 +497,7 @@ function App({user}: {user: User}) {
       <div className="excerpt">{citation.content}</div>
       {citation.file_uri && /^https?:\/\//i.test(citation.file_uri)
         ? <a href={citation.file_uri} target="_blank" rel="noreferrer">打开来源网页 ↗</a>
-        : <a href={'/api/sources/' + citation.source_id + '/file'}>下载原文件 ↓</a>}
+        : <a href={apiUrl('/sources/') + citation.source_id + '/file'}>下载原文件 ↓</a>}
     </aside>}
   </div>
 }
@@ -626,7 +627,7 @@ function Entry() {
   const [error, setError] = useState('')
   useEffect(() => {void (async () => {
     try {const state = await api<{setup_required:boolean}>('/auth/state'); setSetup(state.setup_required)
-      if (!state.setup_required) {const response = await fetch('/api/auth/me'); if (response.ok) setUser(await response.json()); else if (response.status !== 401) throw new Error('无法获取登录状态')}
+      if (!state.setup_required) {const response = await fetch(apiUrl('/auth/me')); if (response.ok) setUser(await response.json()); else if (response.status !== 401) throw new Error('无法获取登录状态')}
     } catch(e) {setError((e as Error).message)} finally {setLoading(false)}
   })()}, [])
   if (loading) return <div className="login">正在加载…</div>

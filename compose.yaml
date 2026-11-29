@@ -14,7 +14,10 @@ services:
       timeout: 3s
       retries: 20
   app:
-    build: .
+    build:
+      context: .
+      args:
+        APP_BASE_PATH: ${APP_BASE_PATH:-}
     env_file: .env
     environment:
       DATABASE_URL: postgresql://kb:kb_local@postgres:5432/food_kb

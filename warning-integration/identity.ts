@@ -4,7 +4,7 @@ import type { Express } from 'express';
 import { one, run, transaction, now, type DB } from './db.js';
 
 export function installIdentity(app: Express, db: DB) {
-  const secret = readFileSync('/run/secrets/warning_integration', 'utf8').trim();
+  const secret = readFileSync(process.env.WARNING_SECRET_FILE || '/run/secrets/warning_integration', 'utf8').trim();
   if (secret.length < 32) throw new Error('Missing warning integration secret');
   db.exec(`CREATE TABLE IF NOT EXISTS unified_users (
     account_id TEXT PRIMARY KEY,

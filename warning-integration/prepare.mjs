@@ -1,4 +1,8 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+
+const basePath = (process.env.APP_BASE_PATH || '').replace(/\/+$/, '');
+if (basePath && !/^(\/[A-Za-z0-9_-]+)+$/.test(basePath))
+  throw new Error('Invalid APP_BASE_PATH');
 
 // Keep the upstream checkout intact. Fail the build if its integration points change.
 function edit(path, replacements) {
@@ -112,3 +116,21 @@ edit('src/styles.css', [
     '  border: 1px solid var(--border-strong);\n  border-radius: var(--radius-control);'],
   ['  color: #31513e;\n  font-size: 12px;', '  color: var(--text);\n  font-size: 12px;'],
 ]);
+
+// Build the embedded UI under the same public prefix as the QA application.
+if (basePath) {
+  function prefixRequests(directory) {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = directory + '/' + entry.name;
+      if (entry.isDirectory()) prefixRequests(path);
+      else if (/\.tsx?$/.test(entry.name)) {
+        let source = readFileSync(path, 'utf8');
+        for (const quote of ["'", '"', '`'])
+          source = source.replaceAll(quote + '/api', quote + basePath + '/api');
+        writeFileSync(path, source);
+      }
+    }
+  }
+  prefixRequests('src');
+  edit('vite.config.ts', [["base: '/api/warning-ui/'", `base: '${basePath}/api/warning-ui/'`]]);
+}

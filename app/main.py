@@ -26,6 +26,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .ingest import FORMATS, SEED_FILE, index_source, queue_source
 from .search import retrieve
+from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
 from .warning import router as warning_router
 
 ROOT = Path(__file__).resolve().parent
@@ -93,7 +94,7 @@ async def lifespan(app):
 
 app = FastAPI(title="调味品安全风险监测预警及问答系统", lifespan=lifespan)
 app.include_router(warning_router)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 
 @app.middleware("http")
@@ -105,7 +106,7 @@ async def protect_local_api(request: Request, call_next):
             return JSONResponse({"detail": "请从本机助手页面发起操作。"}, status_code=403)
     if request.url.path.startswith("/api/") and request.url.path not in {"/api/auth/login", "/api/auth/setup", "/api/auth/state"}:
         with db() as conn:
-            user = conn.execute("SELECT u.id,u.username,u.role FROM login_session s JOIN app_user u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active", (token_hash(request.cookies.get("session", "")),)).fetchone()
+            user = conn.execute("SELECT u.id,u.username,u.role FROM login_session s JOIN app_user u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active", (token_hash(request.cookies.get(SESSION_COOKIE_NAME, "")),)).fetchone()
             if not user:
                 return JSONResponse({"detail": "请先登录。"}, status_code=401)
             request.state.user = user
@@ -201,7 +202,7 @@ def login(value: Credentials):
         conn.execute("DELETE FROM login_session WHERE expires_at<=now()")
         conn.execute("INSERT INTO login_session(token_hash,user_id) VALUES (%s,%s)", (token_hash(token), user["id"]))
     response = JSONResponse({"ok": True})
-    response.set_cookie("session", token, httponly=True, samesite="strict", max_age=43200)
+    response.set_cookie(SESSION_COOKIE_NAME, token, path=COOKIE_PATH, secure=COOKIE_SECURE, httponly=True, samesite="strict", max_age=43200)
     return response
 
 @app.get("/api/auth/me")
@@ -211,9 +212,9 @@ def me(request: Request):
 @app.post("/api/auth/logout")
 def logout(request: Request):
     with db() as conn:
-        conn.execute("DELETE FROM login_session WHERE token_hash=%s", (token_hash(request.cookies.get("session", "")),))
+        conn.execute("DELETE FROM login_session WHERE token_hash=%s", (token_hash(request.cookies.get(SESSION_COOKIE_NAME, "")),))
     response = JSONResponse({"ok": True})
-    response.delete_cookie("session")
+    response.delete_cookie(SESSION_COOKIE_NAME, path=COOKIE_PATH, secure=COOKIE_SECURE, httponly=True, samesite="strict")
     return response
 
 class PasswordChange(BaseModel):
@@ -229,7 +230,7 @@ def change_password(value: PasswordChange, request: Request):
         conn.execute("UPDATE app_user SET password_hash=%s WHERE id=%s", (hash_password(value.password), user["id"]))
         conn.execute("DELETE FROM login_session WHERE user_id=%s", (user["id"],))
     response = JSONResponse({"ok": True})
-    response.delete_cookie("session")
+    response.delete_cookie(SESSION_COOKIE_NAME, path=COOKIE_PATH, secure=COOKIE_SECURE, httponly=True, samesite="strict")
     return response
 
 class AccountUpdate(BaseModel):

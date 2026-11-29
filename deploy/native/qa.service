@@ -1,0 +1,24 @@
+[Unit]
+Description=Seasoning QA service
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=seasoning
+Group=seasoning
+WorkingDirectory=/opt/seasoning-qa/qa
+EnvironmentFile=/etc/seasoning/qa.env
+EnvironmentFile=/etc/seasoning/model.env
+ExecStart=/opt/seasoning-qa/venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/seasoning /var/cache/seasoning
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

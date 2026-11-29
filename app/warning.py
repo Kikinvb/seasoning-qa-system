@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import os
 import re
 import time
 from pathlib import Path
@@ -8,8 +9,8 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 
 router = APIRouter()
-SECRET = Path("/run/secrets/warning_integration")
-WARNING_URL = "http://warning:3000"
+SECRET = Path(os.getenv("WARNING_SECRET_FILE", "/run/secrets/warning_integration"))
+WARNING_URL = os.getenv("WARNING_URL", "http://warning:3000")
 PUBLIC_API = {
     "GET": re.compile(r"me|alerts(?:/[0-9]+)?"),
     "POST": re.compile(r"alerts/[0-9]+/read|notifications/claim"),
