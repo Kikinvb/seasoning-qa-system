@@ -1,6 +1,25 @@
 # 独立资料采集工具
 
-从公开网站下载公告和附件，整理成便于查阅的文件。所有内容都在 data_collection 内，**不连接问答系统、数据库或知识库**。
+从公开网站下载公告和附件，整理成便于查阅的文件。采集命令默认只写入 data_collection。采集结果可通过下文的批量接口导入问答知识库。
+
+## 对接问答知识库
+
+把完整的 `output/records.csv` 通过 `PUT /api/sources/collections/{collection_key}` 以 multipart 的 `file` 字段提交。使用已有管理员登录会话。首次提交时用 `collection_name` 登记中文资料名，可加 `category` 字段，默认为「业务资料」。`collection_key` 使用稳定的内部标识，如 `cq-inspections`。
+
+- CSV 使用 UTF-8。必填列为 `doc_id`（采集工具现有的 `record_id` 也可）、`doc_title`、`content`、`source_url`。同一个 `doc_id` 可有多个条款或段落。
+- 可选列为 `doc_number`、`doc_type`、`subcategory`、`section`、`position`、`scope`、`published_at`、`effective_at`、`version`、`status`、`review_reason`。日期用 `YYYY-MM-DD`。没有规范文件类型和时效依据的记录按参考信息处理。填写了 `review_reason` 的片段不参与问答检索。
+- 接口按内容去重，采集时间变化不会产生新批次。新内容更新该资料集的待审核草稿；已有发布版继续用于问答，直到管理员在知识库维护发布替代版。草稿正在解析时返回 HTTP 409，等待后可重试。
+- 知识库统一将快照保存为 `中文资料名_YYYYMMDD_第NN版.csv`。日期使用保存时的北京时间，版号随同一资料集的内容更新递增。相同内容的重复提交保留现有版号。采集工具仍可提交 `records.csv`，由服务生成名称。
+- 用 `GET /api/sources/collections/{collection_key}` 查看解析和发布状态。若本轮采集只产出了部分数据，先保留当前完整快照；审核时按整批核对，发布后新快照会接替旧版。
+
+知识库中的资料包也以 UTF-8 CSV 下载。每行保留文档标识、条款、原文位置和来源链接。
+
+以下例子使用通过项目登录接口获得的管理员会话 Cookie 文件：
+
+```powershell
+curl.exe --fail --cookie session.cookies.txt --request PUT --form "file=@output/records.csv" --form "collection_name=重庆食品抽检公告" http://127.0.0.1:8000/api/sources/collections/cq-inspections
+curl.exe --fail --cookie session.cookies.txt http://127.0.0.1:8000/api/sources/collections/cq-inspections
+```
 
 ## 当前工作结论
 

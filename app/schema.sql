@@ -71,6 +71,10 @@ CREATE TABLE IF NOT EXISTS kb_chunk (
 CREATE INDEX IF NOT EXISTS kb_document_source_idx ON kb_document(source_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_document_idx ON kb_chunk(document_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_keywords_idx ON kb_chunk USING gin(keywords);
+ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS review_reason text;
+UPDATE kb_chunk SET review_reason='表格单元格无法可靠分离，需对照原表核对。'
+WHERE review_reason IS NULL
+  AND content ~* '(?:[≥≤]|[<>]=)[[:space:]]*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB[[:space:]]*[0-9])';
 
 CREATE TABLE IF NOT EXISTS chat_session (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -91,6 +95,12 @@ ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS category text NOT NULL DEFAULT '�
 ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
 ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS publication text NOT NULL DEFAULT 'published' CHECK (publication IN ('draft','published','disabled'));
 ALTER TABLE kb_source ALTER COLUMN publication SET DEFAULT 'draft';
+ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS archived_at timestamptz;
+ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS collection_key text;
+ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS collection_name text;
+ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS collection_revision integer;
+CREATE INDEX IF NOT EXISTS kb_collection_latest_idx ON kb_source(collection_key, created_at DESC)
+    WHERE collection_key IS NOT NULL;
 
 ALTER TABLE kb_source ADD COLUMN IF NOT EXISTS replaces_id uuid REFERENCES kb_source ON DELETE RESTRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS kb_source_single_replacement ON kb_source(replaces_id) WHERE replaces_id IS NOT NULL;
@@ -104,6 +114,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     status_code integer NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_log_time_idx ON audit_log(created_at DESC);
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS upload_request_id text;
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS upload_detail text;
+CREATE INDEX IF NOT EXISTS audit_log_upload_idx ON audit_log(id DESC) WHERE upload_request_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS qa_model_prompt (
     id integer PRIMARY KEY CHECK (id = 1),

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -9,12 +10,12 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Thread
-from urllib.parse import quote
-from uuid import UUID
+from urllib.parse import quote, unquote
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,16 +25,30 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .ingest import FORMATS, SEED_FILE, index_source, queue_source
-from .search import retrieve
+from .ingest import FORMATS, SEED_FILE, index_source, knowledge_filename, normalize_collection_snapshot, queue_source, refresh_seed
+from .search import implementation_evidence, implementation_standard, requires_standard_evidence, retrieve
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
 from .warning import router as warning_router
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT.parent / "frontend" / "dist"
 LIMIT = 25 * 1024 * 1024
+COLLECTION_KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 log = logging.getLogger(__name__)
 active_sessions = set()
+QUERY_DATE = re.compile(
+    r"(?:截至|截止到?|查阅日期)[：:\s]*(?:(\d{4})\s*(?:[-/]|年)\s*)?"
+    r"(\d{1,2})\s*(?:[-/]|月)\s*(\d{1,2})日?(?!\d)"
+)
+EVIDENCE_RULE = ("标准类结论须引用直接支持结论的适用条款或标准元数据。"
+                 "依据不足时明确说明本次未检索到可核实的依据，不得据此推断该标准没有规定。"
+                 "按用户指定的查询日期判断；已公开但尚未实施的版本不得用于当日的适用性判断。")
+NO_STANDARD_EVIDENCE = "本次未找到可引用的条款或标准信息，无法确认这项要求。"
+
+
+def has_valid_standard_citations(answer, count):
+    numbers = re.findall(r"\[([1-9][0-9]{0,2})\]", answer)
+    return bool(numbers) and all(int(number) <= count for number in numbers)
 
 SYSTEM = """你是通用问答助手，擅长调味品食品安全。直接回答用户的问题。
 简单问题直接给结论。较长的回答用短段落和必要的 Markdown 小标题或列表组织，
@@ -50,12 +65,18 @@ SYSTEM = """你是通用问答助手，擅长调味品食品安全。直接回�
 
 
 def run_worker(pool, stop):
+    if SEED_FILE.is_file():
+        try:
+            with pool.connection() as conn:
+                refresh_seed(conn, SEED_FILE.read_bytes())
+        except Exception:
+            log.exception("Could not update the indexed seed documents")
     while not stop.is_set():
         try:
             with pool.connection() as conn:
                 source = conn.execute(
                     """UPDATE kb_source SET parse_status='processing'
-                       WHERE id=(SELECT id FROM kb_source WHERE parse_status='pending'
+                       WHERE id=(SELECT id FROM kb_source WHERE parse_status='pending' AND archived_at IS NULL
                        ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
                        RETURNING id, filename, original_bytes, source_type"""
                 ).fetchone()
@@ -110,7 +131,11 @@ async def protect_local_api(request: Request, call_next):
             if not user:
                 return JSONResponse({"detail": "请先登录。"}, status_code=401)
             request.state.user = user
-            if request.url.path.startswith(("/api/users", "/api/audit", "/api/admin/model")) and user["role"] != "admin":
+            if (
+                request.url.path.startswith(("/api/users", "/api/audit", "/api/admin/model", "/api/sources/collections/"))
+                or request.url.path in {"/api/sources/documents", "/api/sources/upload-attempts"}
+                or (request.url.path == "/api/sources" and "archived" in request.query_params)
+            ) and user["role"] != "admin":
                 return JSONResponse({"detail": "需要管理员权限。"}, status_code=403)
             if request.url.path.startswith("/api/sources") and request.method != "GET" and user["role"] != "admin":
                 return JSONResponse({"detail": "需要知识库维护权限。"}, status_code=403)
@@ -124,6 +149,15 @@ async def protect_local_api(request: Request, call_next):
 @app.middleware("http")
 async def audit_operations(request: Request, call_next):
     path = request.url.path
+    collection_import = request.method == "PUT" and path.startswith("/api/sources/collections/")
+    upload_attempt = collection_import or (request.method == "POST" and (
+        path == "/api/sources" or re.fullmatch(r"/api/sources/[^/]+/replacement", path)
+    ))
+    if upload_attempt:
+        supplied_id = request.headers.get("x-upload-request-id", "")
+        request.state.upload_request_id = supplied_id if re.fullmatch(r"[a-f0-9]{32}", supplied_id) else uuid4().hex
+        supplied_name = unquote(request.headers.get("x-upload-filename", "")[:4000])
+        request.state.audit_target = Path(supplied_name.replace("\\", "/")).name.replace("\x00", "")[:255] or "未收到文件名"
     model_prompt = request.method == "PUT" and path in {"/api/admin/model", "/api/warning/admin/config"}
     tracked = model_prompt or (request.method in {"POST", "PUT", "PATCH", "DELETE"} and (path.startswith(("/api/sources", "/api/users")) or path == "/api/auth/password"))
     target = ""
@@ -136,19 +170,39 @@ async def audit_operations(request: Request, call_next):
                 row = conn.execute(f"SELECT {column} AS name FROM {table} WHERE id::text=%s", (target,)).fetchone()
                 if row:
                     target = row["name"] + " (" + target + ")"
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        if not upload_attempt:
+            raise
+        log.exception("Upload request %s failed", request.state.upload_request_id)
+        request.state.upload_detail = "服务端处理上传失败，请按请求编号查看应用日志。"
+        response = JSONResponse({"detail": request.state.upload_detail}, status_code=500)
     user = getattr(request.state, "user", None)
     if tracked and user:
         labels = {"sources": "上传资料", "users": "创建账号", "seed": "导入首批资料", "retry": "重试导入", "replacement": "上传新版本", "active": "启停账号", "password": "修改本人密码"}
         last = path.rsplit("/", 1)[-1]
         action = labels.get(last, "编辑资料与发布" if path.startswith("/api/sources") else "调整角色或密码")
+        if collection_import:
+            action = "导入采集快照"
         if model_prompt:
             action, target = ("保存问答提示词", "问答") if path == "/api/admin/model" else ("保存预警配置", "预警")
         if request.method == "DELETE":
             action = "删除资料"
         try:
+            request_id = request.state.upload_request_id if upload_attempt else None
+            detail = getattr(request.state, "upload_detail", None)
+            if upload_attempt and response.status_code >= 400 and detail is None:
+                detail = ("未收到可读取的文件，或上传请求格式无效。" if response.status_code in {400, 422}
+                          else f"上传请求失败（HTTP {response.status_code}）。")
+            if upload_attempt and detail:
+                log.warning("Upload %s from %s returned HTTP %s: %s", request_id, user["username"], response.status_code, detail)
             with db() as conn:
-                conn.execute("INSERT INTO audit_log(username,action,target,status_code) VALUES (%s,%s,%s,%s)", (user["username"], action, getattr(request.state, "audit_target", target)[:500], response.status_code))
+                conn.execute(
+                    """INSERT INTO audit_log(username,action,target,status_code,upload_request_id,upload_detail)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (user["username"], action, getattr(request.state, "audit_target", target)[:500], response.status_code, request_id, detail),
+                )
         except Exception:
             log.exception("Failed to write operation audit log")
     return response
@@ -347,14 +401,54 @@ async def test_qa_model():
     return {"ok": True}
 
 @app.get("/api/sources")
-def sources():
+def sources(archived: bool = False):
     with db() as conn:
         return conn.execute(
             """SELECT s.id, s.filename, s.source_type, s.parse_status, s.parse_error, s.category, s.description, s.publication, s.replaces_id, s.created_at,
                       (SELECT count(*) FROM kb_document d WHERE d.source_id=s.id) AS documents,
-                      (SELECT count(*) FROM kb_chunk c JOIN kb_document d ON d.id=c.document_id
-                       WHERE d.source_id=s.id) AS chunks
-               FROM kb_source s ORDER BY s.created_at DESC"""
+                      s.collection_key, s.archived_at, chunk_counts.chunks, chunk_counts.review_chunks
+               FROM kb_source s
+               CROSS JOIN LATERAL (
+                   SELECT count(*) AS chunks, count(*) FILTER (WHERE c.review_reason IS NOT NULL) AS review_chunks
+                   FROM kb_chunk c JOIN kb_document d ON d.id=c.document_id WHERE d.source_id=s.id
+               ) chunk_counts
+               WHERE (s.archived_at IS NOT NULL)=%s
+               ORDER BY s.created_at DESC, s.filename""", (archived,)
+        ).fetchall()
+
+
+@app.get("/api/sources/documents")
+def document_catalog():
+    with db() as conn:
+        return conn.execute(
+            """SELECT d.id, d.title, d.standard_no, d.file_uri, d.source_id,
+                      COALESCE(NULLIF(d.category,''), s.category) AS category,
+                      CASE WHEN d.category LIKE '%国家标准%' THEN '国家标准'
+                           WHEN d.category LIKE '%行业标准%' THEN '行业标准'
+                           WHEN d.category LIKE '%地方标准%' THEN '地方标准'
+                           WHEN d.category LIKE '%企业标准%' THEN '企业标准'
+                           ELSE s.category END AS category_group,
+                      s.filename, s.publication,
+                      (SELECT count(*) FROM kb_chunk c WHERE c.document_id=d.id AND c.review_reason IS NOT NULL) AS review_chunks
+               FROM kb_document d JOIN kb_source s ON s.id=d.source_id
+               WHERE s.parse_status='ok' AND s.archived_at IS NULL
+                 AND (d.authority_level='标准' OR (d.external_doc_id IS NULL AND
+                      (d.standard_no IS NOT NULL OR s.category IN ('国家标准','行业标准','地方标准','企业标准'))))
+                 AND NOT (s.source_type='foodmate' AND EXISTS (
+                     SELECT 1 FROM kb_document split JOIN kb_source split_source ON split_source.id=split.source_id
+                     WHERE split.external_doc_id='classified:' || d.external_doc_id
+                       AND split_source.parse_status='ok' AND split_source.archived_at IS NULL
+                 ))
+               ORDER BY COALESCE(d.standard_no,d.title), d.id"""
+        ).fetchall()
+
+
+@app.get("/api/sources/upload-attempts")
+def upload_attempts():
+    with db() as conn:
+        return conn.execute(
+            """SELECT id, created_at, target, status_code, upload_request_id, upload_detail
+               FROM audit_log WHERE upload_request_id IS NOT NULL ORDER BY id DESC LIMIT 100"""
         ).fetchall()
 
 
@@ -372,6 +466,8 @@ def edit_source(source_id: UUID, value: SourceMetadata):
         item = conn.execute("SELECT * FROM kb_source WHERE id=%s FOR UPDATE", (source_id,)).fetchone()
         if not item:
             raise HTTPException(404, "资料不存在。")
+        if item["archived_at"]:
+            raise HTTPException(409, "归档资料只能查阅原件。")
         if value.publication == "published" and item["parse_status"] != "ok":
             raise HTTPException(409, "解析成功后才能发布。")
         if value.publication == "published":
@@ -380,27 +476,34 @@ def edit_source(source_id: UUID, value: SourceMetadata):
                 raise HTTPException(409, "已有更新版本发布，不能重新发布旧版。")
             if item["replaces_id"]:
                 conn.execute("WITH RECURSIVE ancestors AS (SELECT id,replaces_id FROM kb_source WHERE id=%s UNION ALL SELECT s.id,s.replaces_id FROM kb_source s JOIN ancestors a ON s.id=a.replaces_id) UPDATE kb_source SET publication='disabled' WHERE id IN (SELECT id FROM ancestors)", (item["replaces_id"],))
+            if item["collection_key"]:
+                conn.execute(
+                    """UPDATE kb_source SET archived_at=now()
+                       WHERE collection_key=%s AND publication='disabled' AND archived_at IS NULL""",
+                    (item["collection_key"],),
+                )
         conn.execute("UPDATE kb_source SET category=%s,description=%s,publication=%s WHERE id=%s", (value.category.strip() or "未分类", value.description, value.publication, source_id))
     return {"ok": True}
 
 @app.post("/api/sources/{source_id}/replacement")
-def replace_source(source_id: UUID, file: UploadFile = File(...)):
+def replace_source(source_id: UUID, request: Request, file: UploadFile = File(...)):
     filename = Path((file.filename or "").replace("\\", "/")).name
+    request.state.audit_target = filename
     data = file.file.read(LIMIT + 1)
     if Path(filename).suffix.lower() not in FORMATS or not data or len(data) > LIMIT:
-        raise HTTPException(400, "文件格式不支持或超过 25 MB。")
+        raise upload_error(request, 400, "支持 PDF、XLSX、DOCX 和 CSV，文件应为 1 字节至 25 MB。")
     with db() as conn, conn.transaction():
         conn.execute("LOCK TABLE kb_source IN EXCLUSIVE MODE")
         old = conn.execute("SELECT * FROM kb_source WHERE id=%s", (source_id,)).fetchone()
         if not old:
-            raise HTTPException(404, "原资料不存在。")
-        if old["source_type"] == "foodmate":
-            raise HTTPException(400, "首批混合资料包不支持整体版本替换，请独立上传更新文件。")
+            raise upload_error(request, 404, "原资料不存在。")
+        if old["archived_at"] or old["source_type"] in {"foodmate", "managed_bundle", "collection"}:
+            raise upload_error(request, 400, "该资料请通过原导入方式更新。")
         if conn.execute("SELECT 1 FROM kb_source WHERE replaces_id=%s", (source_id,)).fetchone():
-            raise HTTPException(409, "该资料已有后续版本，请在最新版本上继续更新。")
+            raise upload_error(request, 409, "该资料已有后续版本，请在最新版本上继续更新。")
         new_id, duplicate = queue_source(conn, filename, data)
         if duplicate:
-            raise HTTPException(409, "相同文件已存在。")
+            raise upload_error(request, 409, "相同文件已存在。")
         conn.execute("UPDATE kb_source SET replaces_id=%s,category=%s,description=%s WHERE id=%s", (source_id, old["category"], old["description"], new_id))
     return {"id": new_id}
 
@@ -411,9 +514,86 @@ def seed(request: Request):
     if not SEED_FILE.is_file():
         raise HTTPException(404, "未找到工作区中的种子 CSV。")
     with db() as conn:
-        source_id, duplicate = queue_source(conn, SEED_FILE.name, SEED_FILE.read_bytes(), "foodmate")
+        existing = conn.execute("SELECT id FROM kb_source WHERE source_type='foodmate' ORDER BY created_at LIMIT 1").fetchone()
+        source_id, duplicate = (existing["id"], True) if existing else queue_source(conn, SEED_FILE.name, SEED_FILE.read_bytes(), "foodmate")
     request.state.audit_target = f"{filename} ({source_id})"
     return {"id": source_id, "duplicate": duplicate}
+
+
+def upload_error(request, status_code, detail):
+    request.state.upload_detail = detail
+    return HTTPException(status_code, detail)
+
+
+@app.get("/api/sources/collections/{collection_key}")
+def collection_status(collection_key: str):
+    with db() as conn:
+        return conn.execute(
+            """SELECT id, filename, publication, parse_status, parse_error, content_hash, collection_name, collection_revision
+               FROM kb_source WHERE collection_key=%s AND archived_at IS NULL
+               ORDER BY created_at DESC, id""", (collection_key,)
+        ).fetchall()
+
+
+@app.put("/api/sources/collections/{collection_key}")
+def import_collection(collection_key: str, request: Request, file: UploadFile = File(...),
+                      category: str = Form(default="业务资料", max_length=100),
+                      collection_name: str | None = Form(default=None, max_length=60)):
+    if not COLLECTION_KEY.fullmatch(collection_key):
+        raise upload_error(request, 400, "资料集标识仅支持 1 至 64 位小写字母、数字、连字符和下划线。")
+    filename = Path((file.filename or "").replace("\\", "/")).name
+    request.state.audit_target = f"{collection_key} · {filename}"
+    data = file.file.read(LIMIT + 1)
+    if not filename.lower().endswith(".csv") or not data or len(data) > LIMIT:
+        raise upload_error(request, 400, "采集快照须为 UTF-8 CSV，文件大小为 1 字节至 25 MB。")
+    try:
+        data = normalize_collection_snapshot(data)
+    except ValueError as exc:
+        raise upload_error(request, 400, str(exc)) from exc
+    digest = hashlib.sha256(data).hexdigest()
+    snapshot_date = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    submitted_name = (collection_name or "").strip()
+    with db() as conn, conn.transaction():
+        conn.execute("LOCK TABLE kb_source IN EXCLUSIVE MODE")
+        latest = conn.execute(
+            """SELECT id, publication, parse_status, collection_name, collection_revision, archived_at FROM kb_source
+               WHERE collection_key=%s ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
+            (collection_key,),
+        ).fetchone()
+        saved_name = latest["collection_name"] if latest else None
+        if saved_name and submitted_name and saved_name != submitted_name:
+            raise upload_error(request, 409, "该资料集已登记中文名称，请沿用原名称。")
+        name = saved_name or submitted_name
+        if not re.search(r"[\u3400-\u9fff]", name) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith("."):
+            raise upload_error(request, 400, "首次提交需填写中文资料集名称，名称不能含文件名保留字符。")
+        duplicate = conn.execute(
+            "SELECT id, collection_key, archived_at FROM kb_source WHERE content_hash=%s", (digest,)
+        ).fetchone()
+        if duplicate:
+            if duplicate["collection_key"] != collection_key or duplicate["archived_at"]:
+                raise upload_error(request, 409, "快照内容与其他资料集或已归档版本重复。")
+            return {"id": duplicate["id"], "duplicate": True}
+        revision = (latest["collection_revision"] or 0) + 1 if latest else 1
+        filename = knowledge_filename(name, snapshot_date, revision)
+        label = category.strip() or "业务资料"
+        if latest and latest["publication"] == "draft" and not latest["archived_at"]:
+            if latest["parse_status"] == "processing":
+                raise upload_error(request, 409, "草稿正在解析，请稍后重试。")
+            source_id = latest["id"]
+            conn.execute(
+                """UPDATE kb_source SET original_bytes=%s, content_hash=%s, filename=%s, category=%s,
+                          collection_name=%s, collection_revision=%s, parse_status='pending', parse_error=NULL WHERE id=%s""",
+                (data, digest, filename, label, name, revision, source_id),
+            )
+        else:
+            source_id, _ = queue_source(conn, filename, data, "collection")
+            previous = latest["id"] if latest else None
+            conn.execute(
+                """UPDATE kb_source SET collection_key=%s, category=%s, replaces_id=%s, collection_name=%s, collection_revision=%s,
+                          description='采集工具导入的完整快照，审核后可发布。' WHERE id=%s""",
+                (collection_key, label, previous, name, revision, source_id),
+            )
+    return {"id": source_id, "duplicate": False}
 
 
 @app.post("/api/sources")
@@ -421,12 +601,12 @@ def upload(request: Request, file: UploadFile = File(...)):
     filename = Path((file.filename or "").replace("\\", "/")).name
     request.state.audit_target = filename
     if Path(filename).suffix.lower() not in FORMATS:
-        raise HTTPException(400, "支持 PDF、XLSX、DOCX 和 CSV。")
+        raise upload_error(request, 400, "支持 PDF、XLSX、DOCX 和 CSV。")
     data = file.file.read(LIMIT + 1)
     if not data or len(data) > LIMIT:
-        raise HTTPException(400, "文件应为 1 字节至 25 MB。")
+        raise upload_error(request, 400, "文件应为 1 字节至 25 MB。")
     if filename.lower().endswith(".csv") and SEED_FILE.is_file() and data == SEED_FILE.read_bytes():
-        raise HTTPException(400, "请在文件列表查看首批资料，或使用「导入首批资料」保留法规元数据。")
+        raise upload_error(request, 400, "请在文件列表查看首批资料，或使用「导入首批资料」保留法规元数据。")
     with db() as conn:
         source_id, duplicate = queue_source(conn, filename, data)
     request.state.audit_target = f"{filename} ({source_id})"
@@ -437,10 +617,12 @@ def upload(request: Request, file: UploadFile = File(...)):
 def retry(source_id: UUID):
     with db() as conn:
         if not conn.execute(
-            "UPDATE kb_source SET parse_status='pending', parse_error=NULL WHERE id=%s AND parse_status='failed'",
+            """UPDATE kb_source SET parse_status='pending', parse_error=NULL WHERE id=%s AND archived_at IS NULL AND (
+                   parse_status='failed' OR (parse_status='ok' AND source_type='upload'
+                   AND lower(filename) ~ '[.](pdf|docx)$'))""",
             (source_id,),
         ).rowcount:
-            raise HTTPException(409, "只有导入失败的文件可以重试。")
+            raise HTTPException(409, "仅支持重试失败任务，或重新解析已就绪的 PDF、DOCX。")
     return {"ok": True}
 
 
@@ -451,7 +633,7 @@ def delete(source_id: UUID):
         if conn.execute("SELECT 1 FROM kb_source WHERE replaces_id=%s", (source_id,)).fetchone():
             raise HTTPException(409, "该文件有后续版本，需保留版本记录，请使用停用。")
         if not conn.execute(
-            "DELETE FROM kb_source WHERE id=%s AND parse_status <> 'processing'", (source_id,)
+            "DELETE FROM kb_source WHERE id=%s AND parse_status <> 'processing' AND archived_at IS NULL", (source_id,)
         ).rowcount:
             raise HTTPException(409, "文件不存在或正在导入。")
     return {"ok": True}
@@ -463,7 +645,8 @@ def original(source_id: UUID):
         item = conn.execute("SELECT filename, original_bytes FROM kb_source WHERE id=%s", (source_id,)).fetchone()
     if not item:
         raise HTTPException(404, "文件不存在。")
-    return Response(item["original_bytes"], media_type="application/octet-stream",
+    media_type = "text/csv; charset=utf-8" if item["filename"].lower().endswith(".csv") else "application/octet-stream"
+    return Response(item["original_bytes"], media_type=media_type,
                     headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(item["filename"], safe="")})
 
 
@@ -539,6 +722,22 @@ def search(session_id, question, as_of, historical):
         return jsonable_encoder(results), previous_questions
 
 
+def answer_implementation(standard, as_of):
+    with db() as conn:
+        evidence = implementation_evidence(conn, standard, as_of)
+    if evidence is None:
+        return "本次未检索到可核实的标准发布日期和实施日期。", []
+    standard_no = evidence["standard_no"]
+    effective = evidence["effective_date"]
+    if as_of < effective:
+        answer = f"截至 {as_of}，{standard_no} 尚未实施。实施日期为 {effective}。[1]"
+    elif evidence["status"] == "已废止/失效":
+        answer = f"{standard_no} 于 {effective} 实施。资料标为已废止或失效，缺少废止日期，无法确认 {as_of} 当日的效力。[1]"
+    else:
+        answer = f"截至 {as_of}，{standard_no} 已实施。实施日期为 {effective}。[1]"
+    return answer, jsonable_encoder([evidence])
+
+
 def save_turn(session_id, question, answer, citations):
     with db() as conn, conn.transaction():
         conn.execute("UPDATE chat_session SET title=CASE WHEN title='新对话' THEN %s ELSE title END,updated_at=now() WHERE id=%s", (question[:24], session_id))
@@ -555,20 +754,20 @@ def event(kind, value):
 @app.post("/api/chats/{session_id}/ask")
 async def ask(session_id: UUID, request: Question):
     question = request.question.strip()
+    check_citations = requires_standard_evidence(question)
     key, base_url, model = model_config()
     if not question:
         raise HTTPException(400, "请输入问题。")
-    if not key:
-        raise HTTPException(503, "问答模型密钥尚未配置，请联系管理员。")
     if session_id in active_sessions:
         raise HTTPException(409, "当前会话正在回答。")
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     as_of = request.as_of or today
     if request.as_of is None:
-        match = re.search(r"(?:截至|查阅日期[：:]?)\s*(\d{4}-\d{2}-\d{2})", question)
+        match = QUERY_DATE.search(question)
         if match:
             try:
-                as_of = date.fromisoformat(match[1])
+                year, month, day = match.groups()
+                as_of = date(int(year) if year else today.year, int(month), int(day))
             except ValueError:
                 raise HTTPException(400, "请输入有效的查阅日期。")
 
@@ -578,7 +777,24 @@ async def ask(session_id: UUID, request: Question):
             return
         active_sessions.add(session_id)
         try:
+            standard = implementation_standard(question)
+            if standard:
+                answer, citations = await asyncio.to_thread(answer_implementation, standard, as_of)
+                await asyncio.to_thread(save_turn, session_id, question, answer, citations)
+                if citations:
+                    yield event("citations", citations)
+                yield event("text", answer)
+                yield event("done", True)
+                return
             citations, prior = await asyncio.to_thread(search, session_id, question, as_of, as_of < today)
+            if not citations and check_citations:
+                answer = NO_STANDARD_EVIDENCE
+                await asyncio.to_thread(save_turn, session_id, question, answer, [])
+                yield event("text", answer)
+                yield event("done", True)
+                return
+            if not key:
+                raise HTTPException(503, "问答模型密钥尚未配置，请联系管理员。")
             evidence = [
                 {**{key: item[key] for key in ("title", "standard_no", "position", "status", "version_label",
                                                "scope_text", "effective_date", "authority_level")},
@@ -586,7 +802,7 @@ async def ask(session_id: UUID, request: Question):
                 for index, item in enumerate(citations, 1)
             ]
             messages = [
-                {"role": "system", "content": qa_prompt()["content"]},
+                {"role": "system", "content": qa_prompt()["content"] + "\n" + EVIDENCE_RULE},
                 {"role": "user", "content": json.dumps(
                     {"question": question, "prior_question": prior, "as_of": str(as_of), "evidence": evidence},
                     ensure_ascii=False,
@@ -597,7 +813,7 @@ async def ask(session_id: UUID, request: Question):
                        "stream": True, "max_tokens": 1800, "thinking": {"type": "disabled"}}
             chunks = []
             complete = False
-            if citations:
+            if citations and not check_citations:
                 yield event("citations", citations)
             async with httpx.AsyncClient(timeout=90) as client:
                 async with client.stream("POST", url, json=payload, headers={"Authorization": f"Bearer {key}"}) as response:
@@ -613,11 +829,19 @@ async def ask(session_id: UUID, request: Question):
                         token = choices[0].get("delta", {}).get("content") if choices else None
                         if token:
                             chunks.append(token)
-                            yield event("text", token)
+                            if not check_citations:
+                                yield event("text", token)
             if not complete or not chunks:
                 yield event("error", "模型回答不完整，请重试。")
                 return
-            await asyncio.to_thread(save_turn, session_id, question, "".join(chunks), citations)
+            answer = "".join(chunks)
+            if check_citations:
+                if not has_valid_standard_citations(answer, len(citations)):
+                    answer, citations = NO_STANDARD_EVIDENCE, []
+                if citations:
+                    yield event("citations", citations)
+                yield event("text", answer)
+            await asyncio.to_thread(save_turn, session_id, question, answer, citations)
             yield event("done", True)
         except HTTPException as exc:
             yield event("error", exc.detail)

@@ -13,7 +13,9 @@ import {apiUrl} from './urls'
 const logo = new URL('./logo.svg', import.meta.url).href
 
 type Chat = {id: string; title: string; updated_at?: string}
-type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; parse_status: string; parse_error: string | null; documents: number; chunks: number}
+type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
+type LibraryDocument = {id: string; title: string; standard_no: string | null; file_uri: string | null; source_id: string; category: string; category_group: string; filename: string; publication: string; review_chunks: number}
+type UploadAttempt = {id?: number; created_at: string; target: string; status_code: number | null; upload_request_id: string; upload_detail: string | null}
 type Citation = {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; effective_date: string | null; heading_path: string | null; scope_text: string | null}
 type Message = {role: 'user' | 'assistant'; content: string; citations: Citation[]}
 type StreamEvent = {type: 'text' | 'error'; value: string} | {type: 'citations'; value: Citation[]} | {type: 'done'; value: true}
@@ -52,20 +54,46 @@ function remarkCitations(count: number) {
   }
 }
 const statuses: Record<string, string> = {pending: '等待导入', processing: '解析与索引中', ok: '已就绪', failed: '导入失败'}
+const publicationLabels: Record<string, string> = {draft: '草稿', published: '已发布', disabled: '已停用'}
+const librarySearchKey = (value: string) => value.toLowerCase().replace(/\s+/g, '').replace(/[—–－]/g, '-')
+const canReparse = (source: Source) => source.parse_status === 'ok' && source.source_type === 'upload' && /\.(pdf|docx)$/i.test(source.filename)
 
-async function request(path: string, init?: RequestInit) {
-  const response = await fetch(apiUrl(path), init)
-  if (response.status === 401 && !path.startsWith('/auth/')) {location.reload(); throw new Error('登录已失效，请重新登录。')}
+function readLocalUploads(key: string): UploadAttempt[] {
+  try {
+    const records: unknown = JSON.parse(localStorage.getItem(key) ?? '[]')
+    return Array.isArray(records) ? records : []
+  } catch {
+    return []
+  }
+}
+
+type UploadFailureHandler = (detail: string, status: number | null) => void
+
+async function request(path: string, init?: RequestInit, onUploadFailure?: UploadFailureHandler) {
+  const response = await fetch(apiUrl(path), init).catch(cause => {
+    if (!onUploadFailure) throw cause
+    const detail = '浏览器未收到服务响应。请查看导入任务或按请求编号核对日志。'
+    onUploadFailure(detail, null)
+    throw new Error(detail)
+  })
+  if (response.status === 401 && !path.startsWith('/auth/')) {
+    const detail = '登录已失效，请重新登录。'
+    onUploadFailure?.(detail, response.status)
+    location.reload()
+    throw new Error(detail)
+  }
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
-    const message = error.detail ?? error.error
-    throw new Error(typeof message === 'string' ? message : '请求失败（' + response.status + '）')
+    const reason = error.detail ?? error.error
+    const detail = typeof reason === 'string' ? reason : '请求失败（HTTP ' + response.status + '）'
+    onUploadFailure?.(detail, response.status)
+    throw new Error(detail)
   }
   return response
 }
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await request(path, init)).json()
+async function api<T>(path: string, init?: RequestInit, onUploadFailure?: UploadFailureHandler): Promise<T> {
+  return (await request(path, init, onUploadFailure)).json()
 }
 
 function json(method: string, value: unknown): RequestInit {
@@ -73,7 +101,8 @@ function json(method: string, value: unknown): RequestInit {
 }
 
 type User = {id: string; username: string; role: string; active?: boolean}
-const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','文献资料','业务资料']
+const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','标准资料包','文献资料','业务资料']
+const standardCategories = ['国家标准', '行业标准', '地方标准', '企业标准']
 const roles: Record<string, string> = {user: '用户', admin: '管理员'}
 
 function ResourceModal({label, onClose, children}: {label: string; onClose: () => void; children: ReactNode}) {
@@ -161,14 +190,27 @@ function App({user}: {user: User}) {
   const [detailId, setDetailId] = useState<string>()
   const [editing, setEditing] = useState<Source>()
   const [sources, setSources] = useState<Source[]>([])
+  const [libraryView, setLibraryView] = useState<'files' | 'documents'>('files')
+  const [documents, setDocuments] = useState<LibraryDocument[]>([])
+  const [attempts, setAttempts] = useState<UploadAttempt[]>([])
+  const uploadHistoryKey = 'qa-upload-failures:' + user.id
+  const [localAttempts, setLocalAttempts] = useState(() => readLocalUploads(uploadHistoryKey))
   const filteredSources = sources.filter(source => source.filename.toLowerCase().includes(filter.trim().toLowerCase()) && (!categoryFilter || source.category === categoryFilter))
+  const documentFilter = librarySearchKey(filter)
+  const filteredDocuments = documents.filter(item => (!categoryFilter || item.category_group === categoryFilter) &&
+    librarySearchKey([item.standard_no, item.title, item.category].filter(Boolean).join(' ')).includes(documentFilter))
+  const confirmedAttempts = new Set(attempts.map(attempt => attempt.upload_request_id))
+  const failedUploads = [
+    ...attempts.filter(attempt => (attempt.status_code ?? 0) >= 400),
+    ...localAttempts.filter(attempt => !confirmedAttempts.has(attempt.upload_request_id)),
+  ].sort((left, right) => right.created_at.localeCompare(left.created_at))
   const detail = sources.find(s => s.id === detailId)
   const [model, setModel] = useState<{model: string; configured: boolean}>()
   const [citation, setCitation] = useState<Citation>()
   const [uploading, setUploading] = useState(false)
   const end = useRef<HTMLDivElement>(null)
   const selection = useRef(0)
-  const seed = sources.find(source => source.source_type === 'foodmate')
+  const seed = sources.some(source => ['foodmate', 'managed_bundle'].includes(source.source_type))
 
   const showError = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
   const refreshChats = async () => setChats(await api<Chat[]>('/chats'))
@@ -180,10 +222,29 @@ function App({user}: {user: User}) {
   }, [])
   useEffect(() => {
     if (page !== 'maintenance' && page !== 'tasks') return
-    void refreshSources().catch(showError)
-    const timer = window.setInterval(() => void refreshSources().catch(showError), 2000)
+    const refreshLibrary = () => {
+      void refreshSources().catch(showError)
+      if (page === 'maintenance' && libraryView === 'documents') {
+        void api<LibraryDocument[]>('/sources/documents').then(setDocuments).catch(showError)
+      }
+      if (page === 'tasks') {
+        void api<UploadAttempt[]>('/sources/upload-attempts').then(value => {
+          setAttempts(value)
+          const ids = new Set(value.map(attempt => attempt.upload_request_id))
+          setLocalAttempts(previous => previous.some(attempt => ids.has(attempt.upload_request_id))
+            ? previous.filter(attempt => !ids.has(attempt.upload_request_id))
+            : previous)
+        }).catch(showError)
+      }
+    }
+    refreshLibrary()
+    const timer = window.setInterval(refreshLibrary, 2000)
     return () => window.clearInterval(timer)
-  }, [page])
+  }, [page, libraryView])
+
+  useEffect(() => {
+    try {localStorage.setItem(uploadHistoryKey, JSON.stringify(localAttempts))} catch {}
+  }, [uploadHistoryKey, localAttempts])
   useEffect(() => {end.current?.scrollIntoView({block: 'end'})}, [messages])
 
   async function openChat(id?: string) {
@@ -267,11 +328,11 @@ function App({user}: {user: User}) {
     finally {setBusy(false)}
   }
 
-  async function changeSource(path: string, init: RequestInit) {
+  async function changeSource(path: string, init: RequestInit, onUploadFailure?: UploadFailureHandler) {
     setError('')
     setNotice('')
     try {
-      const result = await api<{duplicate?: boolean}>(path, init)
+      const result = await api<{duplicate?: boolean}>(path, init, onUploadFailure)
       if (path === '/sources/seed') setNotice(result.duplicate ? '首批资料已在文件列表中。' : '已提交首批资料导入。')
       else if (result.duplicate) setNotice('相同文件已存在。可在列表中查看导入状态。')
       await refreshSources()
@@ -279,14 +340,23 @@ function App({user}: {user: User}) {
     } catch (cause) {showError(cause); return false}
   }
 
-  async function upload(files: FileList | null) {
-    if (!files?.length || uploading) return
+  async function upload(files: File[], path = '/sources') {
+    if (!files.length || uploading) return
     setUploading(true)
     try {
       for (const file of files) {
+        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
         const form = new FormData()
         form.append('file', file)
-        await changeSource('/sources', {method: 'POST', body: form})
+        const headers = {'X-Upload-Request-Id': requestId, 'X-Upload-Filename': encodeURIComponent(file.name)}
+        await changeSource(path, {method: 'POST', body: form, headers}, (detail, status) => {
+          const record: UploadAttempt = {
+            created_at: new Date().toISOString(), target: file.name, upload_request_id: requestId,
+            status_code: status, upload_detail: detail,
+          }
+          try {localStorage.setItem(uploadHistoryKey, JSON.stringify([record, ...readLocalUploads(uploadHistoryKey)].slice(0, 20)))} catch {}
+          setLocalAttempts(previous => [record, ...previous].slice(0, 20))
+        })
       }
     } finally {setUploading(false)}
   }
@@ -426,23 +496,46 @@ function App({user}: {user: User}) {
         <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
         <div className="task-summary">{Object.entries(statuses).map(([key,label]) => <button key={key} className={taskStatus === key ? 'selected' : ''} onClick={() => setTaskStatus(taskStatus === key ? '' : key)}><strong>{sources.filter(s => s.parse_status === key).length}</strong><span>{label}</span></button>)}</div>
         <div className="library-toolbar"><h2>任务记录</h2><select className="library-category" aria-label="筛选任务状态" value={taskStatus} onChange={e => setTaskStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(statuses).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></div>
-        {sources.filter(s => !taskStatus || s.parse_status === taskStatus).map(source => <article className="source task-row" key={source.id}><div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p><small>{source.documents} 份文档 · {source.chunks} 条切片</small>{source.parse_error && <p className="task-error">{source.parse_error}</p>}</div><div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>{source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>重试导入</button>}</div></article>)}
+        {sources.filter(s => !taskStatus || s.parse_status === taskStatus).map(source => <article className="source task-row" key={source.id}>
+          <div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p>
+            <small>{source.documents} 份文档 · {source.chunks} 条切片</small>
+            {source.parse_error && <p className="task-error">{source.parse_error}</p>}
+            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 段表格待核对，已排除出问答检索。</p>}
+          </div>
+          <div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
+            {(source.parse_status === 'failed' || canReparse(source)) && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>
+              {source.parse_status === 'failed' ? '重试导入' : '重新解析'}
+            </button>}
+          </div>
+        </article>)}
         {!sources.some(s => !taskStatus || s.parse_status === taskStatus) && <div className="library-empty">暂无匹配的导入任务</div>}
+        {failedUploads.length > 0 && (!taskStatus || taskStatus === 'failed') && <>
+          <h2>上传失败与待确认记录</h2>
+          {failedUploads.map(attempt => <article className="source" key={attempt.id ?? attempt.upload_request_id}>
+            <div><strong>{attempt.target}</strong><p>{new Date(attempt.created_at).toLocaleString()} · {attempt.status_code === null ? '上传结果待确认' : '上传请求失败 · HTTP ' + attempt.status_code}</p>
+              <p className="task-error">{attempt.upload_detail}</p><small>请求编号 {attempt.upload_request_id}</small>
+            </div>
+          </article>)}
+        </>}
       </section> : <section className="library">
         <h1>知识库维护</h1><p>上传、更新和发布资料，维护知识库的有效版本。</p>
         {managing && <div className="upload-box">
           <h2>导入资料</h2><p>支持 XLSX、DOCX、文字版 PDF 和 UTF-8 CSV，每份最多 25 MB。</p>
           <div className="actions">
-            <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(event.target.files); event.target.value = ''}} /></label>
+            <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
             {!seed && <button onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
           </div>
         </div>
         }
+        <div className="actions" aria-label="知识库视图">
+          <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => setLibraryView('files')}>文件列表</button>
+          <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!standardCategories.includes(categoryFilter)) setCategoryFilter('')}}>标准目录</button>
+        </div>
         <div className="library-toolbar">
-          <div className="library-list-heading"><h2>文件列表</h2><span aria-live="polite">{filter.trim() || categoryFilter ? `${filteredSources.length} / ${sources.length}` : sources.length} 个文件</span></div>
-          <div className="library-filters"><select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{categories.map(c => <option key={c} value={c}>{c}</option>)}</select><div className="library-search">
+          <div className="library-list-heading"><h2>{libraryView === 'files' ? '文件列表' : '标准目录'}</h2><span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件` : `${filteredDocuments.length} 份资料`}</span></div>
+          <div className="library-filters"><select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : standardCategories).map(c => <option key={c} value={c}>{c}</option>)}</select><div className="library-search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-            <input aria-label="按文件名搜索资料" placeholder="搜索文件名" value={filter} onChange={e => setFilter(e.target.value)}/>
+            <input aria-label={libraryView === 'files' ? '按文件名搜索资料' : '按标准编号、名称或分类搜索'} placeholder={libraryView === 'files' ? '搜索文件名' : '搜索标准编号、名称或分类'} value={filter} onChange={e => setFilter(e.target.value)}/>
             {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
           </div></div>
         </div>
@@ -468,14 +561,27 @@ function App({user}: {user: User}) {
             <label className="full-width">资料说明<textarea rows={4} placeholder="填写适用范围、资料用途或需要注意的内容…" value={editing.description} onChange={e => setEditing({...editing,description:e.target.value})} maxLength={2000}/><small>{editing.description.length} / 2000</small></label>
           </div><div className="resource-panel-footer"><span>保存后立即生效</span><div className="actions"><button type="button" onClick={() => setEditing(undefined)}>取消</button><button className="primary">保存修改</button></div></div>
         </form></ResourceModal>}
-        {sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
-        {sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter('')}}>清空筛选</button></div>}
-        {filteredSources.map(source => <article className="source" key={source.id}>
-          <div><strong>{source.filename}</strong><p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p><p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>{source.parse_error && <p>{source.parse_error}</p>}</div>
+        {libraryView === 'documents' && <>
+          {filteredDocuments.length === 0 && <p className="library-empty">未找到匹配的资料。</p>}
+          {filteredDocuments.map(item => <article className="source" key={item.id}>
+            <div><strong>{item.title}</strong><p>{[item.standard_no, item.category, publicationLabels[item.publication]].filter(Boolean).join(' · ')}</p>
+              <small>所属资料包 {item.filename}</small>
+              {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 段表格待核对</p>}
+            </div>
+            <div className="actions">
+              {item.file_uri && /^https?:\/\//i.test(item.file_uri) && <a href={item.file_uri} target="_blank" rel="noreferrer">查看来源</a>}
+              <button onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
+            </div>
+          </article>)}
+        </>}
+        {libraryView === 'files' && sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
+        {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter('')}}>清空筛选</button></div>}
+        {libraryView === 'files' && filteredSources.map(source => <article className="source" key={source.id}>
+          <div><strong>{source.filename}</strong><p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p><p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>{source.collection_key && <small>采集资料集 {source.collection_key}</small>}{source.parse_error && <p>{source.parse_error}</p>}</div>
           <div className="actions">
             <button onClick={() => {setDetailId(source.id); setEditing(undefined)}}>详情与版本</button>
             <a href={apiUrl('/sources/') + source.id + '/file'}>原文件</a>
-            {managing && source.source_type !== 'foodmate' && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={async e => {const file=e.target.files?.[0]; e.target.value=''; if (!file) return; const form=new FormData(); form.append('file',file); setUploading(true); try {await changeSource('/sources/'+source.id+'/replacement',{method:'POST',body:form})} finally {setUploading(false)}}}/></label>}
+            {managing && !['foodmate', 'managed_bundle', 'collection'].includes(source.source_type) && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? []), '/sources/'+source.id+'/replacement'); event.target.value = ''}}/></label>}
             {managing && <button onClick={() => {setEditing({...source}); setDetailId(undefined)}}>编辑与发布</button>}
             {managing && source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/' + source.id + '/retry', {method: 'POST'})}>重试</button>}
             {managing && <button disabled={source.parse_status === 'processing'} onClick={() => {
