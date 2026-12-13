@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS app_user (
     role text NOT NULL CHECK (role IN ('user','admin')),
     active boolean NOT NULL DEFAULT true
 );
+ALTER TABLE app_user ADD COLUMN IF NOT EXISTS recovery_digest text;
 CREATE TABLE IF NOT EXISTS login_session (
     token_hash text PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES app_user ON DELETE CASCADE,

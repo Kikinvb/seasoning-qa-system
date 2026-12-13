@@ -125,7 +125,7 @@ async def protect_local_api(request: Request, call_next):
         local_origin = f"{request.url.scheme}://{request.headers.get('host')}"
         if origin and origin != local_origin:
             return JSONResponse({"detail": "请从本机助手页面发起操作。"}, status_code=403)
-    if request.url.path.startswith("/api/") and request.url.path not in {"/api/auth/login", "/api/auth/setup", "/api/auth/state"}:
+    if request.url.path.startswith("/api/") and request.url.path not in {"/api/auth/login", "/api/auth/setup", "/api/auth/state", "/api/auth/register", "/api/auth/recover"}:
         with db() as conn:
             user = conn.execute("SELECT u.id,u.username,u.role FROM login_session s JOIN app_user u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active", (token_hash(request.cookies.get(SESSION_COOKIE_NAME, "")),)).fetchone()
             if not user:
@@ -246,10 +246,74 @@ def setup(value: Credentials):
         conn.execute("UPDATE chat_session SET user_id=%s WHERE user_id IS NULL", (user["id"],))
     return {"ok": True}
 
+def recovery_code():
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(5)) for _ in range(5))
+
+
+def recovery_response(code, status=200):
+    return JSONResponse({"ok": True, "code": code}, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+class RecoveryProof(BaseModel):
+    current_password: str = Field(max_length=128)
+
+
+@app.post("/api/auth/backup-code")
+def replace_recovery_code(value: RecoveryProof, request: Request):
+    uid = request.state.user["id"]
+    with db() as conn, conn.transaction():
+        row = conn.execute("SELECT password_hash FROM app_user WHERE id=%s AND active FOR UPDATE", (uid,)).fetchone()
+        if not row or not verify_password(value.current_password, row["password_hash"]):
+            raise HTTPException(400, "当前密码不正确。")
+        code = recovery_code()
+        conn.execute("UPDATE app_user SET recovery_digest=%s WHERE id=%s", (token_hash(code), uid))
+    return recovery_response(code)
+
+
+class BackupReset(Credentials):
+    code: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/api/auth/recover")
+def recover_account(value: BackupReset):
+    if not value.password.strip():
+        raise HTTPException(400, "新密码不能全为空格。")
+    digest = token_hash(value.code.strip().upper())
+    with db() as conn, conn.transaction():
+        row = conn.execute("""SELECT id FROM app_user WHERE username=%s AND active
+                              AND recovery_digest=%s FOR UPDATE""", (value.username.strip(), digest)).fetchone()
+        if not row:
+            raise HTTPException(400, "账号或恢复码无效，请核对或联系管理员。")
+        code = recovery_code()
+        conn.execute("""UPDATE app_user SET password_hash=%s, recovery_digest=%s WHERE id=%s""",
+                     (hash_password(value.password), token_hash(code), row["id"]))
+        conn.execute("DELETE FROM login_session WHERE user_id=%s", (row["id"],))
+    return recovery_response(code)
+
+
+@app.post("/api/auth/register", status_code=201)
+def register_employee(value: Credentials):
+    username = value.username.strip()
+    if not username or not value.password.strip():
+        raise HTTPException(400, "账号和密码不能全为空格。")
+    code = recovery_code()
+    with db() as conn:
+        if not conn.execute("SELECT 1 FROM app_user WHERE role='admin' AND active LIMIT 1").fetchone():
+            raise HTTPException(409, "请先由管理员完成系统初始化。")
+        created = conn.execute(
+            """INSERT INTO app_user(username,password_hash,role,recovery_digest) VALUES (%s,%s,'user',%s)
+               ON CONFLICT(username) DO NOTHING RETURNING id""",
+            (username, hash_password(value.password), token_hash(code)),
+        ).fetchone()
+        if not created:
+            raise HTTPException(409, "该账号已存在，请更换账号或返回登录。")
+    return recovery_response(code, 201)
+
 @app.post("/api/auth/login")
 def login(value: Credentials):
-    with db() as conn:
-        user = conn.execute("SELECT * FROM app_user WHERE username=%s AND active", (value.username.strip(),)).fetchone()
+    with db() as conn, conn.transaction():
+        user = conn.execute("SELECT * FROM app_user WHERE username=%s AND active FOR UPDATE", (value.username.strip(),)).fetchone()
         if not user or not verify_password(value.password, user["password_hash"]):
             raise HTTPException(401, "账号或密码错误。")
         token = secrets.token_urlsafe(32)
@@ -288,17 +352,19 @@ def change_password(value: PasswordChange, request: Request):
     return response
 
 class AccountUpdate(BaseModel):
-    role: str
+    role: str | None = None
     password: str | None = Field(default=None, min_length=10, max_length=128)
 
 @app.patch("/api/users/{user_id}")
 def update_account(user_id: UUID, value: AccountUpdate, request: Request):
-    if value.role not in {"admin", "user"}:
+    if value.role is None and not (value.password or "").strip():
+        raise HTTPException(400, "请设置新密码。")
+    if value.role is not None and value.role not in {"admin", "user"}:
         raise HTTPException(400, "角色无效。")
     if user_id == request.state.user["id"]:
         raise HTTPException(400, "请使用修改密码入口管理本人账号，不能调整自身角色。")
     with db() as conn, conn.transaction():
-        if not conn.execute("UPDATE app_user SET role=%s WHERE id=%s RETURNING id", (value.role, user_id)).fetchone():
+        if not conn.execute("UPDATE app_user SET role=COALESCE(%s,role), recovery_digest=NULL WHERE id=%s RETURNING id", (value.role, user_id)).fetchone():
             raise HTTPException(404, "账号不存在。")
         if value.password:
             conn.execute("UPDATE app_user SET password_hash=%s WHERE id=%s", (hash_password(value.password), user_id))
@@ -327,7 +393,7 @@ def toggle_user(user_id: UUID, request: Request):
     if user_id == request.state.user["id"]:
         raise HTTPException(400, "不能停用当前管理员。")
     with db() as conn:
-        if not conn.execute("UPDATE app_user SET active=NOT active WHERE id=%s RETURNING id", (user_id,)).fetchone():
+        if not conn.execute("UPDATE app_user SET active=NOT active, recovery_digest=NULL WHERE id=%s RETURNING id", (user_id,)).fetchone():
             raise HTTPException(404, "账号不存在。")
         conn.execute("DELETE FROM login_session WHERE user_id=%s", (user_id,))
     return {"ok": True}

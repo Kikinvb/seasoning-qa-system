@@ -31,7 +31,7 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertTrue(on_date_citations)
 
     def test_seed_keeps_limits_and_methods_with_their_applicable_rows(self):
-        seed = next((Path(__file__).resolve().parents[1] / "data" / "processed").glob("*.csv"))
+        seed = Path(__file__).resolve().parents[1] / "data" / "processed" / "食品安全知识库_知识条目.csv"
         rows = seed_rows(seed.read_bytes())
         safety = next(row["content"] for row in rows["FM-STD-53161"] if row["entry_id"] == "KB04244-T2")
         self.assertIn("≥ 0.4 g/100 mL", safety)

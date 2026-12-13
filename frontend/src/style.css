@@ -166,6 +166,9 @@ header {background: var(--surface); display: flex; align-items: center; justify-
 .login {min-height:100dvh;display:grid;place-items:center;background:var(--surface-soft);padding:24px}
 .login-card {width:min(100%,440px);padding:32px;background:white;border:1px solid var(--border);border-radius:var(--radius-panel);box-shadow:var(--shadow-panel);display:grid;gap:16px}
 .login-card label {display:grid;gap:8px}
+.login-switch {text-align:center;color:var(--muted);font-size:14px}
+.login-switch button {background:none;border:0;color:var(--green);font-weight:600;padding:6px}
+.login-switch button:hover {text-decoration:underline}
 .login-card input,.account-form input,.account-form select {padding:12px;border:1px solid var(--border-strong);border-radius:8px;min-width:0}
 .account-form {display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}
 
@@ -280,3 +283,7 @@ header {background: var(--surface); display: flex; align-items: center; justify-
 .workspace-header .account-trigger small, .workspace-header .account-trigger svg {color:#52695e}
 .workspace-header .account-dropdown {color:var(--text)}
 .sidebar-management summary {cursor:pointer;padding:10px 12px;font-size:.8rem;color:var(--muted);list-style:none;display:flex;justify-content:space-between}.sidebar-management button {padding-left:26px}.history-heading {display:flex;align-items:center;justify-content:space-between;gap:8px;margin:12px 0 6px}.history-heading button {padding:4px;border:0;background:transparent;color:var(--muted);font-size:.72rem}.history-empty {font-size:.8rem;padding:8px}.sidebar .sidebar-help {border:0;background:transparent;text-align:left;font-size:.82rem;color:var(--muted)}.chat-options {position:relative;flex:none}.chat-options summary {list-style:none;cursor:pointer;padding:4px 8px;color:var(--muted)}.chat-options>div {position:absolute;right:0;bottom:100%;z-index:10;min-width:110px;padding:5px;background:white;border:1px solid var(--border);border-radius:9px;box-shadow:0 5px 16px #14263d18}.chat-options button {display:block;width:100%;text-align:left;font-size:.8rem}.history-row .history-title {font-size:.85rem}.history-heading small {display:block}
+
+.recovery-card code {display:block;overflow-wrap:anywhere;user-select:all;padding:14px 8px;text-align:center;color:var(--ink);background:var(--accent-soft);border-radius:8px;font:600 clamp(13px,3.5vw,17px) monospace}
+.recovery-card > div {display:flex;justify-content:space-evenly;gap:6px}
+.login-card h2 {margin:0;font-size:21px}

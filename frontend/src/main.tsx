@@ -103,7 +103,7 @@ function json(method: string, value: unknown): RequestInit {
 type User = {id: string; username: string; role: string; active?: boolean}
 const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','标准资料包','文献资料','业务资料']
 const standardCategories = ['国家标准', '行业标准', '地方标准', '企业标准']
-const roles: Record<string, string> = {user: '用户', admin: '管理员'}
+const roles: Record<string, string> = {user: '员工', admin: '管理员'}
 
 function ResourceModal({label, onClose, children}: {label: string; onClose: () => void; children: ReactNode}) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -120,7 +120,7 @@ function ResourceModal({label, onClose, children}: {label: string; onClose: () =
   }}>{children}</dialog>
 }
 
-function AccountMenu({user, onPassword, onHelp}: {user: User; onPassword: () => void; onHelp: () => void}) {
+function AccountMenu({user, onPassword, onRecovery, onHelp}: {user: User; onPassword: () => void; onRecovery: () => void; onHelp: () => void}) {
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -133,7 +133,7 @@ function AccountMenu({user, onPassword, onHelp}: {user: User; onPassword: () => 
   },[open])
   return <div className="account-menu" ref={root} onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false)}}>
     <button ref={trigger} className="account-trigger" aria-expanded={open} aria-controls="account-actions" onClick={() => setOpen(!open)}><span className="account-avatar" aria-hidden="true">{user.username.slice(0,1).toUpperCase()}</span><span className="account-identity"><strong>{user.username}</strong><small>{roles[user.role]}</small></span><svg className={open ? 'expanded' : ''} viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.5"/></svg></button>
-    {open && <div id="account-actions" className="account-dropdown"><div className="account-dropdown-heading"><strong>{user.username}</strong><small>{roles[user.role]}</small></div><button onClick={() => {setOpen(false); onPassword()}}>修改密码<span aria-hidden="true">→</span></button><button onClick={() => {setOpen(false); onHelp()}}>使用帮助<span aria-hidden="true">↗</span></button><button className="account-logout" onClick={() => void api('/auth/logout',{method:'POST'}).then(() => {location.hash='/chat'; location.reload()}).catch(e => window.alert(e.message))}>退出登录<span aria-hidden="true">↗</span></button></div>}
+    {open && <div id="account-actions" className="account-dropdown"><div className="account-dropdown-heading"><strong>{user.username}</strong><small>{roles[user.role]}</small></div><button onClick={() => {setOpen(false); onRecovery()}}>账号恢复码<span aria-hidden="true">→</span></button><button onClick={() => {setOpen(false); onPassword()}}>修改密码<span aria-hidden="true">→</span></button><button onClick={() => {setOpen(false); onHelp()}}>使用帮助<span aria-hidden="true">↗</span></button><button className="account-logout" onClick={() => void api('/auth/logout',{method:'POST'}).then(() => {location.hash='/chat'; location.reload()}).catch(e => window.alert(e.message))}>退出登录<span aria-hidden="true">↗</span></button></div>}
   </div>
 }
 
@@ -171,6 +171,7 @@ function App({user}: {user: User}) {
   const [chatSidebarOpen, setChatSidebarOpen] = useState(true)
   const [mainSidebarOpen, setMainSidebarOpen] = useState(true)
   const [chatSidebarWidth, setChatSidebarWidth] = useState(280)
+  const [recoveryOpen,setRecoveryOpen] = useState(false)
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [taskStatus, setTaskStatus] = useState('')
   useEffect(() => {
@@ -385,7 +386,7 @@ function App({user}: {user: User}) {
       <div className="model" title={model?.configured ? 'API 已配置' : '等待配置 API 密钥'}><span className={model?.configured ? 'dot ready' : 'dot'} />{model?.model === 'deepseek-flash' || !model ? 'DeepSeek Flash' : model.model}{model && !model.configured && ' · 待配置'}</div>
     </aside>
     <main>
-      <header className="workspace-header"><span className="workspace-title">{adminPages.has(page) ? '开发者工作台' : pageTitles[page]}</span><AccountMenu user={user} onPassword={() => setPasswordOpen(true)} onHelp={() => setPage('help')}/></header>
+      <header className="workspace-header"><span className="workspace-title">{adminPages.has(page) ? '开发者工作台' : pageTitles[page]}</span><AccountMenu user={user} onRecovery={()=>setRecoveryOpen(true)} onPassword={() => setPasswordOpen(true)} onHelp={() => setPage('help')}/></header>
       {error && <div className="alert" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
       {adminPages.has(page) && <nav className="unified-admin-tabs" aria-label="后台导航">
@@ -492,7 +493,7 @@ function App({user}: {user: User}) {
           </button>
         </form>
         </div>
-      </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement /> : page === 'tasks' ? <section className="library">
+      </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement self={user.id}/> : page === 'tasks' ? <section className="library">
         <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
         <div className="task-summary">{Object.entries(statuses).map(([key,label]) => <button key={key} className={taskStatus === key ? 'selected' : ''} onClick={() => setTaskStatus(taskStatus === key ? '' : key)}><strong>{sources.filter(s => s.parse_status === key).length}</strong><span>{label}</span></button>)}</div>
         <div className="library-toolbar"><h2>任务记录</h2><select className="library-category" aria-label="筛选任务状态" value={taskStatus} onChange={e => setTaskStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(statuses).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></div>
@@ -593,6 +594,7 @@ function App({user}: {user: User}) {
       </div>
     </main>
     {historyOpen && <ResourceModal label="搜索会话历史" onClose={() => setHistoryOpen(false)}><ChatHistory onClose={() => setHistoryOpen(false)} onOpen={id => {setHistoryOpen(false); void openChat(id)}}/></ResourceModal>}
+    {recoveryOpen && <ResourceModal label="账号恢复码" onClose={()=>setRecoveryOpen(false)}><RecoveryForm close={()=>setRecoveryOpen(false)}/></ResourceModal>}
     {passwordOpen && <ResourceModal label="修改密码" onClose={() => setPasswordOpen(false)}><PasswordForm /></ResourceModal>}
     {citation && <aside className="evidence">
       <div className="evidence-top"><strong>引用来源</strong><button onClick={() => setCitation(undefined)} aria-label="关闭引用">×</button></div>
@@ -631,6 +633,50 @@ function AuditLog() {
   return <section className="library"><h1>操作日志</h1><p>追踪资料维护与账号管理操作，按时间倒序显示。</p><div className="library-toolbar"><select className="library-category" aria-label="操作结果" value={result} onChange={e => {setResult(e.target.value);setPage(1)}}><option value="all">全部结果</option><option value="success">成功</option><option value="failure">失败</option></select><button disabled={loading} onClick={() => setRefresh(refresh+1)}>刷新日志</button></div>{error && <p role="alert">{error}</p>}
     {loading ? <p role="status">正在加载…</p> : <><div className="audit-table"><table><thead><tr><th>时间</th><th>操作人</th><th>操作</th><th>对象</th><th>结果</th></tr></thead><tbody>{data.items.map(row => <tr key={row.id}><td>{new Date(row.created_at).toLocaleString()}</td><td>{row.username}</td><td>{row.action}</td><td>{row.target}</td><td><span className={row.status_code<400 ? 'audit-success' : 'audit-failure'}>{row.status_code<400 ? '成功' : '失败'} · {row.status_code}</span></td></tr>)}</tbody></table></div>{!data.items.length && <p className="library-empty">暂无操作记录</p>}</>}
     <div className="library-toolbar"><small>共 {data.total} 条 · 第 {page} 页</small><div className="actions"><button disabled={page===1 || loading} onClick={() => setPage(page-1)}>上一页</button><button disabled={page*30>=data.total || loading} onClick={() => setPage(page+1)}>下一页</button></div></div></section>
+}
+
+function RecoveryCard({code, close}: {code:string;close:()=>void}) {
+  const [message,setMessage] = useState('')
+  async function copy() {
+    try {await navigator.clipboard.writeText(code);setMessage('已复制，请保存在安全的位置。')}
+    catch {setMessage('请长按或选中恢复码手动复制。')}
+  }
+  function download() {
+    const url = URL.createObjectURL(new Blob([code],{type:'text/plain'}))
+    const link = document.createElement('a')
+    link.href=url
+    link.download='食品安全助手-恢复码.txt'
+    link.click()
+    setTimeout(()=>URL.revokeObjectURL(url),1000)
+  }
+  return <div className="login-card recovery-card">
+    <h2>保存你的恢复码</h2>
+    <p>忘记密码时，可凭账号和恢复码设置新密码。恢复码仅显示这一次，请妥善保管，不要分享给他人。</p>
+    <code>{code}</code>
+    <div><button type="button" onClick={copy}>复制恢复码</button><button type="button" onClick={download}>下载保存</button></div>
+    {message && <small role="status">{message}</small>}
+    <button className="primary" onClick={close}>已保存，继续</button>
+  </div>
+}
+
+function RecoveryForm({close}: {close:()=>void}) {
+  const [code,setCode]=useState('')
+  const [error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  if(code) return <RecoveryCard code={code} close={close}/>
+  return <form className="login-card" onSubmit={async e=>{
+    e.preventDefault()
+    const data=new FormData(e.currentTarget)
+    setBusy(true)
+    try {setCode((await api<{code:string}>('/auth/backup-code',json('POST',{current_password:data.get('current_password')}))).code)}
+    catch(ex){setError((ex as Error).message)} finally {setBusy(false)}
+  }}>
+    <h2>账号恢复码</h2><p>验证当前密码后可生成新恢复码。生成后，旧恢复码立即失效。</p>
+    <label>当前密码<input type="password" required maxLength={128} name="current_password" autoComplete="current-password"/></label>
+    {error && <p role="alert">{error}</p>}
+    <button className="primary" disabled={busy}>生成新恢复码</button>
+    <button type="button" disabled={busy} onClick={close}>取消</button>
+  </form>
 }
 
 function PasswordForm() {
@@ -708,7 +754,13 @@ function ModelPanel({title, path, testPath, minLength}: {title: string; path: st
   </form>
 }
 
-function UserManagement() {
+function UserManagement({self}:{self:string}) {
+  const [resetMode,setResetMode]=useState(false)
+  const [saving,setSaving]=useState(false)
+  const [notice,setNotice]=useState('')
+  function edit(u:User, reset:boolean) {
+    setError('');setNotice('');setResetMode(reset);setAccount(u)
+  }
   const [users, setUsers] = useState<User[]>([])
   const [account, setAccount] = useState<User>()
   const [error, setError] = useState('')
@@ -720,12 +772,46 @@ function UserManagement() {
       e.preventDefault(); const form = e.currentTarget; const data = new FormData(form)
       try {await api('/users', json('POST', Object.fromEntries(data))); form.reset(); setError(''); await refresh()} catch(e) {setError((e as Error).message)}
     }}><input name="username" placeholder="账号" required maxLength={64}/><input name="password" type="password" placeholder="初始密码（至少10位）" required minLength={10} maxLength={128}/><select name="role">{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><button className="primary">创建账号</button></form>
-    {account && <ResourceModal label="调整账号" onClose={() => setAccount(undefined)}><form className="resource-panel" onSubmit={async e => {e.preventDefault(); const data = new FormData(e.currentTarget); try {await api('/users/'+account.id,json('PATCH',{role:data.get('role'),password:data.get('password') || null})); setAccount(undefined); setError(''); await refresh()} catch(e) {setError((e as Error).message)}}}><div className="resource-panel-head"><h2>调整账号 · {account.username}</h2><button type="button" onClick={() => setAccount(undefined)}>取消</button></div><div className="resource-panel-body resource-form"><label className="full-width">角色<select name="role" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label><label className="full-width">重置密码<input name="password" type="password" placeholder="留空则保留原密码" minLength={10} maxLength={128} autoComplete="new-password"/></label><small className="full-width">保存后撤销此账号的全部登录会话。</small>{error && <p className="full-width" role="alert">{error}</p>}</div><div className="resource-panel-footer"><button className="primary">保存修改</button></div></form></ResourceModal>}
-    {users.map(u => <article className="source" key={u.id}><div><strong>{u.username}</strong><p>{roles[u.role]} · {u.active ? '正常' : '已停用'}</p></div><button onClick={() => {setError(''); setAccount({...u})}}>角色与密码</button><button onClick={async () => {try {await api('/users/'+u.id+'/active', {method:'PATCH'}); await refresh(); setError('')} catch(e) {setError((e as Error).message)}}}>{u.active ? '停用' : '启用'}</button></article>)}
+    {notice && <p role="status">{notice}</p>}
+    {account && <ResourceModal label={resetMode?'重置密码':'调整角色'} onClose={() => !saving && setAccount(undefined)}>
+      <form className="resource-panel" onSubmit={async e=>{
+        e.preventDefault()
+        const data=new FormData(e.currentTarget)
+        if(resetMode && data.get('password')!==data.get('confirm')) return setError('两次输入的新密码不一致。')
+        setSaving(true)
+        try {
+          await api('/users/'+account.id,json('PATCH',resetMode?{password:data.get('password')}:{role:data.get('role')}))
+          setNotice(account.username+(resetMode?' 的密码已重置，请通知本人重新登录并生成新恢复码。':' 的角色已更新。'))
+          setAccount(undefined);setError('');await refresh()
+        } catch(ex){setError((ex as Error).message)} finally {setSaving(false)}
+      }}>
+        <div className="resource-panel-head"><h2>{resetMode?'重置密码':'调整角色'} · {account.username}</h2><button type="button" disabled={saving} onClick={()=>setAccount(undefined)}>取消</button></div>
+        <div className="resource-panel-body resource-form">
+          {resetMode ? <>
+            <label className="full-width">新密码<input required name="password" type="password" placeholder="至少 10 个字符" minLength={10} maxLength={128} autoComplete="new-password"/></label>
+            <label className="full-width">确认新密码<input required name="confirm" type="password" maxLength={128} autoComplete="new-password"/></label>
+          </> : <label className="full-width">角色<select name="role" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label>}
+          <small className="full-width">保存后，该账号的所有设备将退出登录，原恢复码将失效。</small>
+          {error && <p role="alert" className="full-width">{error}</p>}
+        </div>
+        <div className="resource-panel-footer"><button disabled={saving} className="primary">{resetMode?'确认重置密码':'保存角色'}</button></div>
+      </form>
+    </ResourceModal>}
+    {users.map(u => <article className="source" key={u.id}>
+      <div><strong>{u.username}</strong><p>{roles[u.role]} · {u.active ? '正常' : '已停用'}</p></div>
+      {u.id===self ? <small>本人账号，请在右上角菜单修改密码</small> : <div className="actions">
+        <button className="primary" onClick={()=>edit(u,true)}>重置密码</button>
+        <button onClick={()=>edit(u,false)}>调整角色</button>
+        <button onClick={async () => {try {await api('/users/'+u.id+'/active', {method:'PATCH'}); await refresh(); setError('');setNotice('')} catch(e) {setError((e as Error).message)}}}>{u.active ? '停用' : '启用'}</button>
+      </div>}
+    </article>)}
   </section>
 }
 
 function Entry() {
+  const [backup,setBackup] = useState('')
+  const [resetting, setResetting] = useState(false)
+  const [registering, setRegistering] = useState(false)
   const [user, setUser] = useState<User>()
   const [setup, setSetup] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -737,17 +823,28 @@ function Entry() {
     } catch(e) {setError((e as Error).message)} finally {setLoading(false)}
   })()}, [])
   if (loading) return <div className="login">正在加载…</div>
+  if (backup) return <div className="login"><RecoveryCard code={backup} close={()=>setBackup('')}/></div>
   if (user) return <App user={user}/>
-  return <div className="login"><form className="login-card" aria-busy={submitting} onSubmit={async e => {
+  const creating = setup || registering || resetting
+  return <div className="login"><form key={resetting ? 'reset' : setup ? 'setup' : registering ? 'register' : 'login'} className="login-card" aria-busy={submitting} onSubmit={async e => {
     e.preventDefault()
     if (submitting) return
-    const value = Object.fromEntries(new FormData(e.currentTarget))
+    const fields = new FormData(e.currentTarget)
+    const value = {username: String(fields.get('username')).trim(), password: String(fields.get('password'))}
+    if (!value.username) return setError('请输入账号。')
+    if ((registering || resetting) && value.password !== fields.get('confirm')) return setError('两次输入的密码不一致。')
     setError('')
     setSubmitting(true)
     try {
       if (setup) {
         await api('/auth/setup', json('POST', value))
         setSetup(false)
+      } else if (resetting || registering) {
+        const result=await api<{code:string}>(resetting ? '/auth/recover' : '/auth/register',
+          json('POST',resetting ? {...value,code:fields.get('code')} : value))
+        setBackup(result.code)
+        setResetting(false)
+        setRegistering(false)
       }
       await api('/auth/login', json('POST', value))
       setUser(await api<User>('/auth/me'))
@@ -760,12 +857,19 @@ function Entry() {
     }
   }}>
     <img src={logo} width="48" alt=""/>
-    <h1>{systemName}</h1>
-    <p>{setup ? '首次使用，请创建系统管理员账号。' : '登录后可查看风险预警、使用知识库问答。'}</p>
+    <h1>{resetting ? '找回密码' : registering ? '创建员工账号' : systemName}</h1>
+    <p>{resetting ? '请使用一次性恢复码重置密码。没有恢复码？请联系管理员。' : setup ? '首次使用，请创建系统管理员账号。' : registering ? '注册后请保存一次性恢复码，以便找回密码。' : '登录后可查看风险预警、使用知识库问答。'}</p>
     <label>账号<input name="username" required maxLength={64} autoComplete="username" disabled={submitting}/></label>
-    <label>密码<input name="password" type="password" required minLength={10} maxLength={128} autoComplete={setup ? 'new-password' : 'current-password'} disabled={submitting}/></label>
+    {resetting && <label>恢复码<input required name="code" type="password" maxLength={128} autoComplete="off" placeholder="请输入保存的恢复码（含短横线）" disabled={submitting}/></label>}
+    <label>{resetting ? '新密码' : '密码'}<input name="password" type="password" required minLength={10} maxLength={128} placeholder={creating ? '至少 10 个字符' : undefined} autoComplete={creating ? 'new-password' : 'current-password'} disabled={submitting}/></label>
+    {(resetting || registering) && <label>确认密码<input name="confirm" type="password" required maxLength={128} autoComplete="new-password" disabled={submitting}/></label>}
     {error && <p role="alert">{error}</p>}
-    <button className="primary" disabled={submitting}>{submitting ? (setup ? '正在创建账号…' : '正在登录…') : (setup ? '创建管理员并登录' : '登录')}</button>
+    <button className="primary" disabled={submitting}>{submitting ? '正在处理…' : resetting ? '重置密码并登录' : setup ? '创建管理员并登录' : registering ? '注册并登录' : '登录'}</button>
+    {!setup && <div className="login-switch">
+      {creating ? <button type="button" disabled={submitting} onClick={() => {setError('');setResetting(false);setRegistering(false)}}>返回登录</button> :
+        <><button type="button" disabled={submitting} onClick={() => {setError('');setRegistering(true)}}>创建员工账号</button>
+        <span aria-hidden="true"> · </span><button type="button" disabled={submitting} onClick={() => {setError('');setResetting(true)}}>忘记密码？</button></>}
+    </div>}
   </form></div>
 }
 createRoot(document.getElementById('root')!).render(<Entry />)

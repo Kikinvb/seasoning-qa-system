@@ -9,6 +9,9 @@ from app.deployment import base_path
 
 
 class Connection:
+    def transaction(self):
+        return contextlib.nullcontext()
+
     def __init__(self):
         self.calls = []
 
