@@ -1,41 +1,69 @@
 # 调味品安全风险监测预警及问答系统
 
-系统提供标准问答、风险预警和开发者工作台。
+系统提供调味品标准问答、食品安全风险预警和管理员工作台。标准问答从已发布的知识库检索依据，并在回答中提供引用。风险预警采集公开信息，由模型分析风险。管理员通过工作台维护资料、采集任务和模型配置。
 
-## 在线访问
+[访问已部署系统](https://47.111.231.12/food/) · [Ubuntu 原生部署与维护](deploy/native/README.md)
 
-**[点击进入云端系统：https://47.111.231.12/food/](https://47.111.231.12/food/)**
+## 当前知识库
 
-当前系统已部署到云服务器，打开上述地址即可登录使用。
+当前整理完成的知识库共有 **238 份文档**，按用途归入 **4 个 UTF-8 CSV 资料包**。下面是本地项目在 2026-12-13 核对的资料状态。
 
-云端配置与维护方法见 [Ubuntu 原生部署说明](deploy/native/README.md)。以下本地部署步骤用于在其他电脑上另行运行项目。
+| 资料包 | 内容 | 文档数 | 发布状态 |
+| --- | --- | ---: | --- |
+| `核心调味品标准_20261213_第01版.csv` | 已对照标准原文核验的酱油、食醋标准 | 3 | 已发布，参与问答 |
+| `标准储备_20261213_第01版.csv` | 其他国家标准、地方标准和行业标准 | 19 | 草稿，待审核 |
+| `法规与规章_20261213_第01版.csv` | 法律、行政法规和部门规章 | 90 | 草稿，待审核 |
+| `行业文献与资讯_20261213_第01版.csv` | 行业文献和资讯，供背景查阅 | 126 | 草稿，待审核 |
 
-## Windows 本地部署
+核心标准包收录 **GB 2717-2018《食品安全国家标准 酱油》**、**GB 2719-2018《食品安全国家标准 食醋》**和 **GB/T 18186-2025《酱油质量通则》**。表格条款保留指标、限值、单位以及原文位置和来源。按产品类型和等级分列的限值分别保存，检验方法保留完整编号。
 
-**准备**：安装 Git，并启动 Docker Desktop（Linux 容器）。以下命令在 PowerShell 中执行。
+管理员在「知识库维护」按资料包管理和下载，在「标准目录」可按编号、名称或分类查找 **22 份标准**。原混合包和此前逐份导入的文件已归档。四个资料包及其发布状态保存在现有部署的数据库中。仓库的 `data/processed/` 只提供新部署可选的种子文件，新建数据库后需自行导入资料、核对版本并发布。
 
-### 1. 获取源码并初始化本地文件
+## 仓库结构
 
-首次部署先克隆主仓库，再进入项目目录。如果已有主仓库，直接在现有项目根目录继续。
+| 路径 | 用途 |
+| --- | --- |
+| `app/` | FastAPI 后端，负责账号与会话、资料导入、标准检索、问答和预警转发。数据库结构在 `app/schema.sql`。 |
+| `frontend/` | React 和 Vite 主界面，包含标准问答和开发者工作台。 |
+| `warning-integration/` | 将上游预警服务接入主系统的身份认证、界面和附件处理。 |
+| `data/processed/` | 新部署可选的种子 CSV。当前四个分类资料包由部署数据库管理。 |
+| `data_collection/` | 独立的公开资料采集工具，保存公告和附件、整理 Excel，并可将完整 CSV 快照送入知识库审核。 |
+| `deploy/native/` | Ubuntu 部署所需的 systemd、Nginx 和环境配置模板。 |
+| `tests/` | 问答后端、知识库导入和部署配置的自动化测试。 |
+
+`compose.yaml` 启动问答服务和 PostgreSQL，`compose.warning.yaml` 加入风险预警服务。完整部署需要另行获取固定版本的上游预警源码，放在仓库根目录的 `warning-system/`。
+
+## 本地启动
+
+以下步骤适用于 Windows PowerShell 和运行 Linux 容器的 Docker Desktop。已经装好 Windows 原生运行包的环境，可以使用随运行包提供的「启动助手」和「停止助手」。
+
+首次部署先克隆仓库。已有仓库直接进入项目根目录。
 
 ```powershell
 git clone https://github.com/Kikinvb/seasoning-qa-system.git
 cd seasoning-qa-system
 ```
 
-在项目根目录准备预警源码、环境文件和服务间签名密钥。以下命令会保留现有本地配置。
+首次获取预警源码时切到下方固定提交。已有预警目录时先核对 `git -C warning-system rev-parse HEAD`。
 
 ```powershell
 if (-not (Test-Path warning-system)) {
   git clone https://github.com/xiaotianxucode/food-safety-warning-system.git warning-system
+  git -C warning-system checkout --detach 8fd7242599c870d1fea0c19baa334549e7e2f49a
 }
-git -C warning-system checkout 8fd7242599c870d1fea0c19baa334549e7e2f49a
+```
 
+准备本地环境文件和两服务共用的签名密钥。预警首次启动时关闭自动采集，便于先做人工试采。
+
+```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+if (-not (Test-Path .model.env)) { Copy-Item .model.env.example .model.env }
+
 if (-not (Test-Path warning-system/.env)) {
   (Get-Content warning-system/.env.example) -replace '^SCHEDULER_ENABLED=.*$', 'SCHEDULER_ENABLED=false' |
     Set-Content -LiteralPath warning-system/.env -Encoding ascii
 }
+
 if (-not (Test-Path .warning-secret)) {
   $warningSecretBytes = New-Object byte[] 32
   $warningSecretGenerator = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -49,51 +77,46 @@ if (-not (Test-Path .warning-secret)) {
 }
 ```
 
-### 2. 配置共享模型并启动
-
-在项目根目录新建 `.model.env`，将占位符替换为自己的 DeepSeek API 密钥。已有文件直接编辑。这三个变量会同时配置问答和预警，优先于各服务的旧模型配置。
-
-```dotenv
-MODEL_BASE_URL=https://api.deepseek.com
-MODEL_NAME=deepseek-flash
-MODEL_API_KEY=YOUR_DEEPSEEK_API_KEY
-```
+编辑 `.model.env`，填写所用模型服务的 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`。问答和预警共用这份配置，各自的提示词在工作台维护。
 
 ```powershell
 docker compose -f compose.yaml -f compose.warning.yaml up -d --build --wait
 docker compose -f compose.yaml -f compose.warning.yaml ps
 ```
 
-### 3. 登录并做首次检查
+打开 [本地系统](http://127.0.0.1:8000/)。新数据库按页面提示创建管理员，密码至少 10 位。已有部署继续使用原问答账号。管理员可在「开发者工作台 → 系统管理 → 模型管理」分别测试问答和预警的模型连接。
 
-1. 打开 [本地系统](http://127.0.0.1:8000)。新数据库按页面提示创建管理员，密码至少 10 位。已有环境使用原问答系统账号。
-2. 进入「开发者工作台 → 系统管理 → 模型管理」，分别测试标准问答和风险预警的连接。两套提示词可分别编辑和保存。
-3. 进入「开发者工作台 → 预警管理 → 采集配置」，只勾选所需来源并保存。例如试用时只启用「重庆市市场监督管理局·食品安全」。随后在「任务中心」点击「立即采集」。
-4. 确认试采正常后，在 `warning-system/.env` 中将 `SCHEDULER_ENABLED` 改成 `true`，再运行下方命令。自动采集按 24 小时周期运行，只处理已启用的来源。首次采集默认查看近 72 小时，后续按各来源的采集进度增量处理。
+## 知识库与标准问答
 
-```powershell
-docker compose -f compose.yaml -f compose.warning.yaml up -d --wait warning
+1. 管理员在「知识库维护」上传 PDF、DOCX、XLSX 或 UTF-8 CSV，单文件上限 25 MB。首次索引需要下载中文嵌入模型。
+2. 在「导入任务」查看文件处理结果。已就绪表示解析和索引完成，**审核发布后才参与问答**。上传请求失败可按请求编号定位，解析失败会显示原因。
+3. 在「标准目录」按标准编号、名称或分类查找包内文档。可识别的 PDF 和 DOCX 表格会保留行列关系，数值连写等待核对片段会排除出检索。已上传的 PDF 和 DOCX 可在导入任务中重新解析。
+4. 问答可指定查询日期，例如「截至 2026-11-30，GB/T 18186-2025 是否已实施？」。核对回答时打开引用，确认版本、条款、数值、单位和适用范围。跨类别比较时，逐项查看每个类别是否都有对应引用。
+
+资料包和采集快照采用 `中文资料名_YYYYMMDD_第NN版.csv`。每行保留文档标识、内容、位置和来源。历史版本和待确认的条款应先核对时效和适用范围，再决定是否发布。
+
+## 两种采集流程
+
+- **风险预警**在系统内运行。管理员在「预警管理 → 采集配置」启用所需来源，再到「任务中心」手动试采。试采确认后，可在 `warning-system/.env` 设置 `SCHEDULER_ENABLED=true`，重建或重启预警服务。普通用户从主界面查看已发布预警。
+- **独立资料采集**在 `data_collection/` 中运行，产出公告、附件、整理结果和待核对清单。后续可将完整 UTF-8 CSV 通过管理员接口 `PUT /api/sources/collections/{collection_key}` 提交为草稿。同一批次内容去重，内容更新会刷新草稿。审核发布后才替换原发布版。 [采集操作与接入格式](data_collection/README.md#对接问答知识库)
+
+## 开发、更新与排查
+
+本地开发使用 Python 3.12。安装根目录 `requirements.txt` 后运行后端测试。完整预警集成使用 Node.js 24。
+
+```text
+python -m unittest discover -s tests -v
+npm ci --prefix frontend
+npm run build --prefix frontend
 ```
 
-## 问答资料与权限
-
-- **标准问答**：可按调味品名称、指标或标准提问，打开引用核对依据。在问答页面的会话侧栏可搜索、重命名和删除自己的会话。
-- **风险预警**：可查看已发布的预警、原文和个人已读状态。采集到的文章通过模型判断是否需要预警。
-- **开发者工作台**：仅管理员可见。知识库维护支持上传、发布、替换版本和导入重试，也可导入首批资料。支持 XLSX、DOCX、PDF 和 UTF-8 CSV，单文件上限 25 MB。资料发布后参与问答检索。首次索引需要下载中文向量模型。
-- **升级时的角色调整**：现有知识库维护人员会转为普通用户，账号和历史会话保留，需重新登录。预警旧站的账号使用独立数据库，统一入口使用问答系统账号。
-- 现有首批 CSV 中的 GB 2760 条目为已废止的 2014 版。需要验收现行添加剂限量时，请先导入适用版本和相应食品类别表格。
-
-## 更新与排查
-
-已有部署先备份 PostgreSQL 和预警 SQLite，再更新项目源码。保留本地环境文件、签名密钥和数据卷，使用与首次部署相同的 Compose 命令重建。数据库表和字段随应用启动升级。
+升级前备份 PostgreSQL、预警 SQLite 和部署配置。更新源码后使用原启动命令重建，应用启动时会更新数据库结构。
 
 ```powershell
-docker compose -f compose.yaml -f compose.warning.yaml up -d --build --wait
 docker compose -f compose.yaml -f compose.warning.yaml logs --tail 100 app warning
+docker compose -f compose.yaml -f compose.warning.yaml stop
 ```
 
-- 用 `docker compose -f compose.yaml -f compose.warning.yaml stop` 停止服务。不要用 `down -v` 停机，它会删除数据卷。
-- PostgreSQL、向量模型缓存和预警 SQLite 使用 Docker 数据卷持久化。预警服务经 Docker 内网接入，浏览器统一使用端口 8000。
-- `.env`、`.model.env`、`.warning-secret` 和预警服务本地环境文件由部署者保管，均不随 Git 提交分发。
-- 问答模型会收到当前问题、上一条问题和命中的资料片段。预警模型会收到待分析的新闻及附件提取文本。使用外部 API 时，这些内容会发送到配置的模型服务。
-- 独立的资料采集工具见 [data_collection/README.md](data_collection/README.md)。
+`stop` 会保留数据卷。`down -v` 会删除数据卷。实际环境文件、签名密钥和数据库由部署者保管。配置外部模型后，问答会发送问题和命中的资料片段，预警分析会发送待分析内容。
+
+共享服务器使用子路径时，请统一配置后端、前端构建和 Nginx 路径。 [部署模板与验证步骤](deploy/native/README.md)
