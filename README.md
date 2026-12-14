@@ -44,7 +44,7 @@
 | `frontend/` | React 和 Vite 主界面，包含标准问答和开发者工作台。 |
 | `warning-integration/` | 将上游预警服务接入主系统的身份认证、界面和附件处理。 |
 | `data/processed/` | 新部署可选的种子 CSV。当前四个分类资料包由部署数据库管理。 |
-| `data_collection/` | 独立的公开资料采集工具，保存公告和附件、整理 Excel，并可将完整 CSV 快照送入知识库审核。 |
+| `data_collection/` | 独立采集食品伙伴网的调味品标准数据，保存原始网页、待核对 CSV 和运行报告。 |
 | `deploy/native/` | Ubuntu 部署所需的 systemd、Nginx 和环境配置模板。 |
 | `tests/` | 问答后端、知识库导入和部署配置的自动化测试。 |
 
@@ -115,7 +115,7 @@ docker compose -f compose.yaml -f compose.warning.yaml ps
 ## 两种采集流程
 
 - **风险预警**在系统内运行。管理员在「预警管理 → 采集配置」启用所需来源，再到「任务中心」手动试采。试采确认后，可在 `warning-system/.env` 设置 `SCHEDULER_ENABLED=true`，重建或重启预警服务。普通用户从主界面查看已发布预警。
-- **独立资料采集**在 `data_collection/` 中运行，产出公告、附件、整理结果和待核对清单。后续可将完整 UTF-8 CSV 通过管理员接口 `PUT /api/sources/collections/{collection_key}` 提交为草稿。同一批次内容去重，内容更新会刷新草稿。审核发布后才替换原发布版。 [采集操作与接入格式](data_collection/README.md#对接问答知识库)
+- **独立资料采集**在 `data_collection/` 中运行。核对食品伙伴网采集结果后，可将完整 UTF-8 CSV 通过管理员接口 `PUT /api/sources/collections/{collection_key}` 提交为草稿。同一批次内容去重，内容更新会刷新草稿。审核发布后才替换原发布版。 [采集操作与接入格式](data_collection/README.md#对接问答知识库)
 
 ## 开发、更新与排查
 
