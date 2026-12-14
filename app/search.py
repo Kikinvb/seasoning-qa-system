@@ -4,7 +4,7 @@ from .ingest import CLAUSE, STANDARD, keyword_text, standard_key, vector_literal
 
 IMPLEMENTATION_QUESTION = re.compile(
     r"(?:实施|生效)(?:日期|时间|了[吗么]|[了吗呢]|没有)|"
-    r"(?:是否|有无|何时|几时|什么时候|哪[天日]|已经|开始)(?:正式)?(?:实施|生效)"
+    r"(?:是否(?:已经?)?|有无|何时|几时|什么时候|哪[天日]|已经|开始)(?:正式)?(?:实施|生效)"
 )
 OTHER_STANDARD_QUESTIONS = re.compile(r"限量|最低|最高|指标|检验|检测|要求|适用|区别|替代|替换|废止")
 REGULATORY_QUESTION = re.compile(

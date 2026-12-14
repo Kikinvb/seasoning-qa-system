@@ -15,6 +15,10 @@ class KnowledgeBaseTests(unittest.TestCase):
             implementation_standard("截至2026年11月30日，GB/T 18186—2025 是否已经实施？"),
             "GB/T18186-2025",
         )
+        self.assertEqual(
+            implementation_standard("截至 2026 年 11 月 30 日，GB/T 18186-2025 是否已实施？"),
+            "GB/T18186-2025",
+        )
         self.assertIsNone(implementation_standard("GB/T 18186-2025 实施后，二级酱油的指标是什么？"))
 
     @patch("app.main.implementation_evidence")
