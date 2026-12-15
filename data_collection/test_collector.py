@@ -1,6 +1,6 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -32,6 +32,17 @@ class CollectorTests(unittest.TestCase):
                         collector.request('https://example.org')
                     self.assertEqual(request.call_count, 1)
                     sleep.assert_not_called()
+
+    def test_only_conditional_request_can_return_not_modified(self):
+        with tempfile.TemporaryDirectory() as output:
+            collector = Collector(output)
+            response = Mock(status_code=304)
+            with patch.object(collector.session, 'get', return_value=response), patch('collector.time.sleep'):
+                self.assertEqual(collector.request_once('https://example.org', {"If-None-Match": '"pdf"'}),
+                                 (response, b""))
+                with self.assertRaises(ValueError):
+                    collector.request_once('https://example.org')
+            response.iter_content.assert_not_called()
 
 
 if __name__ == "__main__":

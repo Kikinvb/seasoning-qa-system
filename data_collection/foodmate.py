@@ -7,10 +7,14 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+import pymupdf
 import requests
 from bs4 import BeautifulSoup
 
-from collector import BEIJING, Collector, write_records, write_report
+from collector import BEIJING, Collector, write_markdown_report, write_records, write_report
+from foodmate_standards import (
+    export_verified_pdfs, fetch_standard_pdf, previous_pdf_results, save_evidence, verify_pdf_cover,
+)
 
 
 SOURCES = {
@@ -20,6 +24,20 @@ SOURCES = {
     "2763": ("2026", "食品中农药最大残留限量", "/category.html", "最大残留"),
     "31650": ("2019", "食品中兽药最大残留限量", "/veterinary/species/lists.html", "最大残留"),
 }
+PUBLIC_ORIGINALS = {
+    "2760": ("https://gdgrain.gd.gov.cn/attachment/0/561/561845/4506199.pdf", "2024-02-08", "2025-02-08"),
+    "2761": ("https://www.weihai.gov.cn/attach/0/5c1ee92d06494af48d50aaf74f7daea6.pdf", "2017-03-17", "2017-09-17"),
+    "2762": (
+        "https://www.fzmq.gov.cn/xjwz/zwgk/zfxxgkzdgz/spypaq/spaqbz/202511/P020251117337010015987.pdf",
+        "2025-09-02", "2026-09-02",
+    ),
+    "2763": ("https://news.foodmate.net/file/upload/202602/26/11-43-12-51-564860.pdf", "2026-02-12", "2026-03-01"),
+    "31650": (
+        "https://nyj.ezhou.gov.cn/xxgk/zc/qtzdgkwj12/202309/P020230920426244176713.pdf",
+        "2019-09-06", "2020-04-01",
+    ),
+}
+ORIGINAL_NOTES = {"2763": "公开发布附件的封面标注「参考件」"}
 FIELDS = (
     "doc_id", "doc_title", "doc_number", "doc_type", "subcategory", "version",
     "published_at", "effective_at", "status", "scope", "section", "position",
@@ -247,6 +265,71 @@ def collect_source(collector, source):
     return records, summary
 
 
+def collect_limit_originals(collector, sources, previous=None):
+    previous = previous or {}
+    originals = {}
+    for source in sources:
+        version, title, _, _ = SOURCES[source]
+        number = f"GB {source}-{version}"
+        url, published_at, effective_at = PUBLIC_ORIGINALS[source]
+        evidence = {
+            "doc_number": number, "doc_title": f"食品安全国家标准 {title}", "pdf_url": url,
+            "published_at": published_at, "effective_at": effective_at,
+        }
+        if source in ORIGINAL_NOTES:
+            evidence["note"] = ORIGINAL_NOTES[source]
+        originals[number] = evidence
+        try:
+            pdf = fetch_standard_pdf(collector, evidence, previous.get(number))
+            with pymupdf.open(stream=pdf, filetype="pdf") as document:
+                verify_pdf_cover(document, evidence, evidence)
+                if len(document) < 2:
+                    raise ValueError("原文只有封面")
+                evidence["page_count"] = len(document)
+            evidence["pdf_file"] = save_evidence(collector.output, f"gb-{source}-{version}", pdf, ".pdf")
+        except (requests.RequestException, OSError, ValueError, pymupdf.FileDataError) as exc:
+            evidence.update(pdf_status="needs_review", pdf_error=str(exc))
+        else:
+            evidence["pdf_status"] = "verified_cover"
+        print(f"{number} 原文状态 {evidence['pdf_status']}。", flush=True)
+    export_verified_pdfs(collector.output, originals)
+    return originals
+
+
+def write_limits_brief(output, report):
+    labels = {"collected": "已采集", "no_matching_categories": "无匹配分类", "failed": "采集遇到问题"}
+    rows = []
+    total = 0
+    originals = report.get("originals", {})
+    for source, result in report["sources"].items():
+        version, title, _, _ = SOURCES[source]
+        number = f"GB {source}-{version}"
+        count = result.get("records", 0)
+        total += count
+        note = result.get("reason", "")
+        if errors := result.get("errors"):
+            note = f"{len(errors)} 项遇到问题，详见运行明细"
+        original = originals.get(number, {})
+        pdf = "待补齐"
+        if original.get("delivery_file"):
+            pdf = f"已保存 PDF（{original['page_count']} 页）"
+            if pdf_note := original.get("note"):
+                note = "。".join(filter(None, (note, pdf_note)))
+            if original.get("pdf_fetch") == "reused":
+                note = "。".join(filter(None, (note, "网站确认未更新，复用本地原文")))
+        elif original.get("pdf_status") == "verified_cover":
+            pdf = "原件已核验，副本待整理"
+        rows.append((number, title, labels[result["status"]], count, pdf, note))
+    summary = f"本轮查询 {len(rows)} 项食品伙伴网专项库，提取 {total:,} 条限量记录。"
+    if originals:
+        count = sum(bool(item.get("delivery_file")) for item in originals.values())
+        summary += f"已在 `documents/` 保存 {count} 份标准原文。"
+    if checked_at := report.get("originals_checked_at"):
+        summary += f"原文补采时间 {checked_at.replace('T', ' ')}。"
+    return write_markdown_report(output, "专项限量采集简报", report, summary,
+                                 ("标准号", "标准名称", "查询结果", "记录数", "标准原文", "说明"), rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=SOURCES, help="Collect one standard into its own output folder.")
@@ -254,6 +337,7 @@ def main():
     sources = [args.source] if args.source else SOURCES
     output = Path("output", f"foodmate-{args.source}" if args.source else "foodmate")
     collector = Collector(output)
+    previous = previous_pdf_results(output, "originals")
     report = {"status": "running", "started_at": datetime.now(BEIJING).isoformat(timespec="seconds"), "sources": {}}
     write_report(output, report)
     records = []
@@ -268,13 +352,15 @@ def main():
             report["sources"][source] = summary
             print(f"GB {source} {summary['status']}，{summary.get('records', 0)} 条", flush=True)
             write_report(output, report)
+        report["originals"] = collect_limit_originals(collector, sources, previous)
 
     failed = any(source["status"] == "failed" for source in report["sources"].values())
     if records and not failed:
         write_records(output, FIELDS, records)
-    report.update(status="failed" if failed else "completed", snapshot_updated=bool(records) and not failed)
+    report.update(status="failed" if failed else "completed", snapshot_updated=bool(records) and not failed,
+                  finished_at=datetime.now(BEIJING).isoformat(timespec="seconds"))
     write_report(output, report)
-    print(f"采集报告 {output / 'run_summary.json'}")
+    print(f"采集简报 {write_limits_brief(output, report)}")
     return int(failed)
 
 

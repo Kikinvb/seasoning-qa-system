@@ -5,6 +5,7 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
@@ -20,6 +21,45 @@ def write_report(output, report):
     temporary = output / "run_summary.tmp"
     temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(output / "run_summary.json")
+
+
+def write_markdown_report(output, title, report, summary, columns, rows):
+    lines = [f"# {title}", "", f"采集开始于 {report['started_at'].replace('T', ' ')}。"]
+    if finished_at := report.get("finished_at"):
+        lines.append(f"采集结束于 {finished_at.replace('T', ' ')}。")
+    if report["status"] == "failed":
+        lines.append("本轮采集有失败项。表内数量为本轮实际获得的结果，详见运行日志。")
+    if report["snapshot_updated"]:
+        lines.append("本轮结果已写入 CSV。")
+    lines.extend(["", summary, ""])
+
+    for row in (columns, ("---",) * len(columns), *rows):
+        cells = [escape(" ".join(str(value).split()), quote=False).replace("|", r"\|") for value in row]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines.extend(["", "[运行明细](run_summary.json)", ""])
+    markdown = "\n".join(lines)
+
+    started_at = datetime.fromisoformat(report["started_at"]).astimezone(BEIJING)
+    archive_root = output / "reports"
+    archive_root.mkdir(exist_ok=True)
+    timestamp = started_at.strftime("%Y-%m-%d_%H%M%S")
+    archive = archive_root / timestamp
+    sequence = 1
+    while True:
+        try:
+            archive.mkdir()
+            break
+        except FileExistsError:
+            sequence += 1
+            archive = archive_root / f"{timestamp}_{sequence}"
+    write_report(archive, report)
+    dated_report = archive / f"{started_at:%Y-%m-%d}_{title}.md"
+    dated_report.write_text(markdown, encoding="utf-8")
+
+    temporary = output / "run_summary.md.tmp"
+    temporary.write_text(markdown, encoding="utf-8")
+    temporary.replace(output / "run_summary.md")
+    return dated_report
 
 
 def write_records(output, fields, rows):
@@ -78,6 +118,10 @@ class Collector:
         response = self.session.get(url, timeout=(15, 60), allow_redirects=False,
                                     stream=True, headers=headers)
         try:
+            if response.status_code == 304 and headers and (
+                "If-None-Match" in headers or "If-Modified-Since" in headers
+            ):
+                return response, b""
             if 300 <= response.status_code < 400:
                 raise ValueError("Redirect requires checking and configuring the final URL")
             response.raise_for_status()
