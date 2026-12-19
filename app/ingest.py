@@ -16,22 +16,30 @@ from .table_import import NUMBER, docx_table_grid, pdf_table_grid, table_records
 
 FORMATS = {".pdf", ".docx", ".xlsx", ".csv"}
 SEED_FILE = Path(os.getenv("SEED_FILE", "/seed/食品安全知识库_知识条目.csv"))
-STANDARD = re.compile(r"(?<![a-z0-9])GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－]\s*\d{4})?", re.I)
+STANDARD = re.compile(r"(?<![a-z0-9])(?:GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－]\s*\d{4})?"
+                      r"|DBS\s*\d+\s*/\s*\d+\s*[-—–－]\s*\d{4})", re.I)
 CLAUSE = re.compile(r"第(?:[零一二三四五六七八九十百千]+|\d+(?:\.\d+)*)条")
 TABLE_CAPTION = re.compile(r"^(?:续\s*)?表\s*[A-Z]?\s*\d+(?:[.-]\d+)?(?:\s|[\u4e00-\u9fff]|$)")
 SECTION_START = re.compile(r"^\d+(?:\.\d+)+\s+[\u4e00-\u9fff]")
 JOINED_TABLE_VALUE = re.compile(r"(?:[≥≤]|[<>]=)\s*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB\s*[0-9])", re.I)
 TABLE_REVIEW = "表格单元格无法可靠分离，需对照原表核对。"
 STANDARD_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*(发布|实施)")
+PDF_DASHES = str.maketrans("—–－‐‑−⁃", "-------")
 COLLECTION_FIELDS = (
     "doc_id", "doc_title", "content", "source_url", "doc_number", "doc_type",
     "subcategory", "section", "published_at", "effective_at", "version", "status",
 )
 COLLECTION_DETAIL_FIELDS = (
     "position", "scope", "review_reason", "metric", "product_type", "grade",
-    "comparator", "limit_value", "unit", "test_method",
+    "comparator", "limit_value", "unit", "test_method", "issuer", "issued_by", "attribute",
+    "document_kind", "data_issue", "pdf_error", "review_note", "withdrawn_at", "replaces", "replaced_by",
 )
 COLLECTION_STATES = {"现行有效", "即将实施", "已废止/失效", "页面未明示", "参考信息（非规范文件）"}
+DOCUMENT_KIND_SQL = """coalesce(nullif(d.extra->>'document_kind', ''),
+    CASE WHEN d.category IN ('国家标准','地方标准','行业标准','企业标准','团体标准') THEN d.category
+         WHEN d.source_format = 'pdf' AND d.standard_no ~* '^DBS' THEN '地方标准'
+         WHEN d.source_format = 'pdf' AND d.standard_no ~* '^GB' THEN '国家标准'
+         WHEN d.authority_level IN ('标准','法律','行政法规','规章') THEN d.authority_level END)"""
 
 
 def standard_key(text):
@@ -155,18 +163,26 @@ def pdf_cover_metadata(data, filename):
     with pymupdf.open(stream=data, filetype="pdf") as pdf:
         if not len(pdf):
             return {}
-        cover = pdf[0].get_text(sort=True)
+        cover = pdf[0].get_text(sort=True).translate(PDF_DASHES)
     candidates = (STANDARD.fullmatch(line.strip()) for line in cover.splitlines()[:20])
     no = next((match for match in candidates if match), None)
     if no is None or "-" not in standard_key(no.group()):
         return {}
+    filename = filename.translate(PDF_DASHES)
+    # Archived PDF names replace the slash in a DBS designation with a hyphen.
+    filename = re.sub(r"(DBS\s*\d+)\s*-\s*(?=\d+\s*-\s*\d{4})", r"\1/", filename, flags=re.I)
     filename_code = STANDARD.search(filename)
     if filename_code and standard_key(filename_code.group()) != standard_key(no.group()):
         return {}
-    dates = {kind: date_or_none(value) for value, kind in STANDARD_DATE.findall(cover)}
-    metadata = {"standard_no": no.group(), "category": "国家标准"}
-    if dates.get("发布") and dates.get("实施") and dates["发布"] <= dates["实施"]:
-        metadata.update(publish_date=dates["发布"], effective_date=dates["实施"])
+    dates = {kind: set() for kind in ("发布", "实施")}
+    for value, kind in STANDARD_DATE.findall(cover):
+        dates[kind].add(date_or_none(value))
+    metadata = {"standard_no": no.group(), "category": "地方标准" if no.group().upper().startswith("DBS") else "国家标准"}
+    if all(len(values) == 1 for values in dates.values()):
+        published, = dates["发布"]
+        effective, = dates["实施"]
+        if published and effective and published <= effective:
+            metadata.update(publish_date=published, effective_date=effective)
     return metadata
 
 
@@ -265,6 +281,11 @@ def knowledge_filename(collection_name, version_date, revision):
 
 
 def normalize_collection_snapshot(data):
+    fields, rows = collection_rows(data)
+    return write_collection_rows(fields, rows)
+
+
+def collection_rows(data):
     reader = csv.DictReader(io.StringIO(csv_text(data), newline=None))
     columns = set(reader.fieldnames or ())
     identifier = "doc_id" if "doc_id" in columns else "record_id"
@@ -279,11 +300,89 @@ def normalize_collection_snapshot(data):
             rows.append(normalized)
     if not rows:
         raise ValueError("采集快照没有文档。")
+    return fields, rows
+
+
+def write_collection_rows(fields, rows):
     stream = io.StringIO(newline="")
     writer = csv.DictWriter(stream, fieldnames=fields)
     writer.writeheader()
     writer.writerows(sorted(rows, key=lambda row: row["doc_id"]))
     return stream.getvalue().encode("utf-8-sig")
+
+
+def combine_collection_parts(parts, manifest=None):
+    if manifest is None and len(parts) == 1:
+        fields, rows = collection_rows(parts[0][1])
+        return fields, rows, "full"
+    if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("mode") not in {"full", "delta"}:
+        raise ValueError("请选择采集脚本生成的 manifest.json 和本批全部 CSV 分卷。")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files or any(not isinstance(entry, dict) or
+            not isinstance(entry.get("name"), str) for entry in files):
+        raise ValueError("导入清单未列出有效的 CSV 分卷。")
+    submitted = dict(parts)
+    expected = {entry["name"] for entry in files}
+    missing = sorted(expected - submitted.keys())
+    if missing:
+        raise ValueError(f"缺少分卷：{'、'.join(missing)}。")
+    if len(submitted) != len(parts) or len(expected) != len(files) or submitted.keys() != expected:
+        raise ValueError("本批文件有重复或混入了其他批次的分卷。")
+    previous = manifest.get("previous_batch")
+    if previous is not None and (not isinstance(previous, str) or not re.fullmatch(r"[a-f0-9]{64}", previous)):
+        raise ValueError("导入清单的上一个批次标识无效。")
+    documents = set()
+    rows = []
+    fields = None
+    for entry in files:
+        name = entry["name"]
+        data = submitted[name]
+        if len(data) != entry.get("bytes") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+            raise ValueError(f"分卷 {name} 与导入清单中的校验信息不符。")
+        columns, records = collection_rows(data)
+        if fields is not None and fields != columns:
+            raise ValueError(f"分卷 {name} 的列与本批其他文件不一致。")
+        fields = columns
+        ids = {row["doc_id"] for row in records}
+        if shared := ids & documents:
+            raise ValueError(f"文档 {min(shared)} 分布在多个分卷中。")
+        documents.update(ids)
+        rows.extend(records)
+    if len(documents) != manifest.get("documents") or len(rows) != manifest.get("rows"):
+        raise ValueError("本批文档数或记录数与导入清单不一致。")
+    batch_id = hashlib.sha256((manifest["mode"] + (previous or "") + "".join(entry["sha256"] for entry in files)).encode()).hexdigest()
+    if batch_id != manifest.get("batch_id"):
+        raise ValueError("导入清单的批次校验值无效。")
+    return fields, rows, manifest["mode"]
+
+
+def merge_collection_upload(fields, rows, previous, mode):
+    from collections import defaultdict
+
+    incoming = defaultdict(list)
+    for row in rows:
+        incoming[row["doc_id"]].append(row)
+    if "" in incoming:
+        raise ValueError("采集快照包含缺少 doc_id 的记录。")
+    baseline = defaultdict(list)
+    if previous:
+        old_fields, old_rows = collection_rows(previous)
+        fields = COLLECTION_FIELDS + tuple(field for field in COLLECTION_DETAIL_FIELDS
+                                           if field in fields or field in old_fields)
+        for row in old_rows:
+            baseline[row["doc_id"]].append(row)
+    if mode == "delta" and not baseline:
+        raise ValueError("请先导入并发布该资料集的完整快照，再提交日常更新。")
+    def comparable(records):
+        return [tuple(row.get(field, "") for field in fields) for row in records]
+
+    summary = {"added": len(incoming.keys() - baseline.keys()),
+               "changed": sum(comparable(baseline[key]) != comparable(incoming[key])
+                              for key in incoming.keys() & baseline.keys()),
+               "removed": len(baseline.keys() - incoming.keys()) if mode == "full" else 0}
+    merged = {**baseline, **incoming} if mode == "delta" else incoming
+    summary.update(documents=len(merged), rows=sum(map(len, merged.values())))
+    return write_collection_rows(fields, (row for group in merged.values() for row in group)), summary
 
 
 def uploaded_csv_documents(data, *, collection=False):
@@ -304,12 +403,20 @@ def uploaded_csv_documents(data, *, collection=False):
             raise ValueError(f"CSV 第 {number} 条记录缺少文档标识、名称、内容或必填的标准号。")
         category = (row.get("subcategory") or "").strip()
         if not category and STANDARD.fullmatch(standard_no):
-            category = "国家标准"
+            category = "地方标准" if standard_key(standard_no).startswith("DBS") else "国家标准"
         metadata = {"title": title, "standard_no": standard_no or None, "source_format": "csv",
                     "category": category, "authority_level": "用户上传"}
+        extra = {}
+        for key, aliases in {
+            "issuer": ("issuer", "issued_by"), "document_kind": ("document_kind", "attribute", "doc_type"),
+            "data_issue": ("data_issue", "pdf_error"), "review_note": ("review_note",),
+        }.items():
+            value = next((item for column in aliases if (item := (row.get(column) or "").strip())), "")
+            if value:
+                extra[key] = value
         if collection:
             doc_type = (row.get("doc_type") or "").strip()
-            status = (row.get("status") or "").strip() or "参考信息（非规范文件）"
+            status = (row.get("status") or "").strip() or "页面未明示"
             if status not in COLLECTION_STATES:
                 raise ValueError(f"CSV 第 {number} 条记录的时效状态无法识别。")
             if doc_type in {"标准", "法律", "行政法规", "规章"}:
@@ -327,20 +434,26 @@ def uploaded_csv_documents(data, *, collection=False):
             metadata["file_uri"] = source_url
             metadata["version_label"] = (row.get("version") or "").strip() or None
             metadata["scope_text"] = (row.get("scope") or "").strip() or None
-            metadata["extra"] = {"collection_document_id": document_id}
-            for column, key in (("published_at", "publish_date"), ("effective_at", "effective_date")):
+            extra["collection_document_id"] = document_id
+            for column, key in (("published_at", "publish_date"), ("effective_at", "effective_date"),
+                                ("withdrawn_at", "withdrawn_date")):
                 value = (row.get(column) or "").strip()
                 if value and (parsed := date_or_none(value)) is None:
                     raise ValueError(f"CSV 第 {number} 条记录的日期应使用 YYYY-MM-DD 格式。")
                 metadata[key] = parsed if value else None
+            for column in ("replaces", "replaced_by"):
+                if value := (row.get(column) or "").strip():
+                    extra[column] = value
+        if extra:
+            metadata["extra"] = extra
         document, chunks = documents.setdefault(document_id, (metadata, []))
         if document != metadata:
             raise ValueError(f"CSV 第 {number} 条记录的文档信息与同一文档的其他记录不一致。")
         position = (row.get("position") or "").strip() or f"CSV 第 {number} 条记录"
         review = (row.get("review_reason") or "").strip() or None
         chunks.extend(parts(content, position, heading_path=row.get("section"), review_reason=review))
-    if collection:
-        for document, _ in documents.values():
+    for document, _ in documents.values():
+        if "extra" in document:
             document["extra"] = Jsonb(document["extra"])
     return documents.values()
 
@@ -371,7 +484,8 @@ def index_source(conn, source):
 
     with conn.transaction(), conn.cursor() as cursor:
         cursor.execute("DELETE FROM kb_document WHERE source_id=%s", (source["id"],))
-        if not index_documents(cursor, source["id"], documents):
+        reuse_from = source.get("replaces_id") if source["source_type"] == "collection" else None
+        if not index_documents(cursor, source["id"], documents, reuse_from=reuse_from):
             raise ValueError("未提取到文字。请检查文件内容；扫描版 PDF 经 OCR 后仍未识别到文字。")
         cursor.execute("UPDATE kb_source SET parse_status='ok' WHERE id=%s", (source["id"],))
 
@@ -401,9 +515,30 @@ def refresh_seed(conn, data):
         cursor.execute("UPDATE kb_source SET original_bytes=%s, content_hash=%s WHERE id=%s", (data, digest, source["id"]))
 
 
-def index_documents(cursor, source_id, documents):
+def embedding_text(document, chunk):
+    return " ".join(filter(None, [document.get("standard_no"), document["title"],
+                                  chunk.get("heading_path"), chunk["content"]]))
+
+
+def index_documents(cursor, source_id, documents, *, reuse_from=None):
     indexed = 0
+    previous_ids = {}
+    if reuse_from:
+        previous_ids = {item["external_id"]: item["id"] for item in cursor.execute(
+            "SELECT id, extra->>'collection_document_id' AS external_id FROM kb_document WHERE source_id=%s",
+            (reuse_from,),
+        ).fetchall()}
     for document, chunks in documents:
+        reused = {}
+        if reuse_from and document.get("extra"):
+            external_id = document["extra"].obj.get("collection_document_id")
+            if previous_id := previous_ids.get(external_id):
+                for old in cursor.execute(
+                    """SELECT d.title,d.standard_no,c.heading_path,c.content,c.embedding::text AS vector
+                       FROM kb_chunk c JOIN kb_document d ON d.id=c.document_id WHERE d.id=%s""",
+                    (previous_id,),
+                ).fetchall():
+                    reused[embedding_text(old, old)] = old["vector"]
         columns = ", ".join(document)
         placeholders = ", ".join(["%s"] * len(document))
         doc_id = cursor.execute(
@@ -411,19 +546,18 @@ def index_documents(cursor, source_id, documents):
             (source_id, *document.values()),
         ).fetchone()["id"]
         for batch in batched(enumerate(chunks, 1), 64):
-            texts = [
-                " ".join(filter(None, [document.get("standard_no"), document["title"],
-                                       chunk.get("heading_path"), chunk["content"]]))
-                for _, chunk in batch
-            ]
+            texts = [embedding_text(document, chunk) for _, chunk in batch]
+            missing = list(dict.fromkeys(text for text in texts if text not in reused))
+            if missing:
+                reused.update((text, vector_literal(vector)) for text, vector in zip(missing, vectors(missing), strict=True))
             rows = []
-            for (index, chunk), text, embedding in zip(batch, texts, vectors(texts), strict=True):
+            for (index, chunk), text in zip(batch, texts, strict=True):
                 clause = CLAUSE.search(chunk["content"][:40])
                 rows.append((
                     doc_id, chunk.get("external_entry_id"), clause.group() if clause else None,
                     chunk.get("heading_path"), chunk["content"], chunk.get("page_no"),
                     chunk["position"], chunk.get("seq", index), keyword_text(text),
-                    vector_literal(embedding), chunk.get("review_reason") or (TABLE_REVIEW if JOINED_TABLE_VALUE.search(chunk["content"]) else None),
+                    reused[text], chunk.get("review_reason") or (TABLE_REVIEW if JOINED_TABLE_VALUE.search(chunk["content"]) else None),
                 ))
             cursor.executemany(
                 """INSERT INTO kb_chunk

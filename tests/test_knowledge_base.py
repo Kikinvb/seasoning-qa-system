@@ -1,15 +1,136 @@
 import unittest
+import hashlib
 from io import BytesIO
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from app.ingest import JOINED_TABLE_VALUE, file_chunks, knowledge_filename, normalize_collection_snapshot, pdf_cover_metadata, seed_rows, uploaded_csv_documents
-from app.main import answer_implementation, has_valid_standard_citations
-from app.search import implementation_standard, requires_standard_evidence
+from app.ingest import (JOINED_TABLE_VALUE, combine_collection_parts, file_chunks, knowledge_filename,
+                        merge_collection_upload, normalize_collection_snapshot, pdf_cover_metadata, seed_rows,
+                        uploaded_csv_documents)
+from app.main import answer_implementation, has_grounded_measurements, has_valid_standard_citations, resolve_query_date
+from app.search import focus_terms, implementation_standard, operational_context, requires_standard_evidence, retrieve
 
 
 class KnowledgeBaseTests(unittest.TestCase):
+    def test_collection_bundle_rejects_missing_and_split_documents(self):
+        header = b"doc_id,doc_title,content,source_url\n"
+        parts = [("1.csv", header + b"a,First,one,https://example.org/a\n"),
+                 ("2.csv", header + b"b,Second,two,https://example.org/b\n")]
+        def manifest_for(files):
+            entries = [{"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in files]
+            batch = hashlib.sha256(("full" + "".join(entry["sha256"] for entry in entries)).encode()).hexdigest()
+            return {"version": 1, "mode": "full", "files": entries, "documents": 2, "rows": 2, "batch_id": batch}
+
+        self.assertEqual(len(combine_collection_parts(parts, manifest_for(parts))[1]), 2)
+        with self.assertRaisesRegex(ValueError, "缺少分卷"):
+            combine_collection_parts(parts[:1], manifest_for(parts))
+        with self.assertRaisesRegex(ValueError, "多个分卷"):
+            split = [parts[0], ("2.csv", parts[0][1])]
+            combine_collection_parts(split, manifest_for(split))
+
+    def test_collection_delta_upserts_withdrawal_date_without_removing_other_documents(self):
+        header = "doc_id,doc_title,content,source_url,doc_type,effective_at,withdrawn_at,status\n"
+        old = "a,First,one,https://example.org/a,标准,2024-01-01,,现行有效\n"
+        same = "b,Second,two,https://example.org/b,标准,2024-01-01,,现行有效\n"
+        change = "a,First,one,https://example.org/a,标准,2024-01-01,2026-12-19,已废止/失效\n"
+        fields, rows, _ = combine_collection_parts([("delta.csv", (header + change).encode())])
+        merged, overview = merge_collection_upload(fields, rows, (header + old + same).encode(), "delta")
+        self.assertEqual(overview, {"added": 0, "changed": 1, "removed": 0, "documents": 2, "rows": 2})
+        (first, _), (second, _) = uploaded_csv_documents(merged, collection=True)
+        self.assertEqual(first["withdrawn_date"], date(2026, 12, 19))
+        self.assertEqual(second["title"], "Second")
+
+    def test_query_date_preserves_its_origin(self):
+        today = date(2026, 12, 18)
+        self.assertEqual(resolve_query_date("什么时候实施？", None, today), (today, "default"))
+        self.assertEqual(resolve_query_date("截至12月20日是否实施？", None, today), (date(2026, 12, 20), "question"))
+        self.assertEqual(resolve_query_date("截至12月20日是否实施？", today, today), (today, "request"))
+        with self.assertRaises(ValueError):
+            resolve_query_date("截至2月30日是否实施？", None, today)
+
+    def test_collection_origin_and_review_notes_are_not_chunk_warnings(self):
+        raw = ("doc_id,doc_title,content,source_url,issuer,attribute,review_note,pdf_error\n"
+               "a,通知,正文,https://example.org/a,发布单位,监管工作通知,候选说明,附件缺失\n").encode()
+        (document, chunks), = uploaded_csv_documents(normalize_collection_snapshot(raw), collection=True)
+        self.assertEqual(document["extra"].obj, {"issuer": "发布单位", "document_kind": "监管工作通知",
+                                                  "review_note": "候选说明", "data_issue": "附件缺失",
+                                                  "collection_document_id": "a"})
+        self.assertIsNone(chunks[0]["review_reason"])
+
+    def test_operational_context_extracts_subject_and_requested_process(self):
+        self.assertEqual(operational_context("福建食品厂想按当地监管要求完善标签标识和审核机制"),
+                         (["福建"], ["标签标识", "审核机制"]))
+        self.assertEqual(operational_context("复合香辛料调味粉的出厂检验有哪些必检项目？"),
+                         (["香辛料", "调味粉"], ["出厂检验", "必检"]))
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_context_match_can_recall_an_eligible_clause_below_semantic_threshold(self, _vectors):
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        row = {"id": "foreword", "similarity": 0.2, "keyword_match": False,
+               "scope_hit": False, "term_hit": False, "clause_hit": False, "context_hits": 0}
+        conn.execute.return_value.fetchall.return_value = [row, {**row, "id": "body", "context_hits": 2}]
+        result = retrieve(conn, "香辛料调味粉出厂检验有哪些必检项目？", [], date(2026, 12, 18), False)
+        self.assertEqual(result, [{"id": "body"}])
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_sampling_follow_up_uses_previous_product_and_current_process(self, _vectors):
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        conn.execute.return_value.fetchall.return_value = []
+        previous = "复合香辛料调味粉的出厂检验有哪些必检项目？"
+        retrieve(conn, "那另外两项要隔多久抽一次？", [previous], date(2026, 12, 18), True)
+        self.assertEqual(conn.execute.call_args.args[1][5:7], (["香辛料", "调味粉"], ["抽检"]))
+        self.assertEqual(operational_context("那食用盐要隔多久抽一次？", previous), (["食用盐"], ["抽检"]))
+        self.assertEqual(operational_context("另外两项要隔多久抽一次？"), ([], ["抽检"]))
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_multi_standard_retrieval_preserves_scope_and_focused_evidence(self, _vectors):
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        unrelated = {"id": "other", "similarity": 0.9, "keyword_match": True, "term_hit": False, "scope_hit": False}
+        term = {**unrelated, "id": "term", "similarity": 0.1, "term_hit": True}
+        scope = {**unrelated, "id": "scope", "similarity": 0.1, "scope_hit": True}
+        conn.execute.return_value.fetchall.side_effect = [[term, unrelated], [scope]]
+        question = "仅依据 DBS 62/021-2026 和 GB 2721-2026，能否确认成品中苯并[a]芘的限量？"
+        self.assertEqual(focus_terms(question), ["苯并[a]芘"])
+        rows = retrieve(conn, question, [], date(2027, 12, 1), False)
+        self.assertEqual([(row["id"], row["evidence_role"]) for row in rows],
+                         [("term", "术语命中"), ("scope", "标准范围")])
+        params = [call.args[1] for call in conn.execute.call_args_list[1:]]
+        self.assertEqual([item[-5] for item in params], [["DBS62/021-2026"], ["GB2721-2026"]])
+
+    def test_focused_measurement_requires_the_term_and_value_in_the_cited_clause(self):
+        evidence = [
+            {"evidence_role": "术语命中", "content": "苯并[a]芘等应符合食品安全限值。另一指标为2 mg/kg。"},
+            {"evidence_role": "标准范围", "content": "食用盐中其他指标2 mg/kg。"},
+        ]
+        terms = ["苯并[a]芘"]
+        self.assertFalse(has_grounded_measurements("最高限量为2 mg/kg。[1]", evidence, terms))
+        self.assertFalse(has_grounded_measurements("最高限量为2 mg/kg。[2]", evidence, terms))
+        self.assertTrue(has_grounded_measurements("仅凭目前证据无法确认。[1]", evidence, terms))
+        evidence[0]["content"] = "苯并[a]芘的限量为2 mg/kg。"
+        self.assertTrue(has_grounded_measurements("限量为2 mg/kg。[1]", evidence, terms))
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_numbered_clause_uses_exact_evidence_when_available(self, _vectors):
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        row = {"id": "neighbor", "similarity": 0.9, "keyword_match": True,
+               "scope_hit": False, "term_hit": False, "clause_hit": False}
+        conn.execute.return_value.fetchall.return_value = [row, {**row, "id": "exact", "clause_hit": True}]
+        found = retrieve(conn, "DBS 62/021-2026 第4.1.6条有哪些要求？", [], date(2027, 7, 1), False)
+        self.assertEqual(found, [{"id": "exact"}])
+
     def test_implementation_question_keeps_exact_standard_version(self):
         self.assertEqual(
             implementation_standard("截至2026年11月30日，GB/T 18186—2025 是否已经实施？"),
@@ -48,6 +169,27 @@ class KnowledgeBaseTests(unittest.TestCase):
     def test_invalid_csv_encoding_has_actionable_import_error(self):
         with self.assertRaisesRegex(ValueError, "UTF-8"):
             list(file_chunks(b"invalid\xff", ".csv"))
+
+    @patch("pymupdf.open")
+    def test_cover_metadata_recognizes_dbs_and_normalizes_pdf_date_dashes(self, open_pdf):
+        pdf = open_pdf.return_value.__enter__.return_value
+        pdf.__len__.return_value = 1
+        cover = pdf.__getitem__.return_value
+        cover.get_text.return_value = "DBS 62/021—2026\n2026-12-03 发布\n2027-06-02 实施"
+        self.assertEqual(pdf_cover_metadata(b"", "DBS62- 021-2026_武威熏醋.pdf"), {
+            "standard_no": "DBS 62/021-2026", "category": "地方标准",
+            "publish_date": date(2026, 12, 3), "effective_date": date(2027, 6, 2),
+        })
+        self.assertEqual(pdf_cover_metadata(b"", "DBS62- 022-2026_不匹配.pdf"), {})
+        self.assertEqual(implementation_standard("DBS 62/021—2026 何时实施？"), "DBS62/021-2026")
+
+        cover.get_text.return_value = "GB 2721—2026\n2026⁃12⁃01 发布\n2027⁃12⁃01 实施"
+        self.assertEqual(pdf_cover_metadata(b"", "GB 2721-2026_食用盐.pdf"), {
+            "standard_no": "GB 2721-2026", "category": "国家标准",
+            "publish_date": date(2026, 12, 1), "effective_date": date(2027, 12, 1),
+        })
+        cover.get_text.return_value += "\n2028-01-01 实施"
+        self.assertNotIn("effective_date", pdf_cover_metadata(b"", "GB 2721-2026_食用盐.pdf"))
 
     def test_pdf_preserves_table_rows_and_glyph_order(self):
         import pymupdf

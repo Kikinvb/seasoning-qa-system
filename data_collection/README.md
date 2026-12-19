@@ -1,50 +1,98 @@
-# 食品伙伴网调味品资料采集
+# 食品伙伴网调味品资料采集与入库
 
-## 当前进展
+## 采集范围
 
-- 专项限量已采集 **5,572 行**，覆盖添加剂、真菌毒素、污染物和农药残留，并保存 **5 份对应的标准 PDF**。其中农残标准 `GB 2763-2026` 为封面标有「参考件」的公开附件。兽药标准 `GB 31650-2019` 已取得原文，食品伙伴网专项库按动物种类组织，调味品记录为 0 条。
-- 产品标准已采集 **34 个版本**，保存 **15 份核对过封面的 PDF**。CSV 共 **86 行**，含 34 行版本信息、26 条条款和 26 条表格记录。
-- 本轮补到香辛料调味品、鸡精调味料、黄豆酱的 PDF。剩余 6 份优先补齐，分别是蚝油、调味料酒、风味食用盐、调味品分类、孜然和酿造食醋。
+| 脚本 | 内容 | 默认输出目录（相对于 `data_collection/output/`） |
+| --- | --- | --- |
+| `foodmate.py` | 调味品相关的添加剂、真菌毒素、污染物、农药和兽药残留等专项限量，并检查标准新版和修改单 | `foodmate/` |
+| `foodmate_standards.py` | 「调味品」总列表和各子栏目的标准，保留不同年份的版本。取得 PDF 后核验封面并提取正文和表格 | `foodmate-product-standards/` |
+| `foodmate_laws.py` | 国家、地方、其他、国外法规的正文和附件链接。加 `--seasoning` 后只导出调味品相关法规与适用的通用要求 | `foodmate-laws-seasoning/`（调味品）或 `foodmate-laws/`（全栏目） |
 
-## 如何运行
+## 首轮导入知识库
 
-启动 Docker Desktop，在仓库根目录按需执行。
+### 1. 准备三份完整快照
+
+已有 `records.csv` 可以直接打包，无需重新采集。首次导入建议使用 **完整快照**。当前三批的检查结果如下，数量按 `doc_id` 和 CSV 数据行统计。
+
+| 页面中选哪个资料集 | 原始 CSV 所在目录（相对于 `output/`） | 文档数 | 数据行 | 分卷数 |
+| --- | --- | ---: | ---: | ---: |
+| 调味品产品标准 | `foodmate-product-standards/` | 5,288 | 8,777 | 1 |
+| 调味品专项限量 | `foodmate/` | 4 | 5,572 | 1 |
+| 调味品法规 | `foodmate-laws-seasoning/` | 2,034 | 81,755 | 7 |
+
+已打包时，在各输出目录查看 `import/latest.txt`，它指向最近生成的 `manifest.json`。确认清单里的 `mode` 为 `full`。重新打包可在仓库根目录执行下列命令。编辑过用于入库的工作副本时，也用同一方式为副本重新生成清单。
 
 ```powershell
-# 采集专项限量
-docker compose -f data_collection/compose.yaml run --rm --build foodmate
-
-# 采集产品标准
-docker compose -f data_collection/compose.yaml run --rm --build --entrypoint python foodmate foodmate_standards.py
+docker compose -f data_collection/compose.yaml build foodmate
+docker compose -f data_collection/compose.yaml run --rm --entrypoint python foodmate collector.py --package output/foodmate-product-standards/records.csv
+docker compose -f data_collection/compose.yaml run --rm --entrypoint python foodmate collector.py --package output/foodmate/records.csv
+docker compose -f data_collection/compose.yaml run --rm --entrypoint python foodmate collector.py --package output/foodmate-laws-seasoning/records.csv
 ```
 
-| 输出目录 | 内容 |
-| --- | --- |
-| `data_collection/output/foodmate/` | 专项限量 |
-| `data_collection/output/foodmate-product-standards/` | 正式产品标准 |
+打包会在 `import/<批次>/` 内生成清单和 CSV 分卷。同一 `doc_id` 始终在同一卷，自动切分目标为每卷最多 24 MiB。上传接口限制每卷 25 MiB、每批 256 MiB。
 
-## 采集规则
+### 2. 在页面提交草稿
 
-- **专项限量**从食品伙伴网的查询表格逐行提取指标、限值、单位和备注。HTML 是原始查询网页，完整标准 PDF 另行取得。简报分别记录网页提取结果和 PDF 的取得状态。
-- **产品标准**按完整标准号（含年份）记录名称、适用范围、实施日期和替代关系。取得 PDF 后，提取可可靠定位的条款并保留条号和页码。OCR 文字标记为待核对。已提取的表格按原表保留产品类别、等级、数值、单位和检验方法的对应关系。
-- **重复运行**会重新访问网页。上轮已核验的 PDF 若有网站返回的 `ETag` 或 `Last-Modified`，本轮会带上这些信息检查更新。网站返回 `304` 时复用本地原文，文件缺失或校验失败时重新下载。相同标准版本下，内容一致的原始文件按哈希复用。网页采集成功并取得记录后，整体更新 CSV。单份 PDF 获取失败时，已查到的目录信息仍可入表，简报标记原文状态，具体原因记录在 JSON 明细中。
-- **补原文**优先处理当前适用的版本。新版已实施且已取得原文时，旧版留作历史记录。过渡期仍适用的版本继续补齐，未实施的版本跟踪生效日期。产品标准报告的 `priority_missing` 列出优先项，`date_corrections` 记录已用官方来源核正的日期差异。
-- **后续接入更多网站**时，计划在同一批次按完整标准号汇总。任一来源取得并核验原文后，该版本记为已取得。各来源检查完仍缺的版本列入简报，单站问题保留在运行明细。
+1. 本地应用若尚未运行这版代码，在仓库根目录执行 `docker compose up -d --build app`，然后用管理员账号登录应用。
+2. 进入 **开发者工作台 → 知识库维护 → 导入采集快照**。每次选一个资料集，从同一批次目录同时选择 `manifest.json` 和它列出的全部 `records-*.csv`，再点 **提交草稿**。
+3. 在 **导入任务** 中等解析成功，再到文件列表或标准目录查看文档数、切片数和待核对原因。页面报告缺卷或校验失败时，按对应清单重新选取文件。三个资料集分别提交一次。
+
+### 3. 复核后发布
+
+**解析成功只表示资料已入库。** 发布后问答仍会跳过带 `review_reason` 的切片。采集来源和一般核对说明放在 `review_note`，OCR 条款、未识别的法规状态、列表与详情状态冲突等具体问题才留在 `review_reason`。实际核验结果以审核记录为准。
+
+先对照原文抽查常用产品的条款、单位、适用范围和时效。对带异常标记的内容，只在入库工作副本中清除已经核实的问题，再重新打包更新同一草稿。审核后在文件列表设为 **已发布**，用代表性问题核对引用的版本和条款。已有采集结果使用各目录 `import/latest.txt` 指向的新版分卷和清单，原始 CSV 已备份在该目录的 `import/backups/` 下。
+
+### 可选的单文件 API
+
+如需通过命令上传一份不超过 25 MiB 的 CSV，可在仓库根目录用 PowerShell 7 执行。多卷批次使用上面的页面入口。
+
+```powershell
+$baseUrl = 'http://127.0.0.1:8000'
+$credential = Get-Credential -UserName 'admin' -Message '请输入知识库管理员密码'
+$login = @{ username = $credential.UserName; password = $credential.GetNetworkCredential().Password } | ConvertTo-Json -Compress
+
+Invoke-RestMethod "$baseUrl/api/auth/login" -Method Post -ContentType 'application/json; charset=utf-8' -Body $login -SessionVariable kbSession -ErrorAction Stop | Out-Null
+
+Invoke-RestMethod "$baseUrl/api/sources/collections/foodmate-product-standards" -Method Put -WebSession $kbSession -Form @{
+    file = Get-Item 'data_collection/output/foodmate-product-standards/records.csv' -ErrorAction Stop
+    collection_name = '调味品产品标准'
+    category = '产品标准'
+} -ErrorAction Stop
+```
+
+已有资料集可省略 `collection_name`，系统会沿用登记名称。专项限量和法规的资料集标识分别为 `foodmate-seasoning` 和 `foodmate-regulations`。
+
+## 日常采集与更新
+
+在仓库根目录执行相应命令。已有完整采集基线时，默认检查增量。完成首轮发布后，可在同一个页面提交脚本生成的增量清单和分卷，审核通过后发布。服务器会保留已有文档，只有新增或检索文本变化的片段需要生成新向量。
+
+```powershell
+docker compose -f data_collection/compose.yaml run --rm --build foodmate
+docker compose -f data_collection/compose.yaml run --rm --build --entrypoint python foodmate foodmate_standards.py
+docker compose -f data_collection/compose.yaml run --rm --build --entrypoint python foodmate foodmate_laws.py --seasoning
+```
+
+- **增量扫描**从栏目前面开始，遇到连续两页的链接都见过时停止，每个栏目默认最多检查 20 页。网站如果把补录条目插到后面，本轮可能漏掉。报告中的「未发现更新」只覆盖本轮检查范围。需要扩大窗口可用 `--update-page-limit`。
+- **全量核对**时，产品标准或专项限量加 `--rebuild`。法规用 `--seasoning --output output/foodmate-laws-seasoning-rebuild` 在新目录遍历，便于和现有基线核对。专项限量默认先查版本与修改单，检测到变化时再读取相关限量表。
+- **试跑或续采**时，产品标准可用 `--catalog-preview`，法规可用 `--first-page`。法规从头采集或续采时，也可用 `--pages-per-run 50` 分批。中断后保留原输出目录和 `crawl_state.sqlite3`，用原命令续跑，同一目录一次只运行一个采集进程。
+- **增量按顺序提交**。报告没有新导入清单时，无需再次上传。已产生多批增量时按先后顺序提交；若缺了中间批次，可从当前 `records.csv` 重新打包完整快照，审核后接续。
 
 ## 输出文件
 
-| 路径 | 用途 |
+| 文件或目录 | 用途 |
 | --- | --- |
-| `records.csv` | 最近一次成功生成的结构化采集结果 |
-| `raw/` | 原始 HTML 和 PDF 按内容哈希保存，用于去重和追溯 |
-| `documents/` | 核对过封面的 PDF 副本，便于阅读和交付 |
-| `run_summary.md` | 最近一轮的文字简报和结果表 |
-| `run_summary.json` | 最近一轮的来源、原文状态及失败原因，`snapshot_updated` 记录 CSV 是否更新 |
-| `runs.jsonl` | 按事件追加的运行日志，主要记录请求重试和延后 |
-| `reports/日期_开始时间/` | 每轮独立归档的日期简报与对应的 JSON 明细 |
+| `records.csv` | 当前累计采集快照，保留 `doc_id`、`doc_title`、`content`、`source_url` 等入库字段 |
+| `import/` | 完整快照或增量的导入清单和分卷 |
+| `raw/`、`documents/` | 原始网页、已有 PDF，以及核验后生成的可读文件名副本 |
+| `run_summary.md`、`run_summary.json`、`reports/` | 最近一轮简报、运行明细及历史归档。用 `snapshot_updated` 确认是否写入了新 CSV |
 
-交付 PDF 按「完整标准号_标准全名_原文来源」命名，例如 `GB-T 15691-2026_香辛料调味品通用技术条件_食品伙伴网.pdf`。文件名里的斜杠用连字符表示，来源取 PDF 实际下载站点。报告的 `pdf_file` 指向哈希原件，`delivery_file` 指向可读副本。清理旧文件时，以 CSV 和当前及历史报告里的引用为准。
+产品标准「已采详情」表示保存了详情信息。PDF 状态 `verified_cover` 表示已保存并通过封面核验，`needs_review` 表示获取、核验或正文提取有问题，`metadata_only` 表示仅有详情信息。试跑、旧的全栏目法规、归档和问答评测目录不属于上述三批首轮快照。
 
-## 对接问答知识库
+## 采集脚本测试
 
-采集结果是本地待审核资料。管理员对照原文核实后，可通过 `PUT /api/sources/collections/{collection_key}` 提交 CSV 草稿。专项限量使用 `foodmate-seasoning`，产品标准使用 `foodmate-product-standards`。导入解析完成后，「文件列表」可下载资料包，「标准目录」可按标准编号查找文档。
+- `test_collector.py` 检查请求重试、`304 Not Modified`、分卷和增量扫描边界。
+- `test_foodmate.py` 检查专项标准的新版识别及修改单日期提取。
+- `test_foodmate_standards.py` 检查产品标准编号、PDF 核验与复用、备用来源、表格提取和版本替代判断。
+
+安装 `data_collection/requirements.txt` 中的依赖后，在仓库根目录运行 `python -m unittest discover -s data_collection`。

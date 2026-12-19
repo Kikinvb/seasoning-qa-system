@@ -1,9 +1,11 @@
 """Collect Foodmate's publicly listed standards data for seasonings."""
 
 import argparse
+import csv
 import hashlib
+import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -11,9 +13,10 @@ import pymupdf
 import requests
 from bs4 import BeautifulSoup
 
-from collector import BEIJING, Collector, write_markdown_report, write_records, write_report
+from collector import BEIJING, LIMITS_REVIEW_NOTE, Collector, write_markdown_report, write_records, write_report
 from foodmate_standards import (
-    export_verified_pdfs, fetch_standard_pdf, previous_pdf_results, save_evidence, verify_pdf_cover,
+    export_verified_pdfs, fetch_standard_pdf, previous_pdf_results, read_catalog, save_evidence,
+    standard_number, verify_pdf_cover,
 )
 
 
@@ -38,6 +41,13 @@ PUBLIC_ORIGINALS = {
     ),
 }
 ORIGINAL_NOTES = {"2763": "公开发布附件的封面标注「参考件」"}
+STANDARD_INDEX = "https://down.foodmate.net/standard/index.html"
+STANDARD_CATALOG = "https://down.foodmate.net/info/sort/5/15386.html"
+AMENDMENT_NAME = r"第[0-9一二三四五六七八九十]+号修改单"
+AMENDMENT = re.compile(
+    rf"(\d{{4}}-\d{{2}}-\d{{2}})[，,][^。]{{0,160}}?({AMENDMENT_NAME})发布"
+    r"[^。]{0,60}?自(\d{4}-\d{2}-\d{2})日起实施"
+)
 FIELDS = (
     "doc_id", "doc_title", "doc_number", "doc_type", "subcategory", "version",
     "published_at", "effective_at", "status", "scope", "section", "position",
@@ -45,9 +55,8 @@ FIELDS = (
     "comparator", "limit_value", "unit", "test_method", "query_category",
     "standard_food_code", "rule_context", "limit_text", "conditions",
     "function", "cns", "ins", "sample_part", "residue", "adi",
-    "category_url", "detail_url", "raw_file", "collected_at",
+    "category_url", "detail_url", "raw_file", "collected_at", "review_note",
 )
-REVIEW_REASON = "来自食品伙伴网整理页，待对照标准原文核实适用范围、条款及效力。"
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 SEPARATE_LIMIT = re.compile(
     rf"(≤|≥|<|>|=)?\s*({NUMBER})\s*(mg/kg|g/kg|[µμu]g/kg|mg/L|g/L|[µμu]g/L)?\s*(\*)?"
@@ -252,7 +261,7 @@ def collect_source(collector, source):
             **row, "doc_id": f"gb-{source}-{version}", "doc_number": number, "version": number,
             "doc_title": f"食品安全国家标准 {title}", "doc_type": "标准", "subcategory": "国家标准/调味品",
             "status": "页面未明示", "scope": "食品伙伴网公开调味品分类", "source_url": index,
-            "review_reason": REVIEW_REASON, "raw_file": raw_file, "collected_at": collected_at,
+            "review_note": LIMITS_REVIEW_NOTE, "raw_file": raw_file, "collected_at": collected_at,
         } for row in rows)
         summary["categories"].append({"category": category, "url": url, "raw_file": raw_file, "rows": len(rows)})
     if categories and not records and not summary["errors"]:
@@ -296,11 +305,57 @@ def collect_limit_originals(collector, sources, previous=None):
     return originals
 
 
+def monitored_links(page, sources):
+    links = {}
+    for anchor in page.select("a[href]"):
+        match = re.match(r"GB\s*(\d+)\s*[-—–]\s*(\d{4})(?!\d)", anchor.get_text(" ", strip=True))
+        if not match or match[1] not in sources or match[2] < SOURCES[match[1]][0]:
+            continue
+        target = urlsplit(urljoin(STANDARD_INDEX, anchor["href"]))
+        path = "/" + target.path.lstrip("/")
+        if target.netloc == "down.foodmate.net" and re.fullmatch(r"/standard/sort/\d+/\d+\.html", path):
+            links.setdefault(standard_number(match[0]), "https://down.foodmate.net" + path)
+    return links
+
+
+def collect_standard_updates(collector, sources):
+    links, errors, details, raw_files = {}, {}, {}, {}
+    for address in (STANDARD_CATALOG, STANDARD_INDEX):
+        try:
+            _, raw = collector.fetch(address)
+            raw_files[address] = save_evidence(collector.output, "standard-updates", raw, ".html")
+            for number, url in monitored_links(BeautifulSoup(raw, "html.parser"), sources).items():
+                links.setdefault(number, url)
+        except (requests.RequestException, OSError, ValueError) as exc:
+            errors[address] = str(exc)
+    for number, address in links.items():
+        try:
+            _, raw = collector.fetch(address)
+            page = BeautifulSoup(raw, "html.parser")
+            fields = read_catalog(page, number)
+            description = page.select_one(".bznr_box").get_text("", strip=True)
+            amendments = [{"title": item[2], "published_at": date.fromisoformat(item[1]).isoformat(),
+                           "effective_at": date.fromisoformat(item[3]).isoformat()} for item in AMENDMENT.finditer(description)]
+            dated = {item["title"] for item in amendments}
+            amendments.extend({"title": title, "published_at": "", "effective_at": ""}
+                              for title in sorted(set(re.findall(AMENDMENT_NAME, fields["doc_title"])) - dated))
+            fields.update(source_url=address, raw_file=save_evidence(collector.output, "standard-updates", raw, ".html"),
+                          amendments=amendments)
+            details[number] = fields
+        except (requests.RequestException, OSError, ValueError) as exc:
+            errors[address] = str(exc)
+    missing = [f"GB {source}" for source in sources
+               if not any(number.startswith(f"GB {source}-") for number in details)]
+    return {"standards": details, "errors": errors, "raw_files": raw_files, "missing": missing,
+            "checked_at": datetime.now(BEIJING).isoformat(timespec="seconds")}
+
+
 def write_limits_brief(output, report):
     labels = {"collected": "已采集", "no_matching_categories": "无匹配分类", "failed": "采集遇到问题"}
     rows = []
     total = 0
     originals = report.get("originals", {})
+    updates = report.get("standard_updates", {})
     for source, result in report["sources"].items():
         version, title, _, _ = SOURCES[source]
         number = f"GB {source}-{version}"
@@ -319,13 +374,34 @@ def write_limits_brief(output, report):
                 note = "。".join(filter(None, (note, "网站确认未更新，复用本地原文")))
         elif original.get("pdf_status") == "verified_cover":
             pdf = "原件已核验，副本待整理"
+        changes = []
+        for watched, item in sorted(updates.get("standards", {}).items()):
+            if not watched.startswith(f"GB {source}-"):
+                continue
+            if watched != number:
+                changes.append(f"{watched}（{item['effective_at'] or '实施日期待核对'}）")
+            for amendment in item["amendments"]:
+                effective = amendment["effective_at"]
+                changes.append(f"{amendment['title']}（{effective + ' 实施' if effective else '实施日期待核对'}）")
+        if changes:
+            note = "。".join(filter(None, (note, "、".join(changes))))
         rows.append((number, title, labels[result["status"]], count, pdf, note))
-    summary = f"本轮查询 {len(rows)} 项食品伙伴网专项库，提取 {total:,} 条限量记录。"
+    summary = (f"共 {len(rows)} 项食品伙伴网专项库，当前有 {total:,} 条限量记录。"
+               if report.get("incremental") else f"本轮查询 {len(rows)} 项食品伙伴网专项库，提取 {total:,} 条限量记录。")
+    if report.get("incremental"):
+        refreshed = [f"GB {source}" for source in report["refreshed_sources"]]
+        summary += f"本轮重新获取分类表：{'、'.join(refreshed) if refreshed else '无'}。"
     if originals:
         count = sum(bool(item.get("delivery_file")) for item in originals.values())
         summary += f"已在 `documents/` 保存 {count} 份标准原文。"
     if checked_at := report.get("originals_checked_at"):
         summary += f"原文补采时间 {checked_at.replace('T', ' ')}。"
+    if updates:
+        summary += f"标准栏目核对 {len(updates['standards'])} 个版本。"
+        if checked_at := updates.get("checked_at"):
+            summary += f"栏目核对时间 {checked_at.replace('T', ' ')}。"
+        if updates["errors"] or updates["missing"]:
+            summary += "部分标准更新未确认，详见运行明细。"
     return write_markdown_report(output, "专项限量采集简报", report, summary,
                                  ("标准号", "标准名称", "查询结果", "记录数", "标准原文", "说明"), rows)
 
@@ -333,31 +409,57 @@ def write_limits_brief(output, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", choices=SOURCES, help="Collect one standard into its own output folder.")
+    parser.add_argument("--rebuild", action="store_true", help="重新采集所选专项的全部限量表")
     args = parser.parse_args()
     sources = [args.source] if args.source else SOURCES
     output = Path("output", f"foodmate-{args.source}" if args.source else "foodmate")
     collector = Collector(output)
     previous = previous_pdf_results(output, "originals")
-    report = {"status": "running", "started_at": datetime.now(BEIJING).isoformat(timespec="seconds"), "sources": {}}
-    write_report(output, report)
-    records = []
+    try:
+        prior = json.loads((output / "run_summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        prior = {}
+    incremental = not args.rebuild and (output / "records.csv").is_file() and bool(prior.get("sources"))
+    report = {"status": "running", "started_at": datetime.now(BEIJING).isoformat(timespec="seconds"), "sources": {},
+              "incremental": incremental, "refreshed_sources": []}
+    records = {}
+    if incremental:
+        with (output / "records.csv").open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                records.setdefault(row["doc_id"], []).append(row)
+    def observed_versions(updates, source):
+        return {number: {field: item.get(field) for field in ("status", "published_at", "effective_at", "withdrawn_at", "amendments")}
+                for number, item in updates.get("standards", {}).items() if number.startswith(f"GB {source}-")}
+
     with collector.session:
+        report["standard_updates"] = collect_standard_updates(collector, sources)
         for source in sources:
-            print(f"正在核对 GB {source} 的分类和规则", flush=True)
+            changes = observed_versions(report["standard_updates"], source)
+            previous_changes = observed_versions(prior.get("standard_updates", {}), source)
+            old_source = prior.get("sources", {}).get(source, {})
+            if incremental and old_source.get("status") in {"collected", "no_matching_categories"} and (not changes or changes == previous_changes):
+                report["sources"][source] = old_source
+                print(f"GB {source} 未发现版本或修改单变化，复用限量表。", flush=True)
+                continue
+            report["refreshed_sources"].append(source)
+            print(f"正在更新 GB {source} 的分类和规则", flush=True)
             try:
                 rows, summary = collect_source(collector, source)
-                records.extend(rows)
+                number = f"gb-{source}-{SOURCES[source][0]}"
+                if summary["status"] != "failed":
+                    records[number] = rows
             except (requests.RequestException, ValueError) as exc:
                 summary = {"status": "failed", "errors": [{"error": str(exc)}]}
             report["sources"][source] = summary
             print(f"GB {source} {summary['status']}，{summary.get('records', 0)} 条", flush=True)
-            write_report(output, report)
-        report["originals"] = collect_limit_originals(collector, sources, previous)
+        report["originals"] = {**previous, **collect_limit_originals(collector, report["refreshed_sources"], previous)}
 
     failed = any(source["status"] == "failed" for source in report["sources"].values())
-    if records and not failed:
-        write_records(output, FIELDS, records)
-    report.update(status="failed" if failed else "completed", snapshot_updated=bool(records) and not failed,
+    snapshot_updated = any(records.values()) and not failed and bool(report["refreshed_sources"])
+    if snapshot_updated:
+        report["import_manifest"] = write_records(output, FIELDS, (row for group in records.values() for row in group), incremental=incremental)
+        snapshot_updated = bool(report["import_manifest"])
+    report.update(status="failed" if failed else "completed", snapshot_updated=snapshot_updated,
                   finished_at=datetime.now(BEIJING).isoformat(timespec="seconds"))
     write_report(output, report)
     print(f"采集简报 {write_limits_brief(output, report)}")

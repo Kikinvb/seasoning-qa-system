@@ -4,5 +4,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr t
 ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY collector.py foodmate.py foodmate_standards.py ./
+COPY collector.py foodmate.py foodmate_standards.py foodmate_laws.py ./
 ENTRYPOINT ["python", "foodmate.py"]

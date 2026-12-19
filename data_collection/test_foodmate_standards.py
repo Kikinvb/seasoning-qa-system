@@ -4,11 +4,30 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import requests
+from bs4 import BeautifulSoup
 
 from collector import Collector
 from foodmate_standards import (
-    export_verified_pdfs, fetch_standard_pdf, original_follow_up, read_graded_table, save_evidence, verify_pdf_cover,
+    PUBLICATION_PAGES, collect_product_original, export_verified_pdfs, fetch_standard_pdf, original_follow_up,
+    publication_pdf, read_catalog, read_graded_table, save_evidence, verify_pdf_cover,
 )
+
+
+class CatalogNumberTests(unittest.TestCase):
+    def test_reads_full_catalog_numbers_with_uncommon_formats(self):
+        for number, title in (
+            ("T/NMSP .MZB04.04-2024", "草原盐湖食用盐"),
+            ("T/NMSP .MZB01.42-2024", "开鲁红辣椒酱"),
+            ("T/511500YBFIA 04-2023", "调味汁"),
+            ("Q/Q/KH 0004 S-2021", "半固态调味料"),
+            ("KJ 201801", "辣椒制品中苏丹红I的快速检测"),
+            ("GB/T 15691-2026", "香辛料调味品通用技术条件"),
+        ):
+            with self.subTest(number=number):
+                html = f'<div class="pos"><a>{number} {title}</a></div>'
+                record = read_catalog(BeautifulSoup(html, "html.parser"), number)
+                self.assertEqual(record["doc_number"], number)
+                self.assertEqual(record["doc_title"], title)
 
 
 class GradedTableTests(unittest.TestCase):
@@ -149,6 +168,45 @@ class PdfFetchTests(unittest.TestCase):
             self.assertEqual(evidence["pdf_validators"], {"ETag": '"new"'})
             self.assertEqual(save_evidence(output, "gb-2760-2024", content, ".pdf"), raw_path)
             self.assertEqual((output / raw_path).read_bytes(), pdf)
+
+
+class PublicationFallbackTests(unittest.TestCase):
+    def test_matches_exact_version_and_same_site_attachment(self):
+        page = "https://example.gov.cn/standards/detail.htm"
+        html = b"""
+            <title>GB 2717-2018 standard</title>
+            <a href="old.pdf">GB 2717-2003.pdf</a>
+            <a href="https://other.example/file.pdf">GB 2717-2018.pdf</a>
+            <a href="./current.pdf#page=1">GB2717-2018.pdf</a>
+        """
+        self.assertEqual(publication_pdf(page, html, "GB 2717-2018"),
+                         "https://example.gov.cn/standards/current.pdf")
+        with self.assertRaisesRegex(ValueError, "未确认标准编号"):
+            publication_pdf(page, html, "GB 2717-2003")
+
+    def test_failed_primary_then_verified_publication_keeps_one_original(self):
+        with TemporaryDirectory() as directory:
+            collector = Collector(directory)
+            source = {"pdf_url": "https://example.org/primary.pdf"}
+            number = "GB 2717-2018"
+            metadata = {"doc_number": number, "doc_id": "gb-2717-2018"}
+            evidence = {"pdf_status": "metadata_only"}
+            html = b'<title>GB 2717-2018</title><a href="./file.pdf">GB2717-2018.pdf</a>'
+            pdf = b"%PDF-government"
+            clause = {"coverage": "原文条款", "content": "正文"}
+            with patch.object(collector, "fetch", return_value=(None, html)) as get_page, patch(
+                "foodmate_standards.fetch_standard_pdf",
+                side_effect=[requests.ConnectionError("timeout"), pdf],
+            ), patch("foodmate_standards.read_pdf_rows", return_value=[clause]):
+                rows = collect_product_original(collector, metadata, source, evidence, None)
+
+            get_page.assert_called_once_with(PUBLICATION_PAGES[number])
+            self.assertEqual(rows, [clause])
+            self.assertEqual(evidence["pdf_status"], "verified_cover")
+            self.assertEqual([item["status"] for item in evidence["pdf_attempts"]], ["failed", "verified_cover"])
+            self.assertEqual(metadata["source_url"], evidence["pdf_url"])
+            self.assertEqual((collector.output / evidence["pdf_file"]).read_bytes(), pdf)
+            self.assertEqual(len(list((collector.output / "raw").rglob("*.pdf"))), 1)
 
 
 if __name__ == "__main__":

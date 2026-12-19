@@ -141,6 +141,10 @@ header {background: var(--surface); display: flex; align-items: center; justify-
 .file-button input {position: absolute; inset: 0; opacity: 0; cursor: pointer}
 .evidence {width: min(380px, 40vw); flex: none; background: white; border-left: 1px solid var(--border); padding: 1rem; overflow: auto; overflow-wrap: anywhere}
 .evidence-top {display: flex; justify-content: space-between; align-items: center}
+.citation-details {display: grid; gap: .45rem; margin: .85rem 0 1rem; padding: .8rem 0; border-block: 1px solid var(--border); font-size: .875rem; line-height: 1.45}
+.citation-details > div {display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: .75rem}
+.citation-details dt {font-weight: 600; white-space: nowrap}
+.citation-details dd {margin: 0; min-width: 0}
 .excerpt {margin: 1rem 0; background: #eff5fa; padding: .85rem; border-radius: .6rem}
 @media (max-width: 760px) {
   .layout {flex-direction: column}

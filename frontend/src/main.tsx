@@ -14,9 +14,44 @@ const logo = new URL('./logo.svg', import.meta.url).href
 
 type Chat = {id: string; title: string; updated_at?: string}
 type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
-type LibraryDocument = {id: string; title: string; standard_no: string | null; file_uri: string | null; source_id: string; category: string; category_group: string; filename: string; publication: string; review_chunks: number}
+type DocumentOrigin = {source_type?: string; issuer?: string | null; document_kind?: string | null; data_issue?: string | null}
+type LibraryDocument = DocumentOrigin & {id: string; title: string; standard_no: string | null; file_uri: string | null; source_id: string; category: string; category_group: string; filename: string; publication: string; review_chunks: number; review_reasons?: string[]}
 type UploadAttempt = {id?: number; created_at: string; target: string; status_code: number | null; upload_request_id: string; upload_detail: string | null}
-type Citation = {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; effective_date: string | null; heading_path: string | null; scope_text: string | null}
+type Citation = DocumentOrigin & {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; publish_date?: string | null; effective_date: string | null; withdrawn_date?: string | null; heading_path: string | null; scope_text: string | null}
+
+const sourceChannels: Record<string, string> = {upload: '用户上传', collection: '采集导入', foodmate: '种子资料导入', managed_bundle: '托管资料包'}
+
+function OriginDetails({source_type, issuer, document_kind}: DocumentOrigin) {
+  const fields = [issuer && `发布机关 ${issuer}`, document_kind && `文件性质 ${document_kind}`,
+    source_type && sourceChannels[source_type] && `入库渠道 ${sourceChannels[source_type]}`].filter(Boolean)
+  return fields.length ? <p>{fields.join(' · ')}</p> : null
+}
+
+function CitationDetails({citation}: {citation: Citation}) {
+  const key = (text: string) => text.normalize('NFKC').replace(/\s/g, '').replace(/[—–]/g, '-')
+  const title = key(citation.title)
+  const number = citation.standard_no && !title.includes(key(citation.standard_no)) ? citation.standard_no : null
+  const version = citation.version_label && key(citation.version_label) !== key(citation.standard_no ?? '')
+    && !title.includes(key(citation.version_label)) ? citation.version_label : null
+  const headings = [...new Set([citation.heading_path, citation.position].filter(value => value && value !== '正文'))]
+  const reference = citation.status === '参考信息（非规范文件）' || citation.document_kind?.endsWith('通知')
+  const fields = [
+    ['所在位置', headings.join(' · ')],
+    ['文件编号', number],
+    ['版本', version],
+    ['发布机关', citation.issuer],
+    ['文件性质', citation.document_kind],
+    ['入库渠道', citation.source_type && sourceChannels[citation.source_type]],
+    ['发布日期', citation.publish_date],
+    ['实施日期', !reference ? citation.effective_date : null],
+    ['废止日期', citation.withdrawn_date],
+    ['效力状态', !reference && citation.status !== '页面未明示' ? citation.status : null],
+    ['适用范围', citation.scope_text],
+  ].filter(([, value]) => value)
+  return fields.length ? <dl className="citation-details">{fields.map(([label, value]) =>
+    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+  )}</dl> : null
+}
 type Message = {role: 'user' | 'assistant'; content: string; citations: Citation[]}
 type StreamEvent = {type: 'text' | 'error'; value: string} | {type: 'citations'; value: Citation[]} | {type: 'done'; value: true}
 
@@ -104,6 +139,83 @@ type User = {id: string; username: string; role: string; active?: boolean}
 const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','标准资料包','文献资料','业务资料']
 const standardCategories = ['国家标准', '行业标准', '地方标准', '企业标准']
 const roles: Record<string, string> = {user: '员工', admin: '管理员'}
+
+const collectionChoices = [
+  {key: 'foodmate-seasoning', name: '调味品专项限量', category: '专项限量'},
+  {key: 'foodmate-product-standards', name: '调味品产品标准', category: '产品标准'},
+  {key: 'foodmate-regulations', name: '调味品法规', category: '政策法规'},
+]
+
+type CollectionManifest = {mode: 'full' | 'delta'; generated_at: string; documents: number; rows: number; collection_key?: string; files: {name: string; bytes: number}[]}
+type CollectionImportResult = {duplicate: boolean; summary: {added: number; changed: number; removed: number; documents: number; rows: number}}
+
+function CollectionImport({onImported}: {onImported: () => Promise<void>}) {
+  const [key, setKey] = useState(collectionChoices[0].key)
+  const [selection, setSelection] = useState<File[]>([])
+  const [manifest, setManifest] = useState<CollectionManifest>()
+  const [error, setError] = useState('')
+  const [result, setResult] = useState<CollectionImportResult>()
+  const [loading, setLoading] = useState(false)
+
+  async function select(files: File[]) {
+    setSelection([]); setManifest(undefined); setError(''); setResult(undefined)
+    if (!files.length) return
+    try {
+      const manifests = files.filter(file => file.name.toLowerCase().endsWith('.json'))
+      const csv = files.filter(file => file.name.toLowerCase().endsWith('.csv'))
+      if (manifests.length > 1 || !csv.length || csv.length + manifests.length !== files.length) throw new Error('请选择同一批次的一份清单和全部 CSV。')
+      if (!manifests.length && csv.length !== 1) throw new Error('上传多个 CSV 时，请同时选择导入清单。')
+      if (manifests.length) {
+        const info: CollectionManifest = JSON.parse(await manifests[0].text())
+        if (!Array.isArray(info.files) || !['full', 'delta'].includes(info.mode)) throw new Error('导入清单格式无效。')
+        const missing = info.files.filter(entry => !csv.some(file => file.name === entry.name))
+        if (missing.length) throw new Error(`缺少分卷 ${missing.map(entry => entry.name).join('、')}`)
+        if (csv.length !== info.files.length || info.files.some(entry => !csv.some(file => file.name === entry.name && file.size === entry.bytes))) {
+          throw new Error('所选 CSV 的数量或大小与导入清单不一致。')
+        }
+        if (info.collection_key && collectionChoices.some(choice => choice.key === info.collection_key)) setKey(info.collection_key)
+        setManifest(info)
+      }
+      setSelection(files)
+    } catch (cause) {setError(cause instanceof Error ? cause.message : '读取导入清单失败。')}
+  }
+
+  async function submit() {
+    const choice = collectionChoices.find(item => item.key === key)
+    if (!choice || !selection.length || loading) return
+    setLoading(true); setError(''); setResult(undefined)
+    try {
+      const path = '/sources/collections/' + key
+      const existing = await api<{collection_name: string | null}[]>(path)
+      const form = new FormData()
+      form.append('category', choice.category)
+      if (!existing.length) form.append('collection_name', choice.name)
+      for (const file of selection) form.append(file.name.toLowerCase().endsWith('.json') ? 'manifest' : 'file', file)
+      const imported = await api<CollectionImportResult>(path, {method: 'PUT', body: form})
+      setResult(imported)
+      setSelection([]); setManifest(undefined)
+      await onImported()
+    } catch (cause) {setError(cause instanceof Error ? cause.message : '导入失败。')}
+    finally {setLoading(false)}
+  }
+
+  return <div className="upload-box">
+    <h2>导入采集快照</h2>
+    <p>选择一个 CSV，或同时选择导入清单和它列出的全部分卷。</p>
+    <div className="actions">
+      <select aria-label="采集资料集" value={key} disabled={loading} onChange={event => {setKey(event.target.value); setResult(undefined)}}>
+        {collectionChoices.map(choice => <option key={choice.key} value={choice.key}>{choice.name}</option>)}
+      </select>
+      <label className="file-button">选择快照文件<input type="file" multiple accept=".csv,.json" disabled={loading}
+        onChange={event => {void select(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
+      <button type="button" className="primary" disabled={loading || !selection.length} onClick={() => void submit()}>{loading ? '正在校验并提交…' : '提交草稿'}</button>
+    </div>
+    {manifest && <p>{manifest.mode === 'delta' ? '增量更新' : '完整快照'} · {manifest.generated_at} · {manifest.files.length} 卷 · {manifest.documents} 份文档 · {manifest.rows} 条记录</p>}
+    {!manifest && selection.length === 1 && <p>完整快照 · {selection[0].name}</p>}
+    {error && <p role="alert">{error}</p>}
+    {result && <p role="status">{result.duplicate ? '相同快照已提交。' : `已提交草稿。新增 ${result.summary.added} 份，更新 ${result.summary.changed} 份，移除 ${result.summary.removed} 份，共 ${result.summary.documents} 份。请在文件列表核对解析结果并发布。`}</p>}
+  </div>
+}
 
 function ResourceModal({label, onClose, children}: {label: string; onClose: () => void; children: ReactNode}) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -501,7 +613,8 @@ function App({user}: {user: User}) {
           <div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p>
             <small>{source.documents} 份文档 · {source.chunks} 条切片</small>
             {source.parse_error && <p className="task-error">{source.parse_error}</p>}
-            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 段表格待核对，已排除出问答检索。</p>}
+            <OriginDetails source_type={source.source_type} />
+            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
           </div>
           <div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
             {(source.parse_status === 'failed' || canReparse(source)) && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>
@@ -528,6 +641,7 @@ function App({user}: {user: User}) {
           </div>
         </div>
         }
+        {managing && <CollectionImport onImported={refreshSources} />}
         <div className="actions" aria-label="知识库视图">
           <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => setLibraryView('files')}>文件列表</button>
           <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!standardCategories.includes(categoryFilter)) setCategoryFilter('')}}>标准目录</button>
@@ -567,7 +681,9 @@ function App({user}: {user: User}) {
           {filteredDocuments.map(item => <article className="source" key={item.id}>
             <div><strong>{item.title}</strong><p>{[item.standard_no, item.category, publicationLabels[item.publication]].filter(Boolean).join(' · ')}</p>
               <small>所属资料包 {item.filename}</small>
-              {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 段表格待核对</p>}
+              <OriginDetails {...item} />
+              {item.data_issue && <p className="task-error">{item.data_issue}</p>}
+              {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 个片段待核对{item.review_reasons?.length ? ` · ${item.review_reasons.join('；')}` : ''}</p>}
             </div>
             <div className="actions">
               {item.file_uri && /^https?:\/\//i.test(item.file_uri) && <a href={item.file_uri} target="_blank" rel="noreferrer">查看来源</a>}
@@ -599,9 +715,8 @@ function App({user}: {user: User}) {
     {citation && <aside className="evidence">
       <div className="evidence-top"><strong>引用来源</strong><button onClick={() => setCitation(undefined)} aria-label="关闭引用">×</button></div>
       <h2>{citation.title}</h2>
-      <p>{[citation.standard_no, citation.version_label, citation.position, citation.heading_path].filter(Boolean).join(' · ')}</p>
-      <p>{citation.status}{citation.effective_date ? ' · 实施日期 ' + citation.effective_date : ''}</p>
-      {citation.scope_text && <p>适用范围 · {citation.scope_text}</p>}
+      <CitationDetails citation={citation} />
+      {citation.data_issue && <p className="task-error">{citation.data_issue}</p>}
       <div className="excerpt">{citation.content}</div>
       {citation.file_uri && /^https?:\/\//i.test(citation.file_uri)
         ? <a href={citation.file_uri} target="_blank" rel="noreferrer">打开来源网页 ↗</a>

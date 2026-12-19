@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+import unicodedata
 from .auth import hash_password, verify_password, token_hash
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -25,14 +26,17 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .ingest import FORMATS, SEED_FILE, index_source, knowledge_filename, normalize_collection_snapshot, queue_source, refresh_seed
-from .search import implementation_evidence, implementation_standard, requires_standard_evidence, retrieve
+from .ingest import (DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, combine_collection_parts, index_source,
+                     knowledge_filename, merge_collection_upload, queue_source, refresh_seed)
+from .search import (focus_terms, implementation_evidence, implementation_standard, requires_standard_evidence,
+                     retrieve, standard_references)
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
 from .warning import router as warning_router
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT.parent / "frontend" / "dist"
 LIMIT = 25 * 1024 * 1024
+COLLECTION_BUNDLE_LIMIT = 256 * 1024 * 1024
 COLLECTION_KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 log = logging.getLogger(__name__)
 active_sessions = set()
@@ -42,13 +46,65 @@ QUERY_DATE = re.compile(
 )
 EVIDENCE_RULE = ("标准类结论须引用直接支持结论的适用条款或标准元数据。"
                  "依据不足时明确说明本次未检索到可核实的依据，不得据此推断该标准没有规定。"
-                 "按用户指定的查询日期判断；已公开但尚未实施的版本不得用于当日的适用性判断。")
+                 "按用户指定的查询日期判断；已公开但尚未实施的版本不得用于当日的适用性判断。"
+                 "资料没有明示效力或适用时间时，不能仅凭发布日期确认现行效力。"
+                 "按日期来源表述：question 是用户在问题中写明的日期，request 是接口传入的查阅日期，"
+                 "default 是系统按北京时间当天取值。只有 question 可以说‘你在问题中指定的日期’，其余说‘本次按该日期查询’。"
+                 "判断法规或标准是否适用时，先写明原文能核实的地区、产品、对象或条件，并引用对应范围条款。"
+                 "范围不足以判断时说明缺少的条件；仅回答日期或复述条文时，无需扩展到未问的适用性判断。"
+                 "入库渠道、发布机关和文件性质是不同信息。用户上传或采集导入只表示获取方式。"
+                 "询问监管通知时，核对发布地区和文件性质，区分通知的工作要求、通知引用的标准和企业自选做法。"
+                 "询问必检项目或抽检频次时，引用列明项目或频次的正文条款，前言只用于说明版本变化。")
 NO_STANDARD_EVIDENCE = "本次未找到可引用的条款或标准信息，无法确认这项要求。"
+MULTI_EVIDENCE_RULE = (
+    "按点名的标准分别说明证据。标为‘标准范围’的片段只用于说明适用对象；"
+    "术语命中只说明片段提到了该术语，转引其他标准不等于给出了限量。"
+    "逐句引用，只引用直接支持该句的片段，省略微生物或其他指标等无关旁证。"
+    "如果没有直接支持所问成品、指标、数值和单位的条款，明确说无法确认具体限量。"
+)
+MEASUREMENT = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?(?:[-~至]\d+(?:\.\d+)?)?)"
+                         r"(μg/kg|ug/kg|mg/kg|g/kg|g/100g|微克/千克|毫克/千克|克/千克|克/100克)", re.I)
 
 
 def has_valid_standard_citations(answer, count):
     numbers = re.findall(r"\[([1-9][0-9]{0,2})\]", answer)
     return bool(numbers) and all(int(number) <= count for number in numbers)
+
+
+def resolve_query_date(question, requested, today):
+    if requested is not None:
+        return requested, "request"
+    match = QUERY_DATE.search(question)
+    if not match:
+        return today, "default"
+    year, month, day = match.groups()
+    return date(int(year) if year else today.year, int(month), int(day)), "question"
+
+
+def measurements(text):
+    normalized = unicodedata.normalize("NFKC", text.lower()).translate(str.maketrans("—–～", "--~"))
+    normalized = re.sub(r"\s+", "", normalized)
+    return set(MEASUREMENT.findall(normalized))
+
+
+def has_grounded_measurements(answer, evidence, terms):
+    for paragraph in re.split(r"\n\s*\n", answer):
+        amounts = measurements(paragraph)
+        if not amounts:
+            continue
+        references = {int(n) for n in re.findall(r"\[([1-9][0-9]{0,2})\]", paragraph)}
+        grounded = set()
+        for n in references:
+            item = evidence[n - 1] if n <= len(evidence) else {}
+            if item.get("evidence_role") != "术语命中":
+                continue
+            for sentence in re.split(r"[。；]", unicodedata.normalize("NFKC", item["content"])):
+                if any(term in re.sub(r"\s+", "", sentence.lower()) for term in terms):
+                    grounded.update(measurements(sentence))
+        if not amounts <= grounded:
+            return False
+    return True
+
 
 SYSTEM = """你是通用问答助手，擅长调味品食品安全。直接回答用户的问题。
 简单问题直接给结论。较长的回答用短段落和必要的 Markdown 小标题或列表组织，
@@ -78,7 +134,7 @@ def run_worker(pool, stop):
                     """UPDATE kb_source SET parse_status='processing'
                        WHERE id=(SELECT id FROM kb_source WHERE parse_status='pending' AND archived_at IS NULL
                        ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-                       RETURNING id, filename, original_bytes, source_type"""
+                       RETURNING id, filename, original_bytes, source_type, replaces_id"""
                 ).fetchone()
                 if source:
                     try:
@@ -494,7 +550,11 @@ def document_catalog():
                            WHEN d.category LIKE '%地方标准%' THEN '地方标准'
                            WHEN d.category LIKE '%企业标准%' THEN '企业标准'
                            ELSE s.category END AS category_group,
-                      s.filename, s.publication,
+                      s.filename, s.publication, s.source_type,
+                      d.extra->>'issuer' AS issuer, """ + DOCUMENT_KIND_SQL + """ AS document_kind,
+                      d.extra->>'data_issue' AS data_issue,
+                      ARRAY(SELECT DISTINCT c.review_reason FROM kb_chunk c WHERE c.document_id=d.id
+                            AND c.review_reason IS NOT NULL ORDER BY c.review_reason LIMIT 3) AS review_reasons,
                       (SELECT count(*) FROM kb_chunk c WHERE c.document_id=d.id AND c.review_reason IS NOT NULL) AS review_chunks
                FROM kb_document d JOIN kb_source s ON s.id=d.source_id
                WHERE s.parse_status='ok' AND s.archived_at IS NULL
@@ -602,28 +662,39 @@ def collection_status(collection_key: str):
 
 
 @app.put("/api/sources/collections/{collection_key}")
-def import_collection(collection_key: str, request: Request, file: UploadFile = File(...),
+def import_collection(collection_key: str, request: Request, file: list[UploadFile] = File(...),
                       category: str = Form(default="业务资料", max_length=100),
-                      collection_name: str | None = Form(default=None, max_length=60)):
+                      collection_name: str | None = Form(default=None, max_length=60),
+                      manifest: UploadFile | None = File(default=None)):
     if not COLLECTION_KEY.fullmatch(collection_key):
         raise upload_error(request, 400, "资料集标识仅支持 1 至 64 位小写字母、数字、连字符和下划线。")
-    filename = Path((file.filename or "").replace("\\", "/")).name
-    request.state.audit_target = f"{collection_key} · {filename}"
-    data = file.file.read(LIMIT + 1)
-    if not filename.lower().endswith(".csv") or not data or len(data) > LIMIT:
-        raise upload_error(request, 400, "采集快照须为 UTF-8 CSV，文件大小为 1 字节至 25 MB。")
+    request.state.audit_target = f"{collection_key} · {len(file)} 个 CSV 文件"
     try:
-        data = normalize_collection_snapshot(data)
+        parts = []
+        total = 0
+        for uploaded in file:
+            filename = Path((uploaded.filename or "").replace("\\", "/")).name
+            data = uploaded.file.read(LIMIT + 1)
+            if not filename.lower().endswith(".csv") or not data or len(data) > LIMIT:
+                raise ValueError(f"分卷 {filename} 须为 UTF-8 CSV，文件大小为 1 字节至 25 MB。")
+            total += len(data)
+            if total > COLLECTION_BUNDLE_LIMIT:
+                raise ValueError("整批 CSV 大小超过 256 MiB。")
+            parts.append((filename, data))
+        manifest_data = json.loads(manifest.file.read(256 * 1024)) if manifest else None
+        fields, rows, mode = combine_collection_parts(parts, manifest_data)
+        if manifest_data and manifest_data.get("collection_key") not in (None, collection_key):
+            raise ValueError("导入清单属于其他资料集，请核对选中的资料集。")
     except ValueError as exc:
         raise upload_error(request, 400, str(exc)) from exc
-    digest = hashlib.sha256(data).hexdigest()
     snapshot_date = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     submitted_name = (collection_name or "").strip()
     with db() as conn, conn.transaction():
         conn.execute("LOCK TABLE kb_source IN EXCLUSIVE MODE")
         latest = conn.execute(
-            """SELECT id, publication, parse_status, collection_name, collection_revision, archived_at FROM kb_source
-               WHERE collection_key=%s ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
+            """SELECT id, publication, parse_status, collection_name, collection_revision, collection_batch_id, original_bytes
+               FROM kb_source WHERE collection_key=%s AND archived_at IS NULL
+               ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE""",
             (collection_key,),
         ).fetchone()
         saved_name = latest["collection_name"] if latest else None
@@ -632,34 +703,53 @@ def import_collection(collection_key: str, request: Request, file: UploadFile = 
         name = saved_name or submitted_name
         if not re.search(r"[\u3400-\u9fff]", name) or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.endswith("."):
             raise upload_error(request, 400, "首次提交需填写中文资料集名称，名称不能含文件名保留字符。")
+        if latest and latest["parse_status"] == "processing":
+            raise upload_error(request, 409, "草稿正在解析，请稍后重试。")
+        if mode == "delta" and not conn.execute(
+            "SELECT 1 FROM kb_source WHERE collection_key=%s AND publication='published' AND archived_at IS NULL",
+            (collection_key,),
+        ).fetchone():
+            raise upload_error(request, 409, "请先发布该资料集的完整快照，再提交日常更新。")
+        batch_id = manifest_data.get("batch_id") if manifest_data else None
+        latest_batch = latest["collection_batch_id"] if latest else None
+        if (mode == "delta" and latest_batch and batch_id != latest_batch
+                and manifest_data.get("previous_batch") != latest_batch):
+            raise upload_error(request, 409, "增量批次与当前资料集不连续。请先提交缺少的批次，或导入新的完整快照。")
+        try:
+            data, summary = merge_collection_upload(fields, rows, latest["original_bytes"] if latest else None, mode)
+        except ValueError as exc:
+            raise upload_error(request, 400, str(exc)) from exc
+        digest = hashlib.sha256(data).hexdigest()
         duplicate = conn.execute(
             "SELECT id, collection_key, archived_at FROM kb_source WHERE content_hash=%s", (digest,)
         ).fetchone()
         if duplicate:
             if duplicate["collection_key"] != collection_key or duplicate["archived_at"]:
                 raise upload_error(request, 409, "快照内容与其他资料集或已归档版本重复。")
-            return {"id": duplicate["id"], "duplicate": True}
+            if batch_id and latest and duplicate["id"] == latest["id"] and latest_batch != batch_id:
+                conn.execute("UPDATE kb_source SET collection_batch_id=%s WHERE id=%s", (batch_id, latest["id"]))
+            return {"id": duplicate["id"], "duplicate": True, "summary": summary}
         revision = (latest["collection_revision"] or 0) + 1 if latest else 1
         filename = knowledge_filename(name, snapshot_date, revision)
         label = category.strip() or "业务资料"
-        if latest and latest["publication"] == "draft" and not latest["archived_at"]:
-            if latest["parse_status"] == "processing":
-                raise upload_error(request, 409, "草稿正在解析，请稍后重试。")
+        if latest and latest["publication"] == "draft":
             source_id = latest["id"]
             conn.execute(
                 """UPDATE kb_source SET original_bytes=%s, content_hash=%s, filename=%s, category=%s,
-                          collection_name=%s, collection_revision=%s, parse_status='pending', parse_error=NULL WHERE id=%s""",
-                (data, digest, filename, label, name, revision, source_id),
+                          collection_name=%s, collection_revision=%s, collection_batch_id=%s,
+                          parse_status='pending', parse_error=NULL WHERE id=%s""",
+                (data, digest, filename, label, name, revision, batch_id, source_id),
             )
         else:
             source_id, _ = queue_source(conn, filename, data, "collection")
             previous = latest["id"] if latest else None
             conn.execute(
                 """UPDATE kb_source SET collection_key=%s, category=%s, replaces_id=%s, collection_name=%s, collection_revision=%s,
+                          collection_batch_id=%s,
                           description='采集工具导入的完整快照，审核后可发布。' WHERE id=%s""",
-                (collection_key, label, previous, name, revision, source_id),
+                (collection_key, label, previous, name, revision, batch_id, source_id),
             )
-    return {"id": source_id, "duplicate": False}
+    return {"id": source_id, "duplicate": False, "summary": summary}
 
 
 @app.post("/api/sources")
@@ -798,7 +888,10 @@ def answer_implementation(standard, as_of):
     if as_of < effective:
         answer = f"截至 {as_of}，{standard_no} 尚未实施。实施日期为 {effective}。[1]"
     elif evidence["status"] == "已废止/失效":
-        answer = f"{standard_no} 于 {effective} 实施。资料标为已废止或失效，缺少废止日期，无法确认 {as_of} 当日的效力。[1]"
+        if withdrawn := evidence.get("withdrawn_date"):
+            answer = f"{standard_no} 于 {effective} 实施，{withdrawn} 废止。截至 {as_of} 已废止。[1]"
+        else:
+            answer = f"{standard_no} 于 {effective} 实施。资料标为已废止或失效，缺少废止日期，无法确认 {as_of} 当日的效力。[1]"
     else:
         answer = f"截至 {as_of}，{standard_no} 已实施。实施日期为 {effective}。[1]"
     return answer, jsonable_encoder([evidence])
@@ -821,21 +914,18 @@ def event(kind, value):
 async def ask(session_id: UUID, request: Question):
     question = request.question.strip()
     check_citations = requires_standard_evidence(question)
+    multi_standard = len(standard_references(question)) > 1
+    measurement_terms = focus_terms(question) if multi_standard else []
     key, base_url, model = model_config()
     if not question:
         raise HTTPException(400, "请输入问题。")
     if session_id in active_sessions:
         raise HTTPException(409, "当前会话正在回答。")
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    as_of = request.as_of or today
-    if request.as_of is None:
-        match = QUERY_DATE.search(question)
-        if match:
-            try:
-                year, month, day = match.groups()
-                as_of = date(int(year) if year else today.year, int(month), int(day))
-            except ValueError:
-                raise HTTPException(400, "请输入有效的查阅日期。")
+    try:
+        as_of, date_source = resolve_query_date(question, request.as_of, today)
+    except ValueError:
+        raise HTTPException(400, "请输入有效的查阅日期。")
 
     async def answer_stream():
         if session_id in active_sessions:
@@ -863,14 +953,19 @@ async def ask(session_id: UUID, request: Question):
                 raise HTTPException(503, "问答模型密钥尚未配置，请联系管理员。")
             evidence = [
                 {**{key: item[key] for key in ("title", "standard_no", "position", "status", "version_label",
-                                               "scope_text", "effective_date", "authority_level")},
+                                               "scope_text", "effective_date", "withdrawn_date")},
+                 "authority_level": None if item.get("authority_level") == "用户上传" else item.get("authority_level"),
+                 **({"evidence_role": item["evidence_role"]} if "evidence_role" in item else {}),
+                 **{key: item[key] for key in ("source_type", "issuer", "document_kind", "data_issue") if item.get(key)},
                  "number": index, "content": item["content"][:2400]}
                 for index, item in enumerate(citations, 1)
             ]
             messages = [
-                {"role": "system", "content": qa_prompt()["content"] + "\n" + EVIDENCE_RULE},
+                {"role": "system", "content": qa_prompt()["content"] + "\n" + EVIDENCE_RULE
+                 + ("\n" + MULTI_EVIDENCE_RULE if multi_standard else "")},
                 {"role": "user", "content": json.dumps(
-                    {"question": question, "prior_question": prior, "as_of": str(as_of), "evidence": evidence},
+                    {"question": question, "prior_question": prior, "as_of": str(as_of),
+                     "date_source": date_source, "evidence": evidence},
                     ensure_ascii=False,
                 )},
             ]
@@ -902,7 +997,8 @@ async def ask(session_id: UUID, request: Question):
                 return
             answer = "".join(chunks)
             if check_citations:
-                if not has_valid_standard_citations(answer, len(citations)):
+                if (not has_valid_standard_citations(answer, len(citations))
+                        or (measurement_terms and not has_grounded_measurements(answer, evidence, measurement_terms))):
                     answer, citations = NO_STANDARD_EVIDENCE, []
                 if citations:
                     yield event("citations", citations)

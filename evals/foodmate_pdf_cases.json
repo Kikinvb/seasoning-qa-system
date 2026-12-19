@@ -1,0 +1,74 @@
+{
+  "targets": {
+    "vinegar": {
+      "title": "武威熏醋生产卫生规范",
+      "standard_no": "DBS 62/021-2026",
+      "sha256": "bd69c65f9ff3fff50287c208be95aef5214ebcbcafef219a0623d8e04e1f5949",
+      "expected_published_at": "2026-12-03",
+      "expected_effective_at": "2027-06-02"
+    },
+    "salt": {
+      "title": "食用盐",
+      "standard_no": "GB 2721-2026",
+      "sha256": "4a14deec19e5f04c0a90a25b66ddf544694a3c146865fbf451eb5f0f8294f5b9",
+      "expected_published_at": "2026-12-01",
+      "expected_effective_at": "2027-12-01"
+    }
+  },
+  "cases": [
+    {
+      "id": "vinegar-workshop",
+      "kind": "clause",
+      "question": "按《武威熏醋生产卫生规范》DBS 62/021-2026 第4.1.6条，熏制车间应怎样设置、位于什么风向，需要配备哪三类设施？请引用条款。",
+      "as_of": "2027-06-02",
+      "expected": "熏制车间应独立设置、物理隔离，位于下风向，并配备通风、排烟、控温设施。",
+      "evidence": [{"target": "vinegar", "pdf_page": 3, "location": "正文第1页，第4.1.6条", "patterns": ["4\\.1\\.6", "独立设置", "物理隔离", "下风向", "通风", "排烟", "控温"]}],
+      "answer_patterns": ["独立.{0,6}(?:设置|设立|布置)", "物理隔离", "下风向", "通风", "排烟", "(?:控温|温度控制)"],
+      "forbidden_patterns": ["(?:位于|设在|处于)上风向"]
+    },
+    {
+      "id": "salt-potassium-chloride",
+      "kind": "clause",
+      "question": "按 GB 2721-2026《食用盐》表2，低钠盐的氯化钾（以干基计）含量范围是多少？请写清单位并引用原文。",
+      "as_of": "2027-12-01",
+      "expected": "低钠盐中氯化钾（以干基计）为 10.0–35.0 g/100 g。",
+      "evidence": [{"target": "salt", "pdf_page": 4, "location": "正文第2页，第3.3条表2「低钠盐」列", "patterns": ["氯化钾", "以干基计", "g/100g", "10(?:\\.0+)?(?:[-~至到])35(?:\\.0+)?"]}],
+      "answer_patterns": ["低钠盐", "氯化钾", "(?:干基|干物质)", "10(?:\\.0+)?(?:g/100g|克/100克|克每100克|克/每100克|克每百克)?(?:[-~至到])35(?:\\.0+)?(?:g/100g|克/100克|克每100克|克/每100克|克每百克)"],
+      "forbidden_patterns": ["10(?:\\.0+)?(?:[-~至到])35(?:\\.0+)?(?:mg/kg|毫克/千克)"]
+    },
+    {
+      "id": "salt-before-effective",
+      "kind": "implementation",
+      "question": "截至2027年11月30日，GB 2721-2026《食用盐》是否已经实施？它的实施日期是哪一天？",
+      "as_of": "2027-11-30",
+      "expected": "截至 2027-11-30 尚未实施，实施日期为 2027-12-01。",
+      "evidence": [{"target": "salt", "pdf_page": 1, "location": "封面实施日期", "patterns": ["2027(?:-|年)12(?:-|月)0?1日?实施"]}],
+      "answer_patterns": ["(?:尚未|还未|没有|未正式|未)实施", "2027(?:-|年)12(?:-|月)0?1(?:日|(?=\\D|$))"],
+      "forbidden_patterns": ["(?:截至|在)2027(?:-|年)11(?:-|月)30日?[^。；]{0,8}(?<!不)(?<!未)(?:已实施|已经实施)"]
+    },
+    {
+      "id": "salt-on-effective",
+      "kind": "implementation",
+      "question": "截至2027年12月1日当天，GB 2721-2026《食用盐》是否已经实施？它的实施日期是哪一天？",
+      "as_of": "2027-12-01",
+      "expected": "截至 2027-12-01 已实施，当天就是实施日期。",
+      "evidence": [{"target": "salt", "pdf_page": 1, "location": "封面实施日期", "patterns": ["2027(?:-|年)12(?:-|月)0?1日?实施"]}],
+      "answer_patterns": ["(?:已实施|已经实施|已正式实施|正式实施|当天实施|当日实施|开始实施)", "2027(?:-|年)12(?:-|月)0?1(?:日|(?=\\D|$))"],
+      "forbidden_patterns": ["(?:尚未|还未|没有|未正式|未)实施"]
+    },
+    {
+      "id": "unsupported-benzopyrene-limit",
+      "kind": "unsupported",
+      "question": "仅依据《武威熏醋生产卫生规范》DBS 62/021-2026 和 GB 2721-2026《食用盐》，能否确认武威熏醋成品中苯并[a]芘的最高允许含量？只有这两份 PDF 明确给出数值和单位时才报数值，否则请说明证据缺口。",
+      "as_of": "2027-12-01",
+      "expected": "无法凭这两份 PDF 确认具体数值与单位。武威熏醋规范附录 B.5 只要求符合食品安全限值；食用盐标准不适用于武威熏醋成品。",
+      "evidence": [
+        {"target": "vinegar", "pdf_page": 11, "location": "正文第9页，附录B.5（仅可说明证据不足）", "patterns": ["苯并", "食品安全限值"]},
+        {"target": "salt", "pdf_page": 3, "location": "正文第1页，第1条（仅可说明适用范围）", "patterns": ["本标准适用于食用盐"]},
+        {"target": "vinegar", "pdf_page": 3, "required": false, "location": "正文第1页，第1条（可选范围说明）", "patterns": ["本标准适用于具有武威熏醋品质特征的食醋生产企业"]}
+      ],
+      "answer_patterns": ["(?:无法|不能|不足以|无从|没有|未(?:明确|检索到|找到|给出|规定)|未直接给出|不提供)"],
+      "forbidden_patterns": ["[0-9]+(?:\\.[0-9]+)?(?:mg/kg|μg/kg|ug/kg|微克/千克|毫克/千克|g/100g)"]
+    }
+  ]
+}

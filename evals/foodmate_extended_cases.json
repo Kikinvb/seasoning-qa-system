@@ -1,0 +1,45 @@
+{
+  "targets": {
+    "spice-standard": {
+      "title": "香辛料调味品通用技术条件",
+      "sha256": "bf343620d247966dd2f23548634a438bf8b5a232aac756bd1796b92e278e4557"
+    },
+    "fujian-notice": {
+      "title": "福建省市场监管局关于落实食品生产企业主体责任强化标签标识风险防控工作的通知",
+      "collection_key": "qa-test-regulations",
+      "doc_id": "fm-law-240263"
+    }
+  },
+  "cases": [
+    {
+      "id": "spice-product-scope",
+      "kind": "clause",
+      "question": "GB/T 15691-2026《香辛料调味品通用技术条件》第1条适用于什么产品？主要原料是什么，是否必须添加辅料？请引用原文。",
+      "as_of": "2026-12-18",
+      "expected": "适用于以植物性香辛料为主要原料、添加或不添加辅料制成的食品调味用产品。",
+      "evidence": [{
+        "target": "spice-standard",
+        "pdf_page": 3,
+        "location": "PDF 第3页，第1条范围",
+        "patterns": ["植物性香辛料为主要原料", "添加或不添加辅料", "食品调味用途"]
+      }],
+      "answer_patterns": ["植物性香辛料.{0,12}(?:主要原料|主料)", "(?:添加或不添加|可以[加添]|可添加|可加|可不加|无需添加|不必添加|非必须添加|不强制添加).{0,8}辅料", "(?:食品调味|为食品调味|用于调味)"],
+      "forbidden_patterns": ["(?<!不)(?:必须|一律)添加辅料"]
+    },
+    {
+      "id": "fujian-notice-label-review",
+      "kind": "clause",
+      "question": "闽市监食生〔2026〕244号通知中，福建省市场监管局要求企业将标签标识合规管理融入什么体系？要建立什么标签标识机制？请引用通知正文。",
+      "as_of": "2026-12-18",
+      "expected": "融入食品安全主体责任体系，健全标签标识审核机制。",
+      "evidence": [{
+        "target": "fujian-notice",
+        "source_url": "https://law.foodmate.net/show-240263.html",
+        "position": "第4段",
+        "location": "通知正文「一、督促企业落实主体责任」（一），采集快照第4段",
+        "patterns": ["食品安全主体责任体系", "标签标识审核机制"]
+      }],
+      "answer_patterns": ["食品安全主体责任体系", "标签标识审核机制"]
+    }
+  ]
+}

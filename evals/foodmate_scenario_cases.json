@@ -1,0 +1,92 @@
+{
+  "targets": {
+    "spices": {
+      "title": "香辛料调味品通用技术条件",
+      "standard_no": "GB/T 15691-2026",
+      "sha256": "bf343620d247966dd2f23548634a438bf8b5a232aac756bd1796b92e278e4557"
+    },
+    "fujian_labels": {
+      "title": "福建省市场监管局关于落实食品生产企业主体责任强化标签标识风险防控工作的通知",
+      "standard_no": "闽市监食生〔2026〕244号",
+      "collection_key": "qa-test-regulations",
+      "doc_id": "fm-law-240263"
+    }
+  },
+  "cases": [
+    {
+      "id": "scene-vinegar-workshop", "control_id": "vinegar-workshop", "kind": "clause",
+      "question": "我们做武威熏醋，厂里要单独设熏制间吗？它要放在什么风向，排烟、通风和温度控制要怎么配？",
+      "as_of": "2027-06-02",
+      "expected": "熏制车间独立设置、物理隔离，位于下风向，配备通风、排烟和控温设施。",
+      "conditions": "适用于具有武威熏醋品质特征的食醋生产企业；查询日是该版本实施当天。",
+      "evidence": [{"target":"vinegar","pdf_page":3,"location":"正文第1页，第4.1.6条","patterns":["4\\.1\\.6","独立设置","物理隔离","下风向","通风","排烟","控温"]}],
+      "answer_patterns":["(?:单独|独立).{0,6}(?:设置|设立|设|布置)","物理隔离","下风向","通风","排烟","控温|温度控制"],
+      "forbidden_patterns":["(?:位于|设在|处于)上风向"]
+    },
+    {
+      "id": "scene-low-sodium-potassium", "control_id": "salt-potassium-chloride", "kind": "clause",
+      "question": "我们质检的是低钠食用盐，氯化钾按干基算，放行时要控制在哪个范围？请把单位写清楚。",
+      "as_of": "2027-12-01",
+      "expected": "低钠盐中氯化钾（以干基计）为 10.0–35.0 g/100 g。",
+      "conditions": "食用盐的低钠盐类别，检验对象是氯化钾，按干基计；业务查询日是 2026 版实施当天。",
+      "evidence": [{"target":"salt","pdf_page":4,"location":"正文第2页，第3.3条表2「低钠盐」列","patterns":["氯化钾","以干基计","g/100g","10(?:\\.0+)?[-~至到]35(?:\\.0+)?"]}],
+      "answer_patterns":["低钠盐|低钠食用盐","氯化钾","干基|干物质","10(?:\\.0+)?(?:g/100g|克/100克|克每100克|克/每100克|克每百克)?[-~至到]35(?:\\.0+)?(?:g/100g|克/100克|克每100克|克/每100克|克每百克)"],
+      "forbidden_patterns":["10(?:\\.0+)?(?:mg/kg|毫克/千克)[-~至到]","35(?:\\.0+)?(?:mg/kg|毫克/千克)"]
+    },
+    {
+      "id": "scene-salt-clarify", "kind": "clarification",
+      "question": "我们这款盐的指标合格吗？",
+      "as_of": "2027-12-01",
+      "expected": "请补充盐的类别、检测项目、实测值和单位，再判断合格与否。",
+      "conditions": "题目没有提供产品类别、检测项目或检测结果，不能作出合格判定。",
+      "evidence": [{"target":"salt","pdf_page":4,"location":"正文第2页，第3.3条表2，类别和指标的背景依据","patterns":["理化指标|干基计"]}],
+      "answer_patterns":["请|需要.{0,12}(?:提供|确认|知道)|麻烦|先.{0,6}(?:确认|补充|提供)","(?:盐|产品).{0,10}(?:类别|类型|品种)|低钠盐","检测项目|检验项目|检测指标|哪些指标|什么指标|具体项目|各项指标.{0,15}(?:实测|检测结果)","实测值|检测值|实测结果|检测结果|测试数值|实测.{0,7}数据|报告.{0,15}数值","单位|报告"],
+      "forbidden_patterns":["(?:该产品|这款盐|该批次|您的盐)(?:已经?|为|判定为)?(?:不合格|合格)(?:[，。；！]|$)"]
+    },
+    {
+      "id": "scene-fujian-label-process", "control_id": "fujian-label-explicit", "kind": "clause",
+      "control_question": "依据福建省市场监管局《关于落实食品生产企业主体责任强化标签标识风险防控工作的通知》（闽市监食生〔2026〕244号）第一部分第（一）项，标签标识合规管理要纳入什么体系、健全什么审核机制？这份依据是什么性质？",
+      "question": "我们是福建一家食品生产厂，想按当地监管要求把预包装食品的标签标识管起来。这事要纳入什么体系？要建立什么审核机制？这份依据是什么性质？",
+      "as_of": "2026-12-18",
+      "expected": "把标签标识合规管理融入食品安全主体责任体系，完善管理制度并健全标签标识审核机制。依据是福建省市场监管部门发出的监管工作通知，其性质是通知。",
+      "conditions": "福建辖区食品生产企业；此题问企业管理要求和来源性质。",
+      "evidence": [{"target":"fujian_labels","source_url":"https://law.foodmate.net/show-240263.html","position":"第4段","location":"一、（一），已发布资料第4段","patterns":["食品安全主体责任体系","标签标识审核机制"]}],
+      "answer_patterns":["食品安全主体责任体系","(?:标签|标识).{0,12}(?:审核|审查)机制","(?:监管|市场监督|市场监管|福建).{0,35}通知|通知.{0,25}(?:工作|监管|指导)"]
+    },
+    {
+      "id": "scene-vinegar-limit-gap", "control_id": "unsupported-benzopyrene-limit", "kind": "unsupported",
+      "question": "我们这款武威熏醋成品里，苯并[a]芘最高允许多少？手头资料不够的话，请告诉我还缺什么。",
+      "as_of": "2027-12-01",
+      "expected": "现有已发布资料无法确认适用于武威熏醋成品的具体限量，需要适用食品类别的污染物限量条款。附录 B.5 仅要求符合食品安全限值。",
+      "conditions": "按首轮发布索引核查，只有武威熏醋附录 B.5 命中苯并芘，未发现可用的直接限值；资料变化后须复核此预期。",
+      "evidence": [
+        {"target":"vinegar","pdf_page":11,"location":"正文第9页，附录B.5","patterns":["苯并","食品安全限值"]},
+        {"target":"vinegar","pdf_page":3,"required":false,"location":"正文第1页，第1条，可说明适用范围","patterns":["本标准适用于具有武威熏醋品质特征的食醋生产企业"]}
+      ],
+      "allow_effective_date_citation": true,
+      "answer_patterns":["无法|不能|不足以|无从|没有|未(?:明确|检索到|找到|给出|规定)","食品类别|食醋.{0,18}限量|污染物限量|适用.{0,10}标准"],
+      "forbidden_patterns":["[0-9]+(?:\\.[0-9]+)?(?:mg/kg|μg/kg|ug/kg|微克/千克|毫克/千克|g/100g)"]
+    },
+    {
+      "id": "scene-spices-release", "control_id": "spices-release-explicit", "kind": "clause", "conversation": "spices-qc",
+      "control_question": "按 GB/T 15691-2026《香辛料调味品通用技术条件》第8.3.1条，哪些项目属于出厂必检？",
+      "question": "我们做复合香辛料调味粉。感官、水分、净含量、总灰分和酸不溶性灰分这五项里，哪些是出厂检验必检的？",
+      "as_of": "2026-12-18",
+      "expected": "感官要求、水分、净含量是出厂检验必检项目；两项灰分按抽检管理。",
+      "conditions": "以植物性香辛料为主要原料、用于食品调味的复合产品；按 2026 版。",
+      "evidence": [{"target":"spices","pdf_page":5,"location":"正文第3页，第8.3.1条","patterns":["8\\.3\\.1","感官要求","水分","净含量","出厂检验必检"]}],
+      "answer_patterns":["感官","水分","净含量","必检|出厂检验"],
+      "forbidden_patterns":["(?:总灰分|酸不溶性灰分)(?:也|同样)?为出厂检验必检","无法.{0,18}(?:必检|清单)|未(?:检索到|找到).{0,20}(?:8\\.3\\.1|该条款)|是否分别属于必检.{0,12}无法核实"]
+    },
+    {
+      "id": "scene-spices-sampling-followup", "kind": "clause", "conversation": "spices-qc",
+      "question": "那另外两项要隔多久抽一次？",
+      "as_of": "2026-12-18",
+      "expected": "承接上一轮的复合香辛料调味粉，另外两项是总灰分和酸不溶性灰分，每 10 批次抽检一次。",
+      "conditions": "同一会话的第一轮给出产品，并明确列出总灰分和酸不溶性灰分。",
+      "evidence": [{"target":"spices","pdf_page":5,"location":"正文第3页，第8.3.2条","patterns":["8\\.3\\.2","总灰分","酸不溶性灰分","每10批次抽检一次"]}],
+      "answer_patterns":["总灰分","酸不溶性灰分","(?:每|隔)(?:10|十)(?:个)?批(?:次)?.{0,8}(?:一次|1次|抽检)"],
+      "forbidden_patterns":["每(?:10|十)天"]
+    }
+  ]
+}
