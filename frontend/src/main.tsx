@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
-import type {ReactNode} from 'react'
+import type {FormEvent, ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -15,7 +15,53 @@ const logo = new URL('./logo.svg', import.meta.url).href
 type Chat = {id: string; title: string; updated_at?: string}
 type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
 type DocumentOrigin = {source_type?: string; issuer?: string | null; document_kind?: string | null; data_issue?: string | null}
-type LibraryDocument = DocumentOrigin & {id: string; title: string; standard_no: string | null; file_uri: string | null; source_id: string; category: string; category_group: string; filename: string; publication: string; review_chunks: number; review_reasons?: string[]}
+type LibraryDocument = DocumentOrigin & {
+  id: string
+  title: string
+  standard_no: string | null
+  authority_level: string | null
+  version_label: string | null
+  scope_text: string | null
+  status: string
+  publish_date: string | null
+  effective_date: string | null
+  withdrawn_date: string | null
+  file_uri: string | null
+  source_id: string
+  category: string
+  raw_category?: string | null
+  category_group: string
+  filename: string
+  publication: string
+  chunks?: number
+  review_chunks: number
+  review_reasons?: string[]
+}
+type KnowledgeChunk = {
+  id: string
+  document_id: string
+  source_id: string
+  document_title: string
+  standard_no: string | null
+  seq: number
+  clause_no: string | null
+  heading_path: string | null
+  page_no: number | null
+  position: string
+  content: string
+  review_reason: string | null
+  reviewed_at: string | null
+  reviewed_by: string | null
+}
+type HealthSummary = {
+  as_of: string
+  total_documents: number
+  total_review_chunks: number
+  by_grade: {A: number; B: number; C: number}
+  by_publication: Record<string, number>
+  attention_count: number
+}
+type ChunkReviewTarget = {kind: 'source' | 'document'; id: string; title: string; onlyReview: boolean}
 type UploadAttempt = {id?: number; created_at: string; target: string; status_code: number | null; upload_request_id: string; upload_detail: string | null}
 type Citation = DocumentOrigin & {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; publish_date?: string | null; effective_date: string | null; withdrawn_date?: string | null; heading_path: string | null; scope_text: string | null}
 
@@ -137,13 +183,16 @@ function json(method: string, value: unknown): RequestInit {
 
 type User = {id: string; username: string; role: string; active?: boolean}
 const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','标准资料包','文献资料','业务资料']
-const standardCategories = ['国家标准', '行业标准', '地方标准', '企业标准']
+const catalogCategories = ['法律法规', '部门规章', '国家标准', '行业标准', '地方标准', '企业标准', '文献资料', '其他业务资料']
+const authorityLevels = ['法律', '行政法规', '规章', '标准', '文献资料', '用户上传']
+const documentStatuses = ['现行有效', '即将实施', '已废止/失效', '页面未明示', '参考信息（非规范文件）']
 const roles: Record<string, string> = {user: '员工', admin: '管理员'}
 
 const collectionChoices = [
   {key: 'foodmate-seasoning', name: '调味品专项限量', category: '专项限量'},
   {key: 'foodmate-product-standards', name: '调味品产品标准', category: '产品标准'},
   {key: 'foodmate-regulations', name: '调味品法规', category: '政策法规'},
+  {key: 'foodmate-literature', name: '调味品文献资料', category: '文献资料'},
 ]
 
 type CollectionManifest = {mode: 'full' | 'delta'; generated_at: string; documents: number; rows: number; collection_key?: string; files: {name: string; bytes: number}[]}
@@ -287,7 +336,18 @@ function App({user}: {user: User}) {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [taskStatus, setTaskStatus] = useState('')
   useEffect(() => {
-    const sync = () => {const next = allowedPage(user); updatePage(next); setDetailId(undefined); setEditing(undefined); setCitation(undefined); setError(''); setNotice(''); if (location.hash !== pageHash(next)) location.replace(pageHash(next))}
+    const sync = () => {
+      const next = allowedPage(user)
+      updatePage(next)
+      setDetailId(undefined)
+      setEditing(undefined)
+      setEditingDoc(undefined)
+      setReviewTarget(undefined)
+      setCitation(undefined)
+      setError('')
+      setNotice('')
+      if (location.hash !== pageHash(next)) location.replace(pageHash(next))
+    }
     sync(); window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
   }, [user])
@@ -300,18 +360,32 @@ function App({user}: {user: User}) {
   const [notice, setNotice] = useState('')
   const [filter, setFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [onlyReviewFilter, setOnlyReviewFilter] = useState(false)
   const [detailId, setDetailId] = useState<string>()
   const [editing, setEditing] = useState<Source>()
+  const [editingDoc, setEditingDoc] = useState<LibraryDocument>()
+  const [reviewTarget, setReviewTarget] = useState<ChunkReviewTarget>()
+  const [health, setHealth] = useState<HealthSummary>()
   const [sources, setSources] = useState<Source[]>([])
   const [libraryView, setLibraryView] = useState<'files' | 'documents'>('files')
   const [documents, setDocuments] = useState<LibraryDocument[]>([])
   const [attempts, setAttempts] = useState<UploadAttempt[]>([])
   const uploadHistoryKey = 'qa-upload-failures:' + user.id
   const [localAttempts, setLocalAttempts] = useState(() => readLocalUploads(uploadHistoryKey))
-  const filteredSources = sources.filter(source => source.filename.toLowerCase().includes(filter.trim().toLowerCase()) && (!categoryFilter || source.category === categoryFilter))
+  const filteredSources = sources.filter(source =>
+    source.filename.toLowerCase().includes(filter.trim().toLowerCase())
+    && (!categoryFilter || source.category === categoryFilter)
+    && (!onlyReviewFilter || source.review_chunks > 0)
+  )
   const documentFilter = librarySearchKey(filter)
-  const filteredDocuments = documents.filter(item => (!categoryFilter || item.category_group === categoryFilter) &&
-    librarySearchKey([item.standard_no, item.title, item.category].filter(Boolean).join(' ')).includes(documentFilter))
+  const filteredDocuments = documents.filter(item =>
+    (!categoryFilter || item.category_group === categoryFilter)
+    && (!statusFilter || item.status === statusFilter)
+    && (!onlyReviewFilter || item.review_chunks > 0)
+    && librarySearchKey([item.standard_no, item.title, item.category, item.category_group, item.authority_level, item.scope_text].filter(Boolean).join(' ')).includes(documentFilter)
+  )
+  const totalReviewDocs = documents.filter(item => item.review_chunks > 0).length
   const confirmedAttempts = new Set(attempts.map(attempt => attempt.upload_request_id))
   const failedUploads = [
     ...attempts.filter(attempt => (attempt.status_code ?? 0) >= 400),
@@ -328,6 +402,15 @@ function App({user}: {user: User}) {
   const showError = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
   const refreshChats = async () => setChats(await api<Chat[]>('/chats'))
   const refreshSources = async () => setSources(await api<Source[]>('/sources'))
+  const refreshDocuments = async () => setDocuments(await api<LibraryDocument[]>('/sources/documents'))
+  const refreshHealth = async () => setHealth(await api<HealthSummary>('/sources/health'))
+  const refreshAllLibrary = async () => {
+    await Promise.all([
+      refreshSources(),
+      canMaintain ? refreshDocuments() : Promise.resolve(),
+      canMaintain ? refreshHealth() : Promise.resolve(),
+    ])
+  }
 
   useEffect(() => {
     void refreshChats().catch(showError)
@@ -337,8 +420,11 @@ function App({user}: {user: User}) {
     if (page !== 'maintenance' && page !== 'tasks') return
     const refreshLibrary = () => {
       void refreshSources().catch(showError)
-      if (page === 'maintenance' && libraryView === 'documents') {
-        void api<LibraryDocument[]>('/sources/documents').then(setDocuments).catch(showError)
+      if (page === 'maintenance' && canMaintain) {
+        void refreshHealth().catch(showError)
+        if (libraryView === 'documents') {
+          void refreshDocuments().catch(showError)
+        }
       }
       if (page === 'tasks') {
         void api<UploadAttempt[]>('/sources/upload-attempts').then(value => {
@@ -353,7 +439,7 @@ function App({user}: {user: User}) {
     refreshLibrary()
     const timer = window.setInterval(refreshLibrary, 2000)
     return () => window.clearInterval(timer)
-  }, [page, libraryView])
+  }, [page, libraryView, canMaintain])
 
   useEffect(() => {
     try {localStorage.setItem(uploadHistoryKey, JSON.stringify(localAttempts))} catch {}
@@ -616,7 +702,9 @@ function App({user}: {user: User}) {
             <OriginDetails source_type={source.source_type} />
             {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
           </div>
-          <div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
+          <div className="actions">
+            {canMaintain && source.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'source', id: source.id, title: source.filename, onlyReview: true})}>核对片段（{source.review_chunks}）</button>}
+            <a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
             {(source.parse_status === 'failed' || canReparse(source)) && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>
               {source.parse_status === 'failed' ? '重试导入' : '重新解析'}
             </button>}
@@ -641,18 +729,37 @@ function App({user}: {user: User}) {
           </div>
         </div>
         }
-        {managing && <CollectionImport onImported={refreshSources} />}
+        {managing && <CollectionImport onImported={refreshAllLibrary} />}
+        {managing && health && <div className="kb-health-bar" aria-label="知识库健康体检摘要">
+          <div className="kb-health-metrics">
+            <span><strong>{health.total_documents}</strong> 份入库文档</span>
+            <span className="health-pill grade-a">A级干净 {health.by_grade.A}</span>
+            <span className="health-pill grade-b">B级元数据待核 {health.by_grade.B}</span>
+            <button type="button" className={'health-pill grade-c' + (health.total_review_chunks > 0 ? ' actionable' : '')}
+              onClick={() => {setLibraryView('documents'); setCategoryFilter(''); setStatusFilter(''); setOnlyReviewFilter(true)}}>
+              C级片段待核 {health.by_grade.C}（{health.total_review_chunks} 条待核对切片）
+            </button>
+          </div>
+          <small>基准日期 {health.as_of}</small>
+        </div>}
         <div className="actions" aria-label="知识库视图">
-          <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => setLibraryView('files')}>文件列表</button>
-          <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!standardCategories.includes(categoryFilter)) setCategoryFilter('')}}>标准目录</button>
+          <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => {setLibraryView('files'); if (!categories.includes(categoryFilter)) setCategoryFilter('')}}>文件列表</button>
+          <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!catalogCategories.includes(categoryFilter)) setCategoryFilter('')}}>知识目录</button>
         </div>
         <div className="library-toolbar">
-          <div className="library-list-heading"><h2>{libraryView === 'files' ? '文件列表' : '标准目录'}</h2><span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件` : `${filteredDocuments.length} 份资料`}</span></div>
-          <div className="library-filters"><select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : standardCategories).map(c => <option key={c} value={c}>{c}</option>)}</select><div className="library-search">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-            <input aria-label={libraryView === 'files' ? '按文件名搜索资料' : '按标准编号、名称或分类搜索'} placeholder={libraryView === 'files' ? '搜索文件名' : '搜索标准编号、名称或分类'} value={filter} onChange={e => setFilter(e.target.value)}/>
-            {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
-          </div></div>
+          <div className="library-list-heading"><h2>{libraryView === 'files' ? '文件列表' : '知识目录'}</h2><span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件` : `${filteredDocuments.length} 份资料`}</span></div>
+          <div className="library-filters">
+            <select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : catalogCategories).map(c => <option key={c} value={c}>{c}</option>)}</select>
+            {libraryView === 'documents' && <select className="library-category" aria-label="按效力状态筛选" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">全部状态</option>{documentStatuses.map(s => <option key={s} value={s}>{s}</option>)}</select>}
+            <button type="button" className={onlyReviewFilter ? 'review-filter-toggle selected' : 'review-filter-toggle'} aria-pressed={onlyReviewFilter} onClick={() => setOnlyReviewFilter(v => !v)}>
+              仅看待核对{libraryView === 'documents' && totalReviewDocs > 0 ? `（${totalReviewDocs}）` : ''}
+            </button>
+            <div className="library-search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+              <input aria-label={libraryView === 'files' ? '按文件名搜索资料' : '按文号、名称、分类或适用范围搜索'} placeholder={libraryView === 'files' ? '搜索文件名' : '搜索文号、名称、分类或适用范围'} value={filter} onChange={e => setFilter(e.target.value)}/>
+              {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
+            </div>
+          </div>
         </div>
         {detail && <ResourceModal label="资料详情与版本" onClose={() => setDetailId(undefined)}><section className="resource-panel" aria-label="资料详情">
           <div className="resource-panel-head"><div><span className="eyebrow">资料详情 / 版本记录</span><h2>{detail.filename}</h2></div><button className="quiet-button" onClick={() => setDetailId(undefined)}>关闭详情</button></div>
@@ -677,25 +784,56 @@ function App({user}: {user: User}) {
           </div><div className="resource-panel-footer"><span>保存后立即生效</span><div className="actions"><button type="button" onClick={() => setEditing(undefined)}>取消</button><button className="primary">保存修改</button></div></div>
         </form></ResourceModal>}
         {libraryView === 'documents' && <>
-          {filteredDocuments.length === 0 && <p className="library-empty">未找到匹配的资料。</p>}
-          {filteredDocuments.map(item => <article className="source" key={item.id}>
-            <div><strong>{item.title}</strong><p>{[item.standard_no, item.category, publicationLabels[item.publication]].filter(Boolean).join(' · ')}</p>
-              <small>所属资料包 {item.filename}</small>
+          {filteredDocuments.length === 0 && <div className="library-empty"><strong>未找到匹配的资料</strong><p>可调整分类、状态或清空筛选条件后重试。</p>{(filter || categoryFilter || statusFilter || onlyReviewFilter) && <button type="button" onClick={() => {setFilter(''); setCategoryFilter(''); setStatusFilter(''); setOnlyReviewFilter(false)}}>清空全部筛选</button>}</div>}
+          {filteredDocuments.map(item => <article className="source doc-card" key={item.id}>
+            <div className="doc-card-main">
+              <div className="doc-card-heading">
+                <strong>{item.title}</strong>
+                <div className="resource-badges">
+                  <span>{item.category_group}</span>
+                  {item.authority_level && <span>{item.authority_level}</span>}
+                  <span data-doc-status={item.status}>{item.status}</span>
+                  <span data-state={item.publication}>{publicationLabels[item.publication] ?? item.publication}</span>
+                </div>
+              </div>
+              <p className="doc-meta-line">
+                {[
+                  item.standard_no && `文号：${item.standard_no}`,
+                  item.version_label && item.version_label !== item.standard_no && `版本：${item.version_label}`,
+                  item.category && item.category !== item.category_group && `细分类：${item.category}`,
+                  item.publish_date && `发布：${item.publish_date}`,
+                  item.effective_date && `实施：${item.effective_date}`,
+                  item.withdrawn_date && `废止：${item.withdrawn_date}`,
+                ].filter(Boolean).join(' · ') || '暂无编号与日期明细'}
+              </p>
+              {item.scope_text && <p className="doc-scope-line">适用范围：{item.scope_text}</p>}
+              <small>所属资料包 {item.filename}{typeof item.chunks === 'number' ? ` · ${item.chunks} 条切片` : ''}</small>
               <OriginDetails {...item} />
               {item.data_issue && <p className="task-error">{item.data_issue}</p>}
               {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 个片段待核对{item.review_reasons?.length ? ` · ${item.review_reasons.join('；')}` : ''}</p>}
             </div>
             <div className="actions">
+              {managing && item.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: true})}>核对片段（{item.review_chunks}）</button>}
+              {managing && <button type="button" onClick={() => setEditingDoc(item)}>编辑元数据</button>}
+              {managing && item.review_chunks === 0 && <button type="button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: false})}>查看切片</button>}
               {item.file_uri && /^https?:\/\//i.test(item.file_uri) && <a href={item.file_uri} target="_blank" rel="noreferrer">查看来源</a>}
-              <button onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
+              <button type="button" onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
             </div>
           </article>)}
         </>}
         {libraryView === 'files' && sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
-        {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter('')}}>清空筛选</button></div>}
+        {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter(''); setOnlyReviewFilter(false)}}>清空筛选</button></div>}
         {libraryView === 'files' && filteredSources.map(source => <article className="source" key={source.id}>
-          <div><strong>{source.filename}</strong><p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p><p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>{source.collection_key && <small>采集资料集 {source.collection_key}</small>}{source.parse_error && <p>{source.parse_error}</p>}</div>
+          <div>
+            <strong>{source.filename}</strong>
+            <p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p>
+            <p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>
+            {source.collection_key && <small>采集资料集 {source.collection_key}</small>}
+            {source.parse_error && <p className="task-error">{source.parse_error}</p>}
+            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
+          </div>
           <div className="actions">
+            {managing && source.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'source', id: source.id, title: source.filename, onlyReview: true})}>核对片段（{source.review_chunks}）</button>}
             <button onClick={() => {setDetailId(source.id); setEditing(undefined)}}>详情与版本</button>
             <a href={apiUrl('/sources/') + source.id + '/file'}>原文件</a>
             {managing && !['foodmate', 'managed_bundle', 'collection'].includes(source.source_type) && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? []), '/sources/'+source.id+'/replacement'); event.target.value = ''}}/></label>}
@@ -709,6 +847,27 @@ function App({user}: {user: User}) {
       </section>}
       </div>
     </main>
+    {editingDoc && <ResourceModal label="编辑文档元数据" onClose={() => setEditingDoc(undefined)}>
+      <DocumentMetadataModal
+        doc={editingDoc}
+        onClose={() => setEditingDoc(undefined)}
+        onSaved={async updated => {
+          setDocuments(prev => prev.map(item => item.id === updated.id ? updated : item))
+          setEditingDoc(undefined)
+          setNotice(`已保存《${updated.title}》的文档元数据。`)
+          await refreshAllLibrary().catch(() => undefined)
+        }}
+      />
+    </ResourceModal>}
+    {reviewTarget && <ResourceModal label="核对与编辑知识切片" onClose={() => setReviewTarget(undefined)}>
+      <ChunkReviewModal
+        target={reviewTarget}
+        onClose={() => setReviewTarget(undefined)}
+        onChanged={async () => {
+          await refreshAllLibrary().catch(() => undefined)
+        }}
+      />
+    </ResourceModal>}
     {historyOpen && <ResourceModal label="搜索会话历史" onClose={() => setHistoryOpen(false)}><ChatHistory onClose={() => setHistoryOpen(false)} onOpen={id => {setHistoryOpen(false); void openChat(id)}}/></ResourceModal>}
     {recoveryOpen && <ResourceModal label="账号恢复码" onClose={()=>setRecoveryOpen(false)}><RecoveryForm close={()=>setRecoveryOpen(false)}/></ResourceModal>}
     {passwordOpen && <ResourceModal label="修改密码" onClose={() => setPasswordOpen(false)}><PasswordForm /></ResourceModal>}
@@ -723,6 +882,269 @@ function App({user}: {user: User}) {
         : <a href={apiUrl('/sources/') + citation.source_id + '/file'}>下载原文件 ↓</a>}
     </aside>}
   </div>
+}
+
+function DocumentMetadataModal({doc, onClose, onSaved}: {doc: LibraryDocument; onClose: () => void; onSaved: (updated: LibraryDocument) => Promise<void> | void}) {
+  const [title, setTitle] = useState(doc.title)
+  const [standardNo, setStandardNo] = useState(doc.standard_no ?? '')
+  const [authorityLevel, setAuthorityLevel] = useState(doc.authority_level ?? '')
+  const [category, setCategory] = useState(doc.raw_category ?? doc.category ?? '')
+  const [versionLabel, setVersionLabel] = useState(doc.version_label ?? '')
+  const [status, setStatus] = useState(documentStatuses.includes(doc.status) ? doc.status : '页面未明示')
+  const [publishDate, setPublishDate] = useState(doc.publish_date ?? '')
+  const [effectiveDate, setEffectiveDate] = useState(doc.effective_date ?? '')
+  const [withdrawnDate, setWithdrawnDate] = useState(doc.withdrawn_date ?? '')
+  const [scopeText, setScopeText] = useState(doc.scope_text ?? '')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (saving) return
+    if (!title.trim()) {
+      setError('文档标题不能为空。')
+      return
+    }
+    if (publishDate && effectiveDate && publishDate > effectiveDate) {
+      setError('发布日期不能晚于实施日期。')
+      return
+    }
+    if (publishDate && withdrawnDate && publishDate > withdrawnDate) {
+      setError('废止日期不能早于发布日期。')
+      return
+    }
+    if (effectiveDate && withdrawnDate && effectiveDate > withdrawnDate) {
+      setError('废止日期不能早于实施日期。')
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const updated = await api<LibraryDocument>('/documents/' + doc.id, json('PATCH', {
+        title: title.trim(),
+        standard_no: standardNo.trim() || null,
+        authority_level: authorityLevel || null,
+        category: category.trim() || null,
+        version_label: versionLabel.trim() || null,
+        status,
+        publish_date: publishDate || null,
+        effective_date: effectiveDate || null,
+        withdrawn_date: withdrawnDate || null,
+        scope_text: scopeText.trim() || null,
+      }))
+      await onSaved(updated)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '保存元数据失败。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <form className="resource-panel" onSubmit={e => void submit(e)}>
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">单篇知识文档维护</span>
+        <h2>编辑文档元数据</h2>
+        <p>所属资料包：{doc.filename}</p>
+      </div>
+      <button type="button" className="quiet-button" disabled={saving} onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body resource-form">
+      {error && <div className="alert full-width" role="alert">{error}</div>}
+      <label className="full-width">文档标题
+        <input aria-label="文档标题" required maxLength={500} value={title} disabled={saving} onChange={e => setTitle(e.target.value)} />
+      </label>
+      <label>文号 / 标准编号
+        <input aria-label="文号或标准编号" maxLength={200} placeholder="如 GB 2719-2018、主席令第二十一号" value={standardNo} disabled={saving} onChange={e => setStandardNo(e.target.value)} />
+      </label>
+      <label>版本标识
+        <input aria-label="版本标识" maxLength={200} placeholder="如 2025年修订版" value={versionLabel} disabled={saving} onChange={e => setVersionLabel(e.target.value)} />
+      </label>
+      <label>效力层级
+        <select aria-label="效力层级" value={authorityLevel} disabled={saving} onChange={e => setAuthorityLevel(e.target.value)}>
+          <option value="">未指定</option>
+          {authorityLevels.map(level => <option key={level} value={level}>{level}</option>)}
+        </select>
+      </label>
+      <label>业务分类
+        <input aria-label="业务分类" list="kb-doc-categories" maxLength={200} placeholder="如 国家标准/酱油、通用基础、调味品技术文章" value={category} disabled={saving} onChange={e => setCategory(e.target.value)} />
+        <datalist id="kb-doc-categories">
+          {catalogCategories.map(item => <option key={item} value={item} />)}
+        </datalist>
+      </label>
+      <label>效力状态
+        <select aria-label="效力状态" value={status} disabled={saving} onChange={e => setStatus(e.target.value)}>
+          {documentStatuses.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+      </label>
+      <label>发布日期
+        <input aria-label="发布日期" type="date" value={publishDate} disabled={saving} onChange={e => setPublishDate(e.target.value)} />
+      </label>
+      <label>实施日期
+        <input aria-label="实施日期" type="date" value={effectiveDate} disabled={saving} onChange={e => setEffectiveDate(e.target.value)} />
+      </label>
+      <label>废止日期
+        <input aria-label="废止日期" type="date" value={withdrawnDate} disabled={saving} onChange={e => setWithdrawnDate(e.target.value)} />
+      </label>
+      <label className="full-width">适用范围 / 内容摘要
+        <textarea aria-label="适用范围" rows={4} maxLength={5000} placeholder="填写法规或标准的适用产品类别、地域范围或文献核心摘要…" value={scopeText} disabled={saving} onChange={e => setScopeText(e.target.value)} />
+      </label>
+    </div>
+    <div className="resource-panel-footer">
+      <span>保存后将写入审计日志，问答时效判断立即按新元数据生效</span>
+      <div className="actions">
+        <button type="button" disabled={saving} onClick={onClose}>取消</button>
+        <button className="primary" disabled={saving}>{saving ? '正在保存…' : '保存元数据'}</button>
+      </div>
+    </div>
+  </form>
+}
+
+function ChunkReviewModal({target, onClose, onChanged}: {target: ChunkReviewTarget; onClose: () => void; onChanged: () => Promise<void>}) {
+  const [onlyReview, setOnlyReview] = useState(target.onlyReview)
+  const [chunks, setChunks] = useState<KnowledgeChunk[]>([])
+  const [drafts, setDrafts] = useState<Record<string, {content: string; heading_path: string; clause_no: string}>>({})
+  const [loading, setLoading] = useState(true)
+  const [savingId, setSavingId] = useState<string>()
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  async function load(only: boolean, clearedId?: string) {
+    setLoading(true)
+    setError('')
+    try {
+      const url = target.kind === 'source'
+        ? `/sources/${target.id}/review-chunks?include_all=${!only}`
+        : `/documents/${target.id}/chunks?only_review=${only}`
+      const rows = await api<KnowledgeChunk[]>(url)
+      setChunks(rows)
+      setDrafts(previous => {
+        const next = {...previous}
+        if (clearedId) delete next[clearedId]
+        for (const row of rows) {
+          if (!next[row.id]) {
+            next[row.id] = {
+              content: row.content,
+              heading_path: row.heading_path ?? '',
+              clause_no: row.clause_no ?? '',
+            }
+          }
+        }
+        return next
+      })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '加载知识切片失败。')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void load(onlyReview)
+  }, [target.kind, target.id, onlyReview])
+
+  function updateDraft(id: string, patch: Partial<{content: string; heading_path: string; clause_no: string}>) {
+    setDrafts(prev => ({
+      ...prev,
+      [id]: {...(prev[id] ?? {content: '', heading_path: '', clause_no: ''}), ...patch},
+    }))
+  }
+
+  async function saveChunk(chunk: KnowledgeChunk, approve: boolean) {
+    const draft = drafts[chunk.id]
+    if (!draft || !draft.content.trim()) {
+      setError('片段正文不能为空。')
+      return
+    }
+    setSavingId(chunk.id)
+    setError('')
+    setNotice('')
+    try {
+      await api('/chunks/' + chunk.id, json('PATCH', {
+        content: draft.content,
+        heading_path: draft.heading_path,
+        clause_no: draft.clause_no,
+        approve,
+      }))
+      setNotice(approve ? `已确认修正并放行「${chunk.position}」，关键词索引与语义向量已实时更新。` : `已保存「${chunk.position}」的修改草稿。`)
+      await load(onlyReview, chunk.id)
+      await onChanged()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '保存切片失败。')
+    } finally {
+      setSavingId(undefined)
+    }
+  }
+
+  return <section className="resource-panel chunk-review-panel" aria-label="知识切片核对与编辑">
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">{target.kind === 'source' ? '按资料包核对切片' : '按单篇文档核对切片'}</span>
+        <h2>{target.title}</h2>
+        <p>{onlyReview ? '当前展示待核对的隔离片段，确认修正并放行后将立即加入问答检索。' : '当前展示全部知识切片，可在线校对正文与章节位置。'}</p>
+      </div>
+      <button type="button" className="quiet-button" disabled={!!savingId} onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body">
+      <div className="chunk-review-toolbar">
+        <div className="actions">
+          <button type="button" className={onlyReview ? 'primary' : undefined} aria-pressed={onlyReview} disabled={loading || !!savingId} onClick={() => setOnlyReview(true)}>仅看待核对</button>
+          <button type="button" className={!onlyReview ? 'primary' : undefined} aria-pressed={!onlyReview} disabled={loading || !!savingId} onClick={() => setOnlyReview(false)}>查看全部切片</button>
+        </div>
+        <small>共 {chunks.length} 条{onlyReview ? '待核对' : ''}切片</small>
+      </div>
+      {error && <div className="alert" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
+      {loading ? <p role="status">正在加载切片…</p> : chunks.length === 0 ? (
+        <div className="library-empty">
+          <strong>{onlyReview ? '当前已无待核对片段' : '暂无切片记录'}</strong>
+          <p>{onlyReview ? '全部异常片段均已确认放行并参与问答检索，可切换「查看全部切片」核查正文。' : '该文档尚未生成可用切片。'}</p>
+        </div>
+      ) : (
+        <div className="chunk-review-list">
+          {chunks.map(chunk => {
+            const draft = drafts[chunk.id] ?? {content: chunk.content, heading_path: chunk.heading_path ?? '', clause_no: chunk.clause_no ?? ''}
+            const busy = savingId === chunk.id
+            return <article className={'chunk-card' + (chunk.review_reason ? ' needs-review' : '')} key={chunk.id}>
+              <div className="chunk-card-head">
+                <div>
+                  <strong>{[chunk.standard_no, chunk.document_title].filter(Boolean).join(' · ')}</strong>
+                  <small>序号 #{chunk.seq} · 位置：{chunk.position}{chunk.page_no ? ` · 第 ${chunk.page_no} 页` : ''}</small>
+                </div>
+                <div className="resource-badges">
+                  {chunk.review_reason
+                    ? <span data-chunk-state="review">待核对隔离中</span>
+                    : <span data-state="published">{chunk.reviewed_by ? `已核对放行（${chunk.reviewed_by}）` : '正常参与检索'}</span>}
+                </div>
+              </div>
+              {chunk.review_reason && <div className="chunk-review-alert">原待核对原因：{chunk.review_reason}</div>}
+              <div className="resource-form chunk-edit-grid">
+                <label>章节路径
+                  <input aria-label={`章节路径 ${chunk.position}`} value={draft.heading_path} disabled={busy} onChange={e => updateDraft(chunk.id, {heading_path: e.target.value})} placeholder="如 3.3 理化指标 / 表2" />
+                </label>
+                <label>条款号
+                  <input aria-label={`条款号 ${chunk.position}`} value={draft.clause_no} disabled={busy} onChange={e => updateDraft(chunk.id, {clause_no: e.target.value})} placeholder="如 第三条（可选）" />
+                </label>
+                <label className="full-width">切片正文
+                  <textarea aria-label={`切片正文 ${chunk.position}`} rows={5} value={draft.content} disabled={busy} onChange={e => updateDraft(chunk.id, {content: e.target.value})} />
+                </label>
+              </div>
+              <div className="chunk-card-actions">
+                {chunk.review_reason && <button type="button" disabled={busy || !draft.content.trim()} onClick={() => void saveChunk(chunk, false)}>仅保存草稿</button>}
+                <button type="button" className="primary" disabled={busy || !draft.content.trim()} onClick={() => void saveChunk(chunk, true)}>
+                  {busy ? '正在重算索引…' : chunk.review_reason ? '确认修正并放行' : '保存切片修改'}
+                </button>
+              </div>
+            </article>
+          })}
+        </div>
+      )}
+    </div>
+    <div className="resource-panel-footer">
+      <span>放行后自动重算 BGE 语义向量与全文关键词索引</span>
+      <button type="button" onClick={onClose}>完成关闭</button>
+    </div>
+  </section>
 }
 
 function ChatHistory({onOpen,onClose}: {onOpen:(id:string)=>void;onClose:()=>void}) {

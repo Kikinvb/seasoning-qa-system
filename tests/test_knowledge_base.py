@@ -5,10 +5,13 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from app.ingest import (JOINED_TABLE_VALUE, combine_collection_parts, file_chunks, knowledge_filename,
-                        merge_collection_upload, normalize_collection_snapshot, pdf_cover_metadata, seed_rows,
-                        uploaded_csv_documents)
-from app.main import answer_implementation, has_grounded_measurements, has_valid_standard_citations, resolve_query_date
+from app.ingest import (JOINED_TABLE_VALUE, classify_category_group, combine_collection_parts, file_chunks,
+                        knowledge_filename, merge_collection_upload, normalize_collection_snapshot, pdf_cover_metadata,
+                        seed_rows, uploaded_csv_documents)
+from app.kb_audit import classify_document_health, render_health_markdown, summarize_documents_health
+from app.main import (ChunkUpdate, DocumentMetadataUpdate, answer_implementation, apply_chunk_update,
+                      apply_document_metadata_update, has_grounded_measurements, has_valid_standard_citations,
+                      resolve_query_date, validate_document_metadata)
 from app.search import focus_terms, implementation_standard, operational_context, requires_standard_evidence, retrieve
 
 
@@ -292,3 +295,176 @@ class KnowledgeBaseTests(unittest.TestCase):
         (_, chunks), = uploaded_csv_documents(normalize_collection_snapshot(csv), collection=True)
         self.assertEqual(chunks[0]["position"], "第 4 页")
         self.assertEqual(chunks[0]["review_reason"], "表格待核对")
+
+    def test_catalog_category_groups_cover_all_regulations_standards_and_literature(self):
+        self.assertEqual(classify_category_group("法律", "通用基础"), "法律法规")
+        self.assertEqual(classify_category_group("行政法规", "通用基础"), "法律法规")
+        self.assertEqual(classify_category_group("规章", "食品安全相关"), "部门规章")
+        self.assertEqual(classify_category_group("标准", "国家标准/酱油", standard_no="GB 2717-2018"), "国家标准")
+        self.assertEqual(classify_category_group("标准", "轻工行业标准/盐及代盐制品", standard_no="QB/T 4972-2016"), "行业标准")
+        self.assertEqual(classify_category_group("标准", "食品安全地方标准/食醋", standard_no="DBS14/ 008-2024"), "地方标准")
+        self.assertEqual(classify_category_group("用户上传", "", "企业标准", "Q/QH 0001S-2026"), "企业标准")
+        self.assertEqual(classify_category_group("文献资料", "调味品技术文章"), "文献资料")
+        self.assertEqual(classify_category_group("用户上传", "内部培训材料", "业务资料"), "其他业务资料")
+
+    def test_literature_collection_snapshot_preserves_literature_authority_level(self):
+        csv_bytes = (
+            "doc_id,doc_title,content,source_url,doc_type,subcategory,published_at,status,issuer\n"
+            "fm-tech-196203,高盐稀态酱油风味工艺研究,工艺正文段落,https://www.foodmate.net/tech/jiagong/jiagong12/196203.html,"
+            "文献资料,调味品技术文章,2026-10-10,参考信息（非规范文件）,食品伙伴网\n"
+        ).encode("utf-8")
+        (doc, chunks), = uploaded_csv_documents(normalize_collection_snapshot(csv_bytes), collection=True)
+        self.assertEqual(doc["authority_level"], "文献资料")
+        self.assertEqual(doc["status"], "参考信息（非规范文件）")
+        self.assertEqual(doc["category"], "调味品技术文章")
+        self.assertEqual(doc["publish_date"], date(2026, 10, 10))
+        self.assertEqual(chunks[0]["content"], "工艺正文段落")
+
+    def test_document_metadata_validation_and_keyword_refresh(self):
+        from fastapi import HTTPException
+        from unittest.mock import MagicMock
+        from uuid import uuid4
+
+        valid = validate_document_metadata(DocumentMetadataUpdate(
+            title="  GB/T 18186-2025 酱油质量通则  ",
+            standard_no=" GB/T 18186-2025 ",
+            authority_level="标准",
+            category="国家标准/酱油",
+            status="现行有效",
+            publish_date=date(2025, 5, 30),
+            effective_date=date(2026, 12, 1),
+            scope_text=" 适用于酿造酱油 ",
+        ))
+        self.assertEqual(valid["title"], "GB/T 18186-2025 酱油质量通则")
+        self.assertEqual(valid["scope_text"], "适用于酿造酱油")
+
+        with self.assertRaises(HTTPException) as ctx:
+            validate_document_metadata(DocumentMetadataUpdate(
+                title="错误日期顺序",
+                status="现行有效",
+                publish_date=date(2026, 12, 2),
+                effective_date=date(2026, 12, 1),
+            ))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("发布日期不能晚于实施日期", ctx.exception.detail)
+
+        with self.assertRaises(HTTPException) as ctx2:
+            validate_document_metadata(DocumentMetadataUpdate(
+                title="错误废止日期",
+                status="已废止/失效",
+                effective_date=date(2025, 5, 1),
+                withdrawn_date=date(2025, 2, 8),
+            ))
+        self.assertEqual(ctx2.exception.status_code, 400)
+        self.assertIn("废止日期不能早于实施日期", ctx2.exception.detail)
+
+        doc_id = uuid4()
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        cursor.execute.return_value.fetchone.side_effect = [
+            {"id": doc_id, "title": "旧标题", "standard_no": "Q/OLD 01-2025", "archived_at": None},
+            {"id": doc_id, "title": "新标题", "standard_no": "Q/NEW 02-2026", "status": "现行有效"},
+        ]
+        cursor.execute.return_value.fetchall.return_value = [
+            {"id": "c1", "heading_path": "3 技术要求", "content": "氨基酸态氮 ≥ 0.80 g/100mL"},
+        ]
+        updated = apply_document_metadata_update(conn, doc_id, DocumentMetadataUpdate(
+            title="新标题",
+            standard_no="Q/NEW 02-2026",
+            authority_level="标准",
+            category="企业标准",
+            status="现行有效",
+        ))
+        self.assertEqual(updated["title"], "新标题")
+        cursor.executemany.assert_called_once()
+        kw_arg, chunk_arg = cursor.executemany.call_args.args[1][0]
+        self.assertEqual(chunk_arg, "c1")
+        self.assertIn("new", kw_arg)
+
+    @patch("app.main.vectors", return_value=[[0.25, -0.5]])
+    def test_chunk_review_approval_clears_review_reason_and_recomputes_vectors(self, mocked_vectors):
+        from unittest.mock import MagicMock
+        from uuid import uuid4
+
+        chunk_id = uuid4()
+        doc_id = uuid4()
+        source_id = uuid4()
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        cursor.execute.return_value.fetchone.side_effect = [
+            {
+                "id": chunk_id, "document_id": doc_id, "source_id": source_id,
+                "heading_path": "3 技术要求", "clause_no": None, "position": "条目 KB04247",
+                "review_reason": "表格单元格无法可靠分离，需对照原表核对。",
+                "document_title": "GB 2719-2018 食品安全国家标准 食醋",
+                "standard_no": "GB 2719-2018", "archived_at": None,
+            },
+            {
+                "id": chunk_id, "document_id": doc_id, "source_id": source_id,
+                "document_title": "GB 2719-2018 食品安全国家标准 食醋",
+                "standard_no": "GB 2719-2018", "position": "条目 KB04247",
+                "heading_path": "3.3 理化指标", "clause_no": None,
+                "content": "食醋：总酸（以乙酸计）≥ 3.5 g/100mL | 甜醋：总酸（以乙酸计）≥ 2.5 g/100mL | 检验方法：GB/T 5009.41",
+                "review_reason": None, "reviewed_by": "auto_qa_admin",
+            },
+            {"count": 0},
+            {"count": 0},
+        ]
+
+        result = apply_chunk_update(
+            conn,
+            chunk_id,
+            ChunkUpdate(
+                content="食醋：总酸（以乙酸计）≥ 3.5 g/100mL | 甜醋：总酸（以乙酸计）≥ 2.5 g/100mL | 检验方法：GB/T 5009.41",
+                heading_path="3.3 理化指标",
+                approve=True,
+            ),
+            "auto_qa_admin",
+        )
+        mocked_vectors.assert_called_once()
+        self.assertIsNone(result["chunk"]["review_reason"])
+        self.assertEqual(result["document_review_chunks"], 0)
+        self.assertEqual(result["source_review_chunks"], 0)
+        update_sql, update_params = cursor.execute.call_args_list[1].args
+        self.assertIn("review_reason=NULL", update_sql)
+        self.assertIn("reviewed_at=now()", update_sql)
+        self.assertEqual(update_params[4], "[0.25,-0.5]")
+
+    def test_kb_health_audit_grades_a_b_and_c_tiers_accurately(self):
+        as_of = date(2026, 12, 20)
+        clean_std = {
+            "id": "1", "title": "GB 2717-2018 酱油", "standard_no": "GB 2717-2018",
+            "authority_level": "标准", "category_group": "国家标准", "status": "现行有效",
+            "publish_date": date(2018, 6, 21), "effective_date": date(2019, 12, 21),
+            "withdrawn_date": None, "publication": "published", "review_chunks": 0,
+        }
+        clean_lit = {
+            "id": "2", "title": "复合调味料工艺研究", "standard_no": None,
+            "authority_level": "文献资料", "category_group": "文献资料", "status": "参考信息（非规范文件）",
+            "publish_date": date(2026, 10, 10), "effective_date": None,
+            "withdrawn_date": None, "publication": "published", "review_chunks": 0,
+        }
+        stale_upcoming = {
+            "id": "3", "title": "GB/T 18186-2025 酱油质量通则", "standard_no": "GB/T 18186-2025",
+            "authority_level": "标准", "category_group": "国家标准", "status": "即将实施",
+            "publish_date": date(2025, 5, 30), "effective_date": date(2026, 12, 1),
+            "withdrawn_date": None, "publication": "published", "review_chunks": 0,
+        }
+        bad_table = {
+            "id": "4", "title": "GB 2719-2018 食醋", "standard_no": "GB 2719-2018",
+            "authority_level": "标准", "category_group": "国家标准", "status": "现行有效",
+            "publish_date": date(2018, 6, 21), "effective_date": date(2019, 12, 21),
+            "withdrawn_date": None, "publication": "published", "review_chunks": 1,
+            "review_reasons": ["表格单元格无法可靠分离，需对照原表核对。"],
+        }
+        self.assertEqual(classify_document_health(clean_std, as_of)["grade"], "A")
+        self.assertEqual(classify_document_health(clean_lit, as_of)["grade"], "A")
+        self.assertEqual(classify_document_health(stale_upcoming, as_of)["grade"], "B")
+        self.assertEqual(classify_document_health(bad_table, as_of)["grade"], "C")
+
+        summary = summarize_documents_health([clean_std, clean_lit, stale_upcoming, bad_table], as_of)
+        self.assertEqual(summary["by_grade"], {"A": 2, "B": 1, "C": 1})
+        self.assertEqual([item["grade"] for item in summary["attention_items"]], ["C", "B"])
+        md = render_health_markdown(summary)
+        self.assertIn("A 级（干净可发布）", md)
+        self.assertIn("GB/T 18186-2025", md)

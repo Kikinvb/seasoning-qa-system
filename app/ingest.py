@@ -35,11 +35,63 @@ COLLECTION_DETAIL_FIELDS = (
     "document_kind", "data_issue", "pdf_error", "review_note", "withdrawn_at", "replaces", "replaced_by",
 )
 COLLECTION_STATES = {"现行有效", "即将实施", "已废止/失效", "页面未明示", "参考信息（非规范文件）"}
+AUTHORITY_LEVELS = ("法律", "行政法规", "规章", "标准", "文献资料", "用户上传")
+CATEGORY_GROUPS = ("法律法规", "部门规章", "国家标准", "行业标准", "地方标准", "企业标准", "文献资料", "其他业务资料")
 DOCUMENT_KIND_SQL = """coalesce(nullif(d.extra->>'document_kind', ''),
     CASE WHEN d.category IN ('国家标准','地方标准','行业标准','企业标准','团体标准') THEN d.category
          WHEN d.source_format = 'pdf' AND d.standard_no ~* '^DBS' THEN '地方标准'
          WHEN d.source_format = 'pdf' AND d.standard_no ~* '^GB' THEN '国家标准'
-         WHEN d.authority_level IN ('标准','法律','行政法规','规章') THEN d.authority_level END)"""
+         WHEN d.authority_level IN ('标准','法律','行政法规','规章','文献资料') THEN d.authority_level END)"""
+CATEGORY_GROUP_SQL = """CASE
+    WHEN d.authority_level IN ('法律', '行政法规') THEN '法律法规'
+    WHEN d.authority_level = '规章' THEN '部门规章'
+    WHEN d.authority_level = '文献资料' THEN '文献资料'
+    WHEN strpos(COALESCE(d.category, ''), '国家标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '国家标准' THEN '国家标准'
+    WHEN strpos(COALESCE(d.category, ''), '行业标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '行业标准' THEN '行业标准'
+    WHEN strpos(COALESCE(d.category, ''), '地方标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '地方标准' THEN '地方标准'
+    WHEN strpos(COALESCE(d.category, ''), '企业标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '企业标准' OR COALESCE(d.standard_no, '') ~* '^Q/' THEN '企业标准'
+    WHEN COALESCE(NULLIF(d.category, ''), s.category) = '法律法规' OR strpos(COALESCE(d.category, ''), '法律') > 0 OR strpos(COALESCE(d.category, ''), '行政法规') > 0 THEN '法律法规'
+    WHEN COALESCE(NULLIF(d.category, ''), s.category) = '部门规章' OR strpos(COALESCE(d.category, ''), '规章') > 0 THEN '部门规章'
+    WHEN COALESCE(NULLIF(d.category, ''), s.category) = '文献资料' OR strpos(COALESCE(d.category, ''), '文献') > 0 OR strpos(COALESCE(d.category, ''), '技术文章') > 0 OR strpos(COALESCE(d.category, ''), '行业资讯') > 0 THEN '文献资料'
+    WHEN COALESCE(d.standard_no, '') ~* '^DBS?' THEN '地方标准'
+    WHEN COALESCE(d.standard_no, '') ~* '^GB' THEN '国家标准'
+    WHEN COALESCE(d.standard_no, '') ~* '^(QB|SB|NY|SC|GH|LS|WM|SN|YC)' THEN '行业标准'
+    ELSE '其他业务资料'
+END"""
+
+
+def classify_category_group(authority_level=None, doc_category=None, source_category=None, standard_no=None):
+    auth = (authority_level or "").strip()
+    cat = (doc_category or "").strip()
+    effective_cat = cat or (source_category or "").strip()
+    std = (standard_no or "").strip()
+    if auth in {"法律", "行政法规"}:
+        return "法律法规"
+    if auth == "规章":
+        return "部门规章"
+    if auth == "文献资料":
+        return "文献资料"
+    if "国家标准" in cat or effective_cat == "国家标准":
+        return "国家标准"
+    if "行业标准" in cat or effective_cat == "行业标准":
+        return "行业标准"
+    if "地方标准" in cat or effective_cat == "地方标准":
+        return "地方标准"
+    if "企业标准" in cat or effective_cat == "企业标准" or re.match(r"^Q/", std, re.I):
+        return "企业标准"
+    if effective_cat == "法律法规" or "法律" in cat or "行政法规" in cat:
+        return "法律法规"
+    if effective_cat == "部门规章" or "规章" in cat:
+        return "部门规章"
+    if effective_cat == "文献资料" or any(token in cat for token in ("文献", "技术文章", "行业资讯")):
+        return "文献资料"
+    if re.match(r"^DBS?", std, re.I):
+        return "地方标准"
+    if re.match(r"^GB", std, re.I):
+        return "国家标准"
+    if re.match(r"^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)", std, re.I):
+        return "行业标准"
+    return "其他业务资料"
 
 
 def standard_key(text):
@@ -422,6 +474,8 @@ def uploaded_csv_documents(data, *, collection=False):
             if doc_type in {"标准", "法律", "行政法规", "规章"}:
                 metadata["authority_level"] = doc_type
             else:
+                if doc_type == "文献资料":
+                    metadata["authority_level"] = "文献资料"
                 status = "参考信息（非规范文件）"
             metadata["status"] = status
             source_url = (row.get("source_url") or "").strip()

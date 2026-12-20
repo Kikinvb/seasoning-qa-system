@@ -26,8 +26,11 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .ingest import (DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, combine_collection_parts, index_source,
-                     knowledge_filename, merge_collection_upload, queue_source, refresh_seed)
+from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAUSE, COLLECTION_STATES,
+                     DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, combine_collection_parts, embedding_text,
+                     index_source, keyword_text, knowledge_filename, merge_collection_upload, queue_source,
+                     refresh_seed, vector_literal, vectors)
+from .kb_audit import audit_knowledge_base
 from .search import (focus_terms, implementation_evidence, implementation_standard, requires_standard_evidence,
                      retrieve, standard_references)
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
@@ -188,8 +191,9 @@ async def protect_local_api(request: Request, call_next):
                 return JSONResponse({"detail": "请先登录。"}, status_code=401)
             request.state.user = user
             if (
-                request.url.path.startswith(("/api/users", "/api/audit", "/api/admin/model", "/api/sources/collections/"))
-                or request.url.path in {"/api/sources/documents", "/api/sources/upload-attempts"}
+                request.url.path.startswith(("/api/users", "/api/audit", "/api/admin/model", "/api/sources/collections/", "/api/documents", "/api/chunks"))
+                or request.url.path in {"/api/sources/documents", "/api/sources/upload-attempts", "/api/sources/health"}
+                or re.fullmatch(r"/api/sources/[^/]+/review-chunks", request.url.path)
                 or (request.url.path == "/api/sources" and "archived" in request.query_params)
             ) and user["role"] != "admin":
                 return JSONResponse({"detail": "需要管理员权限。"}, status_code=403)
@@ -215,17 +219,32 @@ async def audit_operations(request: Request, call_next):
         supplied_name = unquote(request.headers.get("x-upload-filename", "")[:4000])
         request.state.audit_target = Path(supplied_name.replace("\\", "/")).name.replace("\x00", "")[:255] or "未收到文件名"
     model_prompt = request.method == "PUT" and path in {"/api/admin/model", "/api/warning/admin/config"}
-    tracked = model_prompt or (request.method in {"POST", "PUT", "PATCH", "DELETE"} and (path.startswith(("/api/sources", "/api/users")) or path == "/api/auth/password"))
+    tracked = model_prompt or (request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
+        path.startswith(("/api/sources", "/api/users", "/api/documents", "/api/chunks")) or path == "/api/auth/password"
+    ))
     target = ""
     if tracked:
         parts = path.split("/")
         target = parts[3] if len(parts) > 3 else "新建"
-        if len(parts) > 3 and path.startswith(("/api/sources/", "/api/users/")):
-            table, column = ("kb_source", "filename") if parts[2] == "sources" else ("app_user", "username")
+        if len(parts) > 3 and path.startswith(("/api/sources/", "/api/users/", "/api/documents/", "/api/chunks/")):
             with db() as conn:
-                row = conn.execute(f"SELECT {column} AS name FROM {table} WHERE id::text=%s", (target,)).fetchone()
-                if row:
-                    target = row["name"] + " (" + target + ")"
+                if parts[2] in {"sources", "users", "documents"}:
+                    table, column = {
+                        "sources": ("kb_source", "filename"),
+                        "users": ("app_user", "username"),
+                        "documents": ("kb_document", "title"),
+                    }[parts[2]]
+                    row = conn.execute(f"SELECT {column} AS name FROM {table} WHERE id::text=%s", (target,)).fetchone()
+                    if row:
+                        target = row["name"] + " (" + target + ")"
+                elif parts[2] == "chunks":
+                    row = conn.execute(
+                        """SELECT d.title, c.position FROM kb_chunk c
+                           JOIN kb_document d ON d.id=c.document_id WHERE c.id::text=%s""",
+                        (target,),
+                    ).fetchone()
+                    if row:
+                        target = f"{row['title']} · {row['position']} ({target})"
     try:
         response = await call_next(request)
     except Exception:
@@ -239,12 +258,17 @@ async def audit_operations(request: Request, call_next):
         labels = {"sources": "上传资料", "users": "创建账号", "seed": "导入首批资料", "retry": "重试导入", "replacement": "上传新版本", "active": "启停账号", "password": "修改本人密码"}
         last = path.rsplit("/", 1)[-1]
         action = labels.get(last, "编辑资料与发布" if path.startswith("/api/sources") else "调整角色或密码")
+        if path.startswith("/api/documents/"):
+            action = "编辑文档元数据"
+        elif path.startswith("/api/chunks/"):
+            action = "核对放行切片"
         if collection_import:
             action = "导入采集快照"
         if model_prompt:
             action, target = ("保存问答提示词", "问答") if path == "/api/admin/model" else ("保存预警配置", "预警")
         if request.method == "DELETE":
             action = "删除资料"
+        action = getattr(request.state, "audit_action", action)
         try:
             request_id = request.state.upload_request_id if upload_attempt else None
             detail = getattr(request.state, "upload_detail", None)
@@ -539,34 +563,332 @@ def sources(archived: bool = False):
         ).fetchall()
 
 
+DOCUMENT_DETAIL_SELECT = f"""
+SELECT d.id, d.title, d.standard_no, d.authority_level, d.version_label, d.scope_text,
+       d.status, d.publish_date, d.effective_date, d.withdrawn_date,
+       d.file_uri, d.source_id, d.source_format, d.external_doc_id,
+       COALESCE(NULLIF(d.category,''), s.category) AS category,
+       d.category AS raw_category,
+       {CATEGORY_GROUP_SQL} AS category_group,
+       s.filename, s.publication, s.source_type,
+       d.extra->>'issuer' AS issuer, {DOCUMENT_KIND_SQL} AS document_kind,
+       d.extra->>'data_issue' AS data_issue,
+       ARRAY(SELECT DISTINCT c.review_reason FROM kb_chunk c WHERE c.document_id=d.id
+             AND c.review_reason IS NOT NULL ORDER BY c.review_reason LIMIT 3) AS review_reasons,
+       (SELECT count(*) FROM kb_chunk c WHERE c.document_id=d.id) AS chunks,
+       (SELECT count(*) FROM kb_chunk c WHERE c.document_id=d.id AND c.review_reason IS NOT NULL) AS review_chunks
+FROM kb_document d JOIN kb_source s ON s.id=d.source_id
+"""
+
+
 @app.get("/api/sources/documents")
-def document_catalog():
+def document_catalog(
+    category_group: str = "",
+    authority_level: str = "",
+    status: str = "",
+    only_review: bool = False,
+    q: str = "",
+):
+    group_filter = category_group.strip()
+    auth_filter = authority_level.strip()
+    status_filter = status.strip()
+    keyword = re.sub(r"\s+", "", q.strip().lower()).translate(str.maketrans("—–－", "---"))
     with db() as conn:
-        return conn.execute(
-            """SELECT d.id, d.title, d.standard_no, d.file_uri, d.source_id,
-                      COALESCE(NULLIF(d.category,''), s.category) AS category,
-                      CASE WHEN d.category LIKE '%国家标准%' THEN '国家标准'
-                           WHEN d.category LIKE '%行业标准%' THEN '行业标准'
-                           WHEN d.category LIKE '%地方标准%' THEN '地方标准'
-                           WHEN d.category LIKE '%企业标准%' THEN '企业标准'
-                           ELSE s.category END AS category_group,
-                      s.filename, s.publication, s.source_type,
-                      d.extra->>'issuer' AS issuer, """ + DOCUMENT_KIND_SQL + """ AS document_kind,
-                      d.extra->>'data_issue' AS data_issue,
-                      ARRAY(SELECT DISTINCT c.review_reason FROM kb_chunk c WHERE c.document_id=d.id
-                            AND c.review_reason IS NOT NULL ORDER BY c.review_reason LIMIT 3) AS review_reasons,
-                      (SELECT count(*) FROM kb_chunk c WHERE c.document_id=d.id AND c.review_reason IS NOT NULL) AS review_chunks
-               FROM kb_document d JOIN kb_source s ON s.id=d.source_id
-               WHERE s.parse_status='ok' AND s.archived_at IS NULL
-                 AND (d.authority_level='标准' OR (d.external_doc_id IS NULL AND
-                      (d.standard_no IS NOT NULL OR s.category IN ('国家标准','行业标准','地方标准','企业标准'))))
-                 AND NOT (s.source_type='foodmate' AND EXISTS (
-                     SELECT 1 FROM kb_document split JOIN kb_source split_source ON split_source.id=split.source_id
-                     WHERE split.external_doc_id='classified:' || d.external_doc_id
-                       AND split_source.parse_status='ok' AND split_source.archived_at IS NULL
-                 ))
-               ORDER BY COALESCE(d.standard_no,d.title), d.id"""
+        rows = conn.execute(
+            f"""WITH catalog AS (
+                    {DOCUMENT_DETAIL_SELECT}
+                    WHERE s.parse_status='ok' AND s.archived_at IS NULL
+                      AND NOT (s.source_type='foodmate' AND EXISTS (
+                          SELECT 1 FROM kb_document split JOIN kb_source split_source ON split_source.id=split.source_id
+                          WHERE split.external_doc_id='classified:' || d.external_doc_id
+                            AND split_source.parse_status='ok' AND split_source.archived_at IS NULL
+                      ))
+                )
+                SELECT * FROM catalog
+                WHERE (%s = '' OR category_group = %s)
+                  AND (%s = '' OR COALESCE(authority_level, '') = %s)
+                  AND (%s = '' OR status = %s)
+                  AND (NOT %s OR review_chunks > 0)
+                  AND (%s = '' OR strpos(
+                      translate(regexp_replace(lower(
+                          COALESCE(standard_no, '') || ' ' || title || ' ' || COALESCE(category, '') || ' ' ||
+                          COALESCE(category_group, '') || ' ' || COALESCE(authority_level, '') || ' ' || COALESCE(scope_text, '')
+                      ), '[[:space:]]', '', 'g'), '—–－', '---'),
+                      %s
+                  ) > 0)
+                ORDER BY CASE category_group
+                    WHEN '法律法规' THEN 1
+                    WHEN '部门规章' THEN 2
+                    WHEN '国家标准' THEN 3
+                    WHEN '行业标准' THEN 4
+                    WHEN '地方标准' THEN 5
+                    WHEN '企业标准' THEN 6
+                    WHEN '文献资料' THEN 7
+                    ELSE 8 END,
+                    COALESCE(NULLIF(standard_no, ''), title), id""",
+            (group_filter, group_filter, auth_filter, auth_filter, status_filter, status_filter,
+             only_review, keyword, keyword),
         ).fetchall()
+    return rows
+
+
+@app.get("/api/sources/health")
+def sources_health(as_of: date | None = None, publication: str = "all"):
+    if publication not in {"all", "published", "draft", "disabled"}:
+        raise HTTPException(400, "无效的发布状态筛选参数。")
+    with db() as conn:
+        return audit_knowledge_base(conn, as_of, publication=publication)
+
+
+class DocumentMetadataUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    standard_no: str | None = Field(default=None, max_length=200)
+    authority_level: str | None = Field(default=None, max_length=64)
+    category: str | None = Field(default=None, max_length=200)
+    version_label: str | None = Field(default=None, max_length=200)
+    status: str = Field(min_length=1, max_length=64)
+    publish_date: date | None = None
+    effective_date: date | None = None
+    withdrawn_date: date | None = None
+    scope_text: str | None = Field(default=None, max_length=5000)
+
+
+def validate_document_metadata(value: DocumentMetadataUpdate):
+    title = value.title.strip()
+    if not title:
+        raise HTTPException(400, "文档标题不能为空。")
+    authority_level = (value.authority_level or "").strip() or None
+    if authority_level is not None and authority_level not in AUTHORITY_LEVELS:
+        raise HTTPException(400, f"无效的效力层级，可选值：{'、'.join(AUTHORITY_LEVELS)}。")
+    status = value.status.strip()
+    if status not in COLLECTION_STATES:
+        raise HTTPException(400, f"无效的效力状态，可选值：{'、'.join(sorted(COLLECTION_STATES))}。")
+    if value.publish_date and value.effective_date and value.publish_date > value.effective_date:
+        raise HTTPException(400, "发布日期不能晚于实施日期。")
+    if value.publish_date and value.withdrawn_date and value.publish_date > value.withdrawn_date:
+        raise HTTPException(400, "废止日期不能早于发布日期。")
+    if value.effective_date and value.withdrawn_date and value.effective_date > value.withdrawn_date:
+        raise HTTPException(400, "废止日期不能早于实施日期。")
+    return {
+        "title": title,
+        "standard_no": (value.standard_no or "").strip() or None,
+        "authority_level": authority_level,
+        "category": (value.category or "").strip() or None,
+        "version_label": (value.version_label or "").strip() or None,
+        "status": status,
+        "publish_date": value.publish_date,
+        "effective_date": value.effective_date,
+        "withdrawn_date": value.withdrawn_date,
+        "scope_text": (value.scope_text or "").strip() or None,
+    }
+
+
+def apply_document_metadata_update(conn, doc_id: UUID, value: DocumentMetadataUpdate):
+    cleaned = validate_document_metadata(value)
+    with conn.transaction(), conn.cursor() as cursor:
+        existing = cursor.execute(
+            """SELECT d.id, d.title, d.standard_no, s.archived_at
+               FROM kb_document d JOIN kb_source s ON s.id=d.source_id
+               WHERE d.id=%s FOR UPDATE OF d""",
+            (doc_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "文档不存在。")
+        if existing["archived_at"]:
+            raise HTTPException(409, "归档资料不可修改元数据。")
+        cursor.execute(
+            """UPDATE kb_document
+               SET title=%s, standard_no=%s, authority_level=%s, category=%s,
+                   version_label=%s, status=%s, publish_date=%s, effective_date=%s,
+                   withdrawn_date=%s, scope_text=%s
+               WHERE id=%s""",
+            (
+                cleaned["title"], cleaned["standard_no"], cleaned["authority_level"], cleaned["category"],
+                cleaned["version_label"], cleaned["status"], cleaned["publish_date"], cleaned["effective_date"],
+                cleaned["withdrawn_date"], cleaned["scope_text"], doc_id,
+            ),
+        )
+        if existing["title"] != cleaned["title"] or (existing["standard_no"] or None) != cleaned["standard_no"]:
+            chunk_rows = cursor.execute(
+                "SELECT id, heading_path, content FROM kb_chunk WHERE document_id=%s",
+                (doc_id,),
+            ).fetchall()
+            if chunk_rows:
+                updates = [
+                    (keyword_text(embedding_text(cleaned, chunk)), chunk["id"])
+                    for chunk in chunk_rows
+                ]
+                cursor.executemany(
+                    "UPDATE kb_chunk SET keywords=to_tsvector('simple', %s) WHERE id=%s",
+                    updates,
+                )
+        updated = cursor.execute(
+            DOCUMENT_DETAIL_SELECT + " WHERE d.id=%s",
+            (doc_id,),
+        ).fetchone()
+    return updated
+
+
+@app.get("/api/documents/{doc_id}")
+def get_document(doc_id: UUID):
+    with db() as conn:
+        item = conn.execute(
+            DOCUMENT_DETAIL_SELECT + " WHERE d.id=%s AND s.archived_at IS NULL",
+            (doc_id,),
+        ).fetchone()
+    if not item:
+        raise HTTPException(404, "文档不存在。")
+    return item
+
+
+@app.patch("/api/documents/{doc_id}")
+def patch_document(doc_id: UUID, value: DocumentMetadataUpdate, request: Request):
+    with db() as conn:
+        updated = apply_document_metadata_update(conn, doc_id, value)
+    request.state.audit_target = f"{updated['title']} ({doc_id})"
+    return updated
+
+
+CHUNK_DETAIL_SELECT = """
+SELECT c.id, c.document_id, d.source_id, d.title AS document_title, d.standard_no,
+       c.seq, c.clause_no, c.heading_path, c.page_no, c.position, c.content,
+       c.review_reason, c.reviewed_at, c.reviewed_by
+FROM kb_chunk c
+JOIN kb_document d ON d.id=c.document_id
+"""
+
+
+@app.get("/api/sources/{source_id}/review-chunks")
+def source_review_chunks(source_id: UUID, include_all: bool = False):
+    with db() as conn:
+        source = conn.execute(
+            "SELECT id, filename FROM kb_source WHERE id=%s AND archived_at IS NULL",
+            (source_id,),
+        ).fetchone()
+        if not source:
+            raise HTTPException(404, "资料不存在。")
+        rows = conn.execute(
+            CHUNK_DETAIL_SELECT + """
+            WHERE d.source_id=%s AND (%s OR c.review_reason IS NOT NULL)
+            ORDER BY COALESCE(d.standard_no, d.title), d.id, c.seq, c.id""",
+            (source_id, include_all),
+        ).fetchall()
+    return rows
+
+
+@app.get("/api/documents/{doc_id}/chunks")
+def document_chunks(doc_id: UUID, only_review: bool = False):
+    with db() as conn:
+        doc = conn.execute(
+            """SELECT d.id FROM kb_document d JOIN kb_source s ON s.id=d.source_id
+               WHERE d.id=%s AND s.archived_at IS NULL""",
+            (doc_id,),
+        ).fetchone()
+        if not doc:
+            raise HTTPException(404, "文档不存在。")
+        rows = conn.execute(
+            CHUNK_DETAIL_SELECT + """
+            WHERE c.document_id=%s AND (NOT %s OR c.review_reason IS NOT NULL)
+            ORDER BY c.seq, c.id""",
+            (doc_id, only_review),
+        ).fetchall()
+    return rows
+
+
+class ChunkUpdate(BaseModel):
+    content: str = Field(min_length=1, max_length=20000)
+    heading_path: str | None = Field(default=None, max_length=500)
+    clause_no: str | None = Field(default=None, max_length=100)
+    approve: bool = True
+    review_reason: str | None = Field(default=None, max_length=500)
+
+
+def apply_chunk_update(conn, chunk_id: UUID, value: ChunkUpdate, username: str):
+    content = value.content.strip()
+    if not content:
+        raise HTTPException(400, "切片内容不能为空。")
+    with conn.transaction(), conn.cursor() as cursor:
+        row = cursor.execute(
+            """SELECT c.id, c.document_id, c.heading_path, c.clause_no, c.position, c.review_reason,
+                      d.source_id, d.title AS document_title, d.standard_no, s.archived_at
+               FROM kb_chunk c
+               JOIN kb_document d ON d.id=c.document_id
+               JOIN kb_source s ON s.id=d.source_id
+               WHERE c.id=%s FOR UPDATE OF c""",
+            (chunk_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "切片不存在。")
+        if row["archived_at"]:
+            raise HTTPException(409, "归档资料不可修改切片。")
+
+        if "heading_path" in value.model_fields_set:
+            heading_path = (value.heading_path or "").strip() or None
+        else:
+            heading_path = row["heading_path"]
+
+        detected_clause = m.group() if (m := CLAUSE.search(content[:40])) else None
+        if "clause_no" in value.model_fields_set:
+            clause_no = (value.clause_no or "").strip() or detected_clause
+        else:
+            clause_no = detected_clause or row["clause_no"]
+
+        doc_ctx = {"standard_no": row["standard_no"], "title": row["document_title"]}
+        chunk_ctx = {"heading_path": heading_path, "content": content}
+        emb_input = embedding_text(doc_ctx, chunk_ctx)
+        kw_text = keyword_text(emb_input)
+        emb_literal = vector_literal(vectors([emb_input])[0])
+
+        if value.approve:
+            cursor.execute(
+                """UPDATE kb_chunk
+                   SET content=%s, heading_path=%s, clause_no=%s,
+                       keywords=to_tsvector('simple', %s), embedding=%s::vector,
+                       review_reason=NULL, reviewed_at=now(), reviewed_by=%s
+                   WHERE id=%s""",
+                (content, heading_path, clause_no, kw_text, emb_literal, username, chunk_id),
+            )
+        else:
+            next_reason = (value.review_reason or "").strip() or row["review_reason"]
+            cursor.execute(
+                """UPDATE kb_chunk
+                   SET content=%s, heading_path=%s, clause_no=%s,
+                       keywords=to_tsvector('simple', %s), embedding=%s::vector,
+                       review_reason=%s
+                   WHERE id=%s""",
+                (content, heading_path, clause_no, kw_text, emb_literal, next_reason, chunk_id),
+            )
+
+        updated_chunk = cursor.execute(
+            CHUNK_DETAIL_SELECT + " WHERE c.id=%s",
+            (chunk_id,),
+        ).fetchone()
+        doc_remaining = cursor.execute(
+            "SELECT count(*) AS count FROM kb_chunk WHERE document_id=%s AND review_reason IS NOT NULL",
+            (row["document_id"],),
+        ).fetchone()["count"]
+        source_remaining = cursor.execute(
+            """SELECT count(*) AS count FROM kb_chunk c
+               JOIN kb_document d ON d.id=c.document_id
+               WHERE d.source_id=%s AND c.review_reason IS NOT NULL""",
+            (row["source_id"],),
+        ).fetchone()["count"]
+    return {
+        "chunk": updated_chunk,
+        "document_review_chunks": doc_remaining,
+        "source_review_chunks": source_remaining,
+    }
+
+
+@app.patch("/api/chunks/{chunk_id}")
+def patch_chunk(chunk_id: UUID, value: ChunkUpdate, request: Request):
+    username = request.state.user["username"]
+    with db() as conn:
+        result = apply_chunk_update(conn, chunk_id, value, username)
+    chunk = result["chunk"]
+    request.state.audit_action = "核对放行切片" if value.approve else "编辑切片内容"
+    request.state.audit_target = f"{chunk['document_title']} · {chunk['position']} ({chunk_id})"
+    return result
 
 
 @app.get("/api/sources/upload-attempts")

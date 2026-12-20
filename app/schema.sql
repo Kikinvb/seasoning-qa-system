@@ -73,9 +73,11 @@ CREATE INDEX IF NOT EXISTS kb_document_source_idx ON kb_document(source_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_document_idx ON kb_chunk(document_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_keywords_idx ON kb_chunk USING gin(keywords);
 ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS review_reason text;
+ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
+ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS reviewed_by text;
 ALTER TABLE kb_document ADD COLUMN IF NOT EXISTS withdrawn_date date;
 UPDATE kb_chunk SET review_reason='表格单元格无法可靠分离，需对照原表核对。'
-WHERE review_reason IS NULL
+WHERE review_reason IS NULL AND reviewed_at IS NULL
   AND content ~* '(?:[≥≤]|[<>]=)[[:space:]]*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB[[:space:]]*[0-9])';
 
 CREATE TABLE IF NOT EXISTS chat_session (
