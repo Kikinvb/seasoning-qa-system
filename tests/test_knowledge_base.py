@@ -468,3 +468,220 @@ class KnowledgeBaseTests(unittest.TestCase):
         md = render_health_markdown(summary)
         self.assertIn("A 级（干净可发布）", md)
         self.assertIn("GB/T 18186-2025", md)
+
+    def test_multi_turn_session_context_inherits_seasoning_subject_metrics_and_noncompliance(self):
+        from app.main import sanitize_history_for_prompt
+        from app.search import extract_session_context, operational_subjects
+
+        for item, expected in [
+            ("蚝油和料酒标签需要注意什么？", ["蚝油", "料酒"]),
+            ("豆瓣酱、辣椒酱、腐乳和鸡精的抽检要求", ["豆瓣酱", "辣椒酱", "腐乳", "鸡精"]),
+            ("茶卡盐和复合调味料有什么标准？", ["茶卡盐", "复合调味料"]),
+        ]:
+            self.assertEqual(operational_subjects(item), expected)
+
+        history = [
+            {"role": "user", "content": "酱油主要涉及哪些理化和食品安全指标？相关国家标准是怎么规定的？"},
+            {"role": "assistant", "content": "按 GB 2717-2018 规定，酱油氨基酸态氮 ≥ 0.4 g/100 mL [1]，并应符合微生物限量 [2]。"},
+            {"role": "user", "content": "我们抽检了一批产品，实测氨基酸态氮只有 0.25，另外菌落总数也超过了食品安全国家标准限量，这批产品合格吗？"},
+            {"role": "assistant", "content": "该批酱油菌落总数超标，不符合 GB 2717-2018，判定不合格 [1]。"},
+        ]
+        ctx = extract_session_context("那如果企业生产经营这批产品，货值金额 3 万元，依据法律规定应当如何处罚？", history)
+        self.assertEqual(ctx["subjects"], ["酱油"])
+        self.assertEqual(ctx["inherited_subjects"], ["酱油"])
+        self.assertIn("氨基酸态氮", ctx["metrics"])
+        self.assertIn("菌落总数", ctx["metrics"])
+        self.assertIn("GB2717-2018", ctx["prior_standards"])
+        self.assertTrue(ctx["noncompliance"])
+
+        cleaned = sanitize_history_for_prompt(history)
+        self.assertNotIn("[1]", cleaned[1]["content"])
+        self.assertNotIn("[2]", cleaned[1]["content"])
+        self.assertIn("0.4 g/100 mL", cleaned[1]["content"])
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_penalty_follow_up_expands_statutory_terms_and_merges_penalty_clauses(self, _vectors):
+        from unittest.mock import MagicMock
+        from app.search import is_penalty_question, penalty_expansion_terms
+
+        q3 = "那如果企业生产经营这批产品，货值金额 3 万元，依据法律规定应当如何处罚？"
+        self.assertTrue(is_penalty_question(q3))
+        history = [
+            {"role": "user", "content": "酱油主要涉及哪些理化和食品安全指标？"},
+            {"role": "assistant", "content": "酱油执行 GB 2717-2018，氨基酸态氮 ≥ 0.4 g/100 mL。"},
+            {"role": "user", "content": "我们抽检了一批产品，实测氨基酸态氮只有 0.25，菌落总数也超过了食品安全国家标准限量，合格吗？"},
+        ]
+        expanded = penalty_expansion_terms(q3, {"metrics": ["氨基酸态氮", "菌落总数"]})
+        self.assertIn("第一百二十四条", expanded)
+        self.assertIn("第六十七条", expanded)
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        std_row = {
+            "id": "chunk-gb2717", "title": "GB 2717-2018 食品安全国家标准 酱油", "standard_no": "GB 2717-2018",
+            "authority_level": "标准", "document_kind": "国家标准", "status": "现行有效",
+            "effective_date": date(2019, 12, 21), "withdrawn_date": None,
+            "similarity": 0.65, "keyword_match": True, "scope_hit": False,
+            "term_hit": False, "clause_hit": False, "context_hits": 1,
+        }
+        law_row = {
+            "id": "chunk-law-124", "title": "中华人民共和国食品安全法", "standard_no": "主席令第二十一号",
+            "clause_no": "第一百二十四条", "authority_level": "法律", "document_kind": "法律",
+            "status": "现行有效", "effective_date": date(2015, 10, 1), "withdrawn_date": None,
+        }
+        conn.execute.return_value.fetchall.side_effect = [[std_row], [law_row]]
+        results = retrieve(conn, q3, history, date(2026, 12, 20), False)
+        self.assertEqual([item["id"] for item in results], ["chunk-law-124", "chunk-gb2717"])
+        self.assertEqual(results[0]["hierarchy_tier"], "食品法律法规")
+        self.assertEqual(results[1]["hierarchy_tier"], "国家标准")
+        search_words = conn.execute.call_args_list[1].args[1][0]
+        self.assertIn("酱油", search_words)
+        self.assertIn("法律责任", search_words)
+        self.assertIn("二十四条", search_words)
+        self.assertIn("第六十七条", search_words)
+
+    def test_four_tier_literature_gate_and_dynamic_status_normalization(self):
+        from app.search import (exclude_non_normative_literature, hierarchy_tier_label,
+                                is_hierarchical_overview_question, normalize_document_status)
+
+        overview_q = "我国对酱油和食醋生产经营有哪些法律法规、规章、标准及相关技术要求？请按效力层级梳理依据。"
+        self.assertTrue(is_hierarchical_overview_question(overview_q))
+        self.assertFalse(exclude_non_normative_literature(overview_q))
+        self.assertFalse(exclude_non_normative_literature("高盐稀态酱油发酵工艺有哪些关键步骤？"))
+        self.assertTrue(exclude_non_normative_literature("仅依据 DBS 62/021-2026 和 GB 2721-2026，苯并[a]芘最高允许含量是多少？"))
+        self.assertTrue(exclude_non_normative_literature("甜醋总酸最低限量是多少？"))
+
+        self.assertEqual(hierarchy_tier_label("法律", "法律"), "食品法律法规")
+        self.assertEqual(hierarchy_tier_label("规章", "规章"), "部门规章")
+        self.assertEqual(hierarchy_tier_label("标准", "国家标准", "GB 2717-2018"), "国家标准")
+        self.assertEqual(hierarchy_tier_label("标准", "地方标准", "DBS14/ 008-2024"), "地方标准")
+        self.assertEqual(hierarchy_tier_label("文献资料", "文献资料"), "调味品相关文献资料（非规范性技术参考）")
+
+        self.assertEqual(
+            normalize_document_status("即将实施", date(2026, 12, 1), None, date(2026, 12, 20)),
+            "现行有效",
+        )
+        self.assertEqual(
+            normalize_document_status("已废止/失效", date(2015, 5, 24), date(2025, 2, 8), date(2020, 6, 1)),
+            "现行有效",
+        )
+        self.assertEqual(
+            normalize_document_status("已废止/失效", date(2015, 5, 24), date(2025, 2, 8), date(2025, 3, 1)),
+            "已废止/失效",
+        )
+
+    @patch("app.main.implementation_evidence")
+    @patch("app.main.db")
+    def test_historical_validity_question_and_withdrawn_date_reporting(self, _db, mocked_evidence):
+        self.assertEqual(
+            implementation_standard("截至2020年6月1日，GB 2760-2014 是否有效？"),
+            "GB2760-2014",
+        )
+        self.assertEqual(
+            implementation_standard("GB 2760-2014 是否有效？"),
+            "GB2760-2014",
+        )
+        self.assertEqual(
+            implementation_standard("截至2025年3月1日，GB 2760-2014 是否已废止？"),
+            "GB2760-2014",
+        )
+        mocked_evidence.return_value = {
+            "standard_no": "GB 2760-2014",
+            "effective_date": date(2015, 5, 24),
+            "withdrawn_date": date(2025, 2, 8),
+            "status": "现行有效",
+        }
+        ans_2020, _ = answer_implementation("GB2760-2014", date(2020, 6, 1))
+        self.assertIn("有效", ans_2020)
+        self.assertIn("2015-05-24", ans_2020)
+        self.assertIn("2025-02-08", ans_2020)
+
+        mocked_evidence.return_value = {
+            "standard_no": "GB 2760-2014",
+            "effective_date": date(2015, 5, 24),
+            "withdrawn_date": date(2025, 2, 8),
+            "status": "已废止/失效",
+        }
+        ans_2025, _ = answer_implementation("GB2760-2014", date(2025, 3, 1))
+        self.assertIn("已废止", ans_2025)
+        self.assertIn("2025-02-08", ans_2025)
+
+    def test_openai_compatible_payload_omits_deepseek_thinking_on_local_5090_endpoints(self):
+        import os
+        from app.main import build_chat_payload
+
+        msgs = [{"role": "user", "content": "你好"}]
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MODEL_THINKING_DISABLED", None)
+            deepseek_payload = build_chat_payload(
+                "deepseek-chat", msgs, base_url="https://api.deepseek.com", max_tokens=128, stream=True
+            )
+            self.assertEqual(deepseek_payload.get("thinking"), {"type": "disabled"})
+            self.assertTrue(deepseek_payload.get("stream"))
+
+            vllm_payload = build_chat_payload(
+                "qwen2.5-72b-instruct", msgs, base_url="http://vllm-5090:8000/v1", max_tokens=512, stream=False
+            )
+            self.assertNotIn("thinking", vllm_payload)
+            self.assertNotIn("stream", vllm_payload)
+
+            local_payload = build_chat_payload(
+                "qwen2.5-72b-instruct", msgs, base_url="http://127.0.0.1:8001/v1", max_tokens=512, stream=True
+            )
+            self.assertNotIn("thinking", local_payload)
+            self.assertTrue(local_payload.get("stream"))
+
+        with patch.dict(os.environ, {"MODEL_THINKING_DISABLED": "true"}):
+            forced = build_chat_payload(
+                "custom-model", msgs, base_url="http://127.0.0.1:8001/v1", max_tokens=64
+            )
+            self.assertEqual(forced.get("thinking"), {"type": "disabled"})
+
+    def test_self_register_switch_and_maintainer_permission_boundaries(self):
+        import os
+        from fastapi import HTTPException
+        from app.main import (Credentials, VALID_ROLES, allow_self_register,
+                              check_route_permission, register_employee)
+
+        self.assertEqual(VALID_ROLES, {"user", "maintainer", "admin"})
+
+        with patch.dict(os.environ, {"ALLOW_SELF_REGISTER": "false"}):
+            self.assertFalse(allow_self_register())
+            with self.assertRaises(HTTPException) as ctx:
+                register_employee(Credentials(username="new_staff", password="Password12345!"))
+            self.assertEqual(ctx.exception.status_code, 403)
+            self.assertEqual(ctx.exception.detail, "系统已关闭公开注册，请联系管理员分配账号。")
+
+        with patch.dict(os.environ, {"ALLOW_SELF_REGISTER": "true"}):
+            self.assertTrue(allow_self_register())
+
+        # System management routes: admin allowed, maintainer and user blocked
+        for sys_path in ("/api/users", "/api/audit", "/api/admin/model", "/api/admin/model/test"):
+            self.assertIsNone(check_route_permission(sys_path, "GET", {}, "admin"))
+            self.assertEqual(check_route_permission(sys_path, "GET", {}, "maintainer"), (403, "需要管理员权限。"))
+            self.assertEqual(check_route_permission(sys_path, "GET", {}, "user"), (403, "需要管理员权限。"))
+
+        # Knowledge base maintenance routes: admin and maintainer allowed, user blocked
+        for kb_path, method in (
+            ("/api/sources", "GET"),
+            ("/api/sources", "POST"),
+            ("/api/sources/documents", "GET"),
+            ("/api/sources/health", "GET"),
+            ("/api/sources/upload-attempts", "GET"),
+            ("/api/sources/1234/review-chunks", "GET"),
+            ("/api/sources/collections/foodmate-literature", "PUT"),
+            ("/api/documents/1234", "PATCH"),
+            ("/api/chunks/1234", "PATCH"),
+        ):
+            self.assertIsNone(check_route_permission(kb_path, method, {}, "admin"))
+            self.assertIsNone(check_route_permission(kb_path, method, {}, "maintainer"))
+            self.assertEqual(check_route_permission(kb_path, method, {}, "user"), (403, "需要知识库维护权限。"))
+
+        # Citation file download and chat routes: accessible to user, maintainer, and admin
+        for open_path, method in (
+            ("/api/sources/e01703a8/file", "GET"),
+            ("/api/chats", "GET"),
+            ("/api/chats/session-1/ask", "POST"),
+        ):
+            for role in ("user", "maintainer", "admin"):
+                self.assertIsNone(check_route_permission(open_path, method, {}, role))

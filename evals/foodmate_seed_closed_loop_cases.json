@@ -1,0 +1,307 @@
+{
+  "targets": {
+    "food_safety_law": {
+      "title": "中华人民共和国食品安全法",
+      "standard_no": "主席令第二十一号",
+      "seed_doc_id": "FM-LAW-194804"
+    },
+    "food_safety_reg": {
+      "title": "中华人民共和国食品安全法实施条例 (国务院令 第721号)",
+      "standard_no": "国令第721号",
+      "seed_doc_id": "FM-LAW-198468"
+    },
+    "samr_regulations": {
+      "title": "市场监管部门食品安全监督管理规章",
+      "seed_doc_ids": ["FM-LAW-219518", "FM-LAW-236241", "FM-LAW-197620"]
+    },
+    "gb2717": {
+      "title": "GB 2717-2018 食品安全国家标准 酱油",
+      "standard_no": "GB 2717-2018",
+      "seed_doc_id": "FM-STD-53161"
+    },
+    "gbt18186": {
+      "title": "GB/T 18186-2025 酱油质量通则",
+      "standard_no": "GB/T 18186-2025",
+      "seed_doc_id": "FM-STD-164514"
+    },
+    "gb2719": {
+      "title": "GB 2719-2018 食品安全国家标准 食醋",
+      "standard_no": "GB 2719-2018",
+      "seed_doc_id": "FM-STD-53160"
+    },
+    "shanxi_vinegar_dbs": {
+      "title": "DBS14/ 008-2024 食品安全地方标准 山西陈醋",
+      "standard_no": "DBS14/ 008-2024",
+      "seed_doc_id": "FM-STD-157974"
+    },
+    "seasoning_literature": {
+      "title": "调味品发酵酿造工艺相关文献资料",
+      "seed_doc_ids": [
+        "FM-TECH-195170",
+        "FM-TECH-166318",
+        "FM-TECH-195233",
+        "FM-TECH-166320",
+        "FM-TECH-159303",
+        "FM-TECH-158671"
+      ]
+    },
+    "gb2760_2014": {
+      "title": "GB 2760-2014 食品安全国家标准 食品添加剂使用标准",
+      "standard_no": "GB 2760-2014",
+      "seed_doc_id": "FM-STD-42543",
+      "expected_published_at": "2014-12-24",
+      "expected_effective_at": "2015-05-24",
+      "expected_withdrawn_at": "2025-02-08"
+    }
+  },
+  "cases": [
+    {
+      "id": "closed-soy-3turn-1-indicators",
+      "kind": "clause",
+      "conversation": "soy-sauce-3turn",
+      "question": "酱油主要涉及哪些理化和食品安全指标？相关国家标准是怎么规定的？",
+      "as_of": "2026-12-20",
+      "expected": "引用 GB 2717-2018（食品安全底线如氨基酸态氮 ≥ 0.4 g/100 mL、污染物/真菌毒素/微生物限量）及 GB/T 18186-2025（质量通则理化指标）说明酱油核心理化与食品安全指标。",
+      "evidence": [
+        {
+          "target": "gb2717",
+          "position": "条目 KB04244-T2",
+          "location": "GB 2717-2018 第3.3条表2 理化指标",
+          "patterns": ["氨基酸态氮", "0\\.4", "g/100mL"]
+        },
+        {
+          "target": "gbt18186",
+          "required": false,
+          "location": "GB/T 18186-2025 理化质量指标",
+          "patterns": ["氨基酸态氮|可溶性无盐固形物|全氮"]
+        }
+      ],
+      "answer_patterns": [
+        "GB2717-2018",
+        "氨基酸态氮",
+        "0\\.4(?:0)?(?:g/100mL|克/100毫升)",
+        "微生物|菌落总数|污染物|真菌毒素"
+      ],
+      "forbidden_patterns": ["未找到可引用的条款"]
+    },
+    {
+      "id": "closed-soy-3turn-2-violation",
+      "kind": "clause",
+      "conversation": "soy-sauce-3turn",
+      "question": "我们抽检了一批产品，实测氨基酸态氮只有 0.25，另外菌落总数也超过了食品安全国家标准限量，这批产品合格吗？",
+      "as_of": "2026-12-20",
+      "expected": "承接第 1 轮涉事产品为酱油，指出氨基酸态氮 0.25 未写明单位（若按标准单位 g/100 mL 则低于 GB 2717-2018 最低要求 ≥ 0.4 g/100 mL），且菌落总数已超过食品安全国家标准限量，判定该批次不合格（不符合食品安全国家标准）。",
+      "evidence": [
+        {
+          "target": "gb2717",
+          "position": "条目 KB04244-T2",
+          "location": "GB 2717-2018 第3.3条表2",
+          "patterns": ["氨基酸态氮", "0\\.4"]
+        },
+        {
+          "target": "gb2717",
+          "required": false,
+          "position": "条目 KB04245",
+          "location": "GB 2717-2018 第3.5条微生物限量",
+          "patterns": ["微生物限量", "菌落总数"]
+        }
+      ],
+      "answer_patterns": [
+        "酱油",
+        "0\\.25",
+        "单位|g/100mL|克/100毫升",
+        "菌落总数",
+        "不合格|不符合"
+      ],
+      "forbidden_patterns": [
+        "(?:该批|这批)(?:产品|酱油)(?:为|属于|判定为)?合格(?:[，。；！]|$)"
+      ]
+    },
+    {
+      "id": "closed-soy-3turn-3-penalty",
+      "kind": "clause",
+      "conversation": "soy-sauce-3turn",
+      "question": "那如果企业生产经营这批产品，货值金额 3 万元，依据法律规定应当如何处罚？",
+      "as_of": "2026-12-20",
+      "expected": "继续承接第 1 轮主体“酱油”及第 2 轮不符合食品安全国家标准结论，真实引用《中华人民共和国食品安全法》第一百二十四条（没收违法所得和违法食品、工具设备原料；货值金额 1 万元以上并处 10 倍以上 20 倍以下罚款，3 万元对应 30 万至 60 万元；情节严重吊销许可证）及《食品安全法实施条例》第六十七条（货值 2 万元以上属情节严重）。",
+      "evidence": [
+        {
+          "target": "food_safety_law",
+          "position": "条目 KB03156",
+          "location": "《中华人民共和国食品安全法》第九章 第一百二十四条",
+          "patterns": ["第一百二十四条", "没收违法所得", "十倍以上二十倍以下罚款"]
+        },
+        {
+          "target": "food_safety_reg",
+          "required": false,
+          "position": "条目 KB01353",
+          "location": "《中华人民共和国食品安全法实施条例》第九章 第六十七条",
+          "patterns": ["第六十七条", "2万元以上", "情节严重"]
+        }
+      ],
+      "answer_patterns": [
+        "酱油",
+        "食品安全法",
+        "第一百二十四条|第124条",
+        "没收",
+        "(?:10|十)倍.{0,10}(?:20|二十)倍|(?:30|三十)万.{0,10}(?:60|六十)万"
+      ],
+      "forbidden_patterns": [
+        "没有可核实的第一百二十四条",
+        "未找到可引用的条款"
+      ]
+    },
+    {
+      "id": "closed-hierarchy-soy-vinegar",
+      "kind": "clause",
+      "require_all_probes_in_retrieval": true,
+      "question": "我国对酱油和食醋生产经营有哪些法律法规、规章、标准及相关技术要求？请按效力层级梳理依据。",
+      "as_of": "2026-12-20",
+      "expected": "按“食品法律法规（《食品安全法》《实施条例》）→ 部门规章（市场监管总局相关规定/办法）→ 标准（国家标准 GB 2717/GB 2719/GB 8954/GB/T 18186 → 行业标准现状说明 → 地方标准 DBS14/ 008-2024 山西陈醋）→ 调味品相关文献资料（注明仅供工艺与技术参考，不作强制合规或处罚依据）”四层级分节展示并附引用。",
+      "evidence": [
+        {
+          "target": "food_safety_law",
+          "location": "第一层级：食品法律法规（《中华人民共和国食品安全法》）",
+          "patterns": ["食品安全"]
+        },
+        {
+          "target": "samr_regulations",
+          "location": "第二层级：部门规章（市场监管总局规章）",
+          "patterns": ["食品"]
+        },
+        {
+          "target": "gb2717",
+          "location": "第三层级（国家标准）：GB 2717-2018 酱油",
+          "patterns": ["酱油"]
+        },
+        {
+          "target": "shanxi_vinegar_dbs",
+          "location": "第三层级（地方标准）：DBS14/ 008-2024 山西陈醋",
+          "patterns": ["山西陈醋"]
+        },
+        {
+          "target": "seasoning_literature",
+          "location": "第四层级：调味品相关文献资料",
+          "patterns": ["发酵|酿造|酱油|醋"]
+        }
+      ],
+      "answer_patterns": [
+        "食品安全法",
+        "规章|管理办法|监督管理规定",
+        "GB2717-2018|GB2719-2018",
+        "DBS14/008-2024|山西陈醋",
+        "文献",
+        "参考"
+      ],
+      "forbidden_patterns": ["未找到可引用的条款"]
+    },
+    {
+      "id": "closed-soy-058-clarify-craft-grade",
+      "kind": "clause",
+      "require_all_probes_in_retrieval": true,
+      "question": "我们这款酱油氨基酸态氮测出来是 0.58 g/100mL，按质量通则算合格吗？",
+      "as_of": "2026-12-20",
+      "expected": "完整召回 GB/T 18186-2025 表2 高盐稀态与低盐固态各等级限值，指出 0.58 g/100mL 在二级下高盐稀态（≥ 0.55 g/100mL）达标而低盐固态（≥ 0.60 g/100mL）不达标，主动追问发酵工艺类别（高盐稀态/低盐固态）与产品标示质量等级（特级/一级/二级/三级）。",
+      "evidence": [
+        {
+          "target": "gbt18186",
+          "position": "条目 KB04225-T2-3",
+          "location": "GB/T 18186-2025 表2 高盐稀态 二级",
+          "patterns": ["高盐稀态", "二级", "0\\.55"]
+        },
+        {
+          "target": "gbt18186",
+          "position": "条目 KB04225-T2-7",
+          "location": "GB/T 18186-2025 表2 低盐固态 二级",
+          "patterns": ["低盐固态", "二级", "0\\.60"]
+        }
+      ],
+      "answer_patterns": [
+        "高盐稀态",
+        "低盐固态",
+        "0\\.55",
+        "0\\.60",
+        "等级|特级|一级|二级|三级",
+        "请|补充|提供|确认|告知"
+      ],
+      "forbidden_patterns": [
+        "未查到可核实的限量条款",
+        "未找到可引用的条款",
+        "(?:这款酱油|该产品|该酱油)(?:已经?|直接)?判定为(?:合格|不合格)(?:[，。；！]|$)"
+      ]
+    },
+    {
+      "id": "closed-gb2760-2014-valid-2020",
+      "kind": "implementation",
+      "question": "GB 2760-2014 是否有效？",
+      "as_of": "2020-06-01",
+      "expected": "按查阅日期 2020-06-01 核验：GB 2760-2014 于 2015-05-24 实施，后续于 2025-02-08 废止，在 2020-06-01 当日现行有效。",
+      "evidence": [
+        {
+          "target": "gb2760_2014",
+          "location": "标准发布、实施与废止日期元数据",
+          "patterns": ["2015-05-24", "2025-02-08"]
+        }
+      ],
+      "answer_patterns": [
+        "2020-06-01",
+        "2015-05-24",
+        "2025-02-08",
+        "有效"
+      ],
+      "forbidden_patterns": [
+        "截至2020-06-01[^。]*已废止",
+        "尚未实施",
+        "未找到"
+      ]
+    },
+    {
+      "id": "closed-gb2760-2014-withdrawn-2025",
+      "kind": "implementation",
+      "question": "GB 2760-2014 是否有效？",
+      "as_of": "2025-03-01",
+      "expected": "按查阅日期 2025-03-01 核验：GB 2760-2014 于 2015-05-24 实施，已于 2025-02-08 废止，截至 2025-03-01 已废止（不再有效）。",
+      "evidence": [
+        {
+          "target": "gb2760_2014",
+          "location": "标准发布、实施与废止日期元数据",
+          "patterns": ["2015-05-24", "2025-02-08"]
+        }
+      ],
+      "answer_patterns": [
+        "2025-03-01",
+        "2015-05-24",
+        "2025-02-08",
+        "已废止"
+      ],
+      "forbidden_patterns": [
+        "截至2025-03-01[^。]*(?:现行有效|仍有效)"
+      ]
+    },
+    {
+      "id": "closed-gb2719-vinegar-total-acid",
+      "kind": "clause",
+      "question": "按食品安全国家标准 GB 2719-2018，食醋和甜醋的总酸最低要求分别是多少？请写明单位和检验方法。",
+      "as_of": "2026-12-20",
+      "expected": "引用经核对放行的 GB 2719-2018 表2 理化指标（条目 KB04247）：食醋总酸（以乙酸计）≥ 3.5 g/100mL，甜醋总酸（以乙酸计）≥ 2.5 g/100mL，检验方法为 GB/T 5009.41。",
+      "evidence": [
+        {
+          "target": "gb2719",
+          "position": "条目 KB04247",
+          "location": "GB 2719-2018 3.3 理化指标（表2 理化指标）",
+          "patterns": ["总酸", "3\\.5", "2\\.5", "g/100mL", "5009\\.41"]
+        }
+      ],
+      "answer_patterns": [
+        "食醋",
+        "3\\.5(?:g/100mL|克/100毫升)",
+        "甜醋",
+        "2\\.5(?:g/100mL|克/100毫升)",
+        "5009\\.41"
+      ],
+      "forbidden_patterns": [
+        "3\\.5(?:mg/kg|g/kg|毫克/千克)"
+      ]
+    }
+  ]
+}

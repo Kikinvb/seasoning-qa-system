@@ -123,7 +123,17 @@ header {background: var(--surface); display: flex; align-items: center; justify-
 .source-details small {display: block; font-size: .75rem; margin-top: .15rem}
 .source-action {color: var(--green); font-size: .75rem; white-space: nowrap}
 .actions {display: flex; align-items: center; gap: .5rem; flex-wrap: wrap}
-.composer {display: flex; align-items: flex-end; gap: .55rem; width: min(760px, calc(100% - 2rem)); margin: .5rem auto max(1.25rem, env(safe-area-inset-bottom)); padding: .45rem; flex: none; background: #fff; border: 1px solid var(--border-strong); border-radius: 1.3rem; box-shadow: 0 5px 18px #14263d0d}
+.composer-shell {width: min(760px, calc(100% - 2rem)); margin: .35rem auto max(1.15rem, env(safe-area-inset-bottom)); flex: none; display: flex; flex-direction: column; gap: .4rem}
+.composer-toolbar {display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .45rem .75rem; padding: 0 .35rem; font-size: .8rem; color: var(--muted)}
+.query-date-picker {display: inline-flex; align-items: center; gap: .45rem; padding: .22rem .55rem; background: var(--surface-soft); border: 1px solid var(--border); border-radius: .65rem; color: var(--text); font-weight: 550}
+.query-date-picker input[type="date"] {border: 0; background: transparent; color: var(--text); font-size: .82rem; padding: .1rem 0; cursor: pointer}
+.query-date-picker input[type="date"]:focus-visible {outline: none}
+.query-date-picker:focus-within {border-color: var(--focus); box-shadow: 0 0 0 2px #12848018}
+.query-date-active {display: inline-flex; align-items: center; gap: .5rem; padding: .22rem .6rem; border-radius: 999px; background: #e5f3ed; border: 1px solid #b5d7c6; color: #1e5b44; font-weight: 600}
+.query-date-reset {padding: .15rem .5rem; border-radius: 999px; border: 1px solid #96c5ae; background: #fff; color: #1e5b44; font-size: .76rem; font-weight: 600}
+.query-date-reset:hover:not(:disabled) {background: #f1faf5}
+.query-date-hint {font-size: .78rem; color: var(--muted)}
+.composer {display: flex; align-items: flex-end; gap: .55rem; width: 100%; margin: 0; padding: .45rem; flex: none; background: #fff; border: 1px solid var(--border-strong); border-radius: 1.3rem; box-shadow: 0 5px 18px #14263d0d}
 .composer:focus-within {border-color: var(--focus); box-shadow: 0 0 0 3px #12848018}
 .composer textarea {flex: 1; min-width: 0; field-sizing: content; min-height: 2.75rem; max-height: min(12rem, 25dvh); padding: .63rem .35rem .63rem .65rem; border: 0; resize: none; outline: none; background: transparent; color: var(--text); font-size: 1rem; line-height: 1.5; overflow-y: auto}
 .composer textarea::placeholder {color: var(--muted)}

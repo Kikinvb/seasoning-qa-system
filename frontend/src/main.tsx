@@ -186,7 +186,7 @@ const categories = ['未分类','法律法规','部门规章','国家标准','�
 const catalogCategories = ['法律法规', '部门规章', '国家标准', '行业标准', '地方标准', '企业标准', '文献资料', '其他业务资料']
 const authorityLevels = ['法律', '行政法规', '规章', '标准', '文献资料', '用户上传']
 const documentStatuses = ['现行有效', '即将实施', '已废止/失效', '页面未明示', '参考信息（非规范文件）']
-const roles: Record<string, string> = {user: '员工', admin: '管理员'}
+const roles: Record<string, string> = {user: '员工', maintainer: '资料维护员', admin: '管理员'}
 
 const collectionChoices = [
   {key: 'foodmate-seasoning', name: '调味品专项限量', category: '专项限量'},
@@ -311,21 +311,30 @@ const pageTitles = {
 }
 type Page = keyof typeof pageTitles
 const adminPages = new Set<Page>(adminGroups.flatMap(group => [...group.pages]))
+const maintainerPages = new Set<Page>(['maintenance', 'tasks'])
 const warningTabs = new Set<Page>(adminGroups[0].pages)
+function canAccessAdminPage(user: User, value: Page) {
+  if (user.role === 'admin') return true
+  if (user.role === 'maintainer') return maintainerPages.has(value)
+  return false
+}
+function defaultAdminPage(user: User): Page {
+  return user.role === 'admin' ? 'overview' : 'maintenance'
+}
 function pageHash(page: Page) {
   return '#/' + (adminPages.has(page) ? 'admin/' : '') + page
 }
 function allowedPage(user: User): Page {
   const route = location.hash.replace(/^#\/?/, '')
-  const value = (route === 'admin' ? 'overview' : route.replace(/^admin\//, '')) as Page
-  if (!Object.prototype.hasOwnProperty.call(pageTitles, value) || (adminPages.has(value) && user.role !== 'admin')) return 'chat'
+  const value = (route === 'admin' ? defaultAdminPage(user) : route.replace(/^admin\//, '')) as Page
+  if (!Object.prototype.hasOwnProperty.call(pageTitles, value) || (adminPages.has(value) && !canAccessAdminPage(user, value))) return 'chat'
   return value
 }
 
 function App({user}: {user: User}) {
   const [page, updatePage] = useState<Page>(() => allowedPage(user))
   const setPage = (value: Page) => {location.hash = pageHash(value)}
-  const canMaintain = user.role === 'admin'
+  const canMaintain = user.role === 'admin' || user.role === 'maintainer'
   const managing = page === 'maintenance' && canMaintain
   const [historyOpen, setHistoryOpen] = useState(false)
   const [adminExpanded, setAdminExpanded] = useState<Record<string, boolean>>({})
@@ -355,6 +364,7 @@ function App({user}: {user: User}) {
   const [session, setSession] = useState<string>()
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
+  const [queryDate, setQueryDate] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -478,7 +488,8 @@ function App({user}: {user: User}) {
       const answer: Message = {role: 'assistant', content: '', citations: []}
       const display = () => setMessages([...previous, {role: 'user', content: question, citations: []}, {...answer}])
       display()
-      const response = await request('/chats/' + id + '/ask', json('POST', {question}))
+      const payload = queryDate ? {question, as_of: queryDate} : {question}
+      const response = await request('/chats/' + id + '/ask', json('POST', payload))
       const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader()
       if (!reader) throw new Error('浏览器无法读取流式回答。')
       let buffer = ''
@@ -576,7 +587,7 @@ function App({user}: {user: User}) {
             : <path d="M12 3 4 6v5c0 4.5 3.2 8 8 10 4.8-2 8-5.5 8-10V6l-8-3Zm0 5v4m0 3h.01"/>}</svg>
           <span>{pageTitles[item]}</span>
         </button>)}
-        {canMaintain && <button aria-label="开发者工作台" title={mainSidebarOpen ? undefined : '开发者工作台'} aria-current={adminPages.has(page) ? 'page' : undefined} disabled={busy} onClick={() => setPage('overview')}>
+        {canMaintain && <button aria-label="开发者工作台" title={mainSidebarOpen ? undefined : '开发者工作台'} aria-current={adminPages.has(page) ? 'page' : undefined} disabled={busy} onClick={() => setPage(defaultAdminPage(user))}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 10h16m-10 0v10"/></svg>
           <span>开发者工作台</span>
         </button>}
@@ -588,8 +599,9 @@ function App({user}: {user: User}) {
       {error && <div className="alert" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
       {adminPages.has(page) && <nav className="unified-admin-tabs" aria-label="后台导航">
-        {adminGroups.map((group, index) => {
-          const active = group.pages.some(item => item === page)
+        {adminGroups.filter(group => group.pages.some(item => canAccessAdminPage(user, item))).map((group, index) => {
+          const accessiblePages = group.pages.filter(item => canAccessAdminPage(user, item))
+          const active = accessiblePages.some(item => item === page)
           const expanded = adminExpanded[group.label] ?? active
           const id = `admin-group-${index}`
           return <div key={group.label} className="unified-admin-group">
@@ -598,7 +610,7 @@ function App({user}: {user: User}) {
               {group.label}<span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
             </button>
             <div id={id} className="admin-group-links" hidden={!expanded}>
-              {group.pages.map(item => <button key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
+              {accessiblePages.map(item => <button key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
             </div>
           </div>
         })}
@@ -680,16 +692,32 @@ function App({user}: {user: User}) {
           </article>)}
           <div ref={end} />
         </section>
-        <form className="composer" onSubmit={event => {event.preventDefault(); void ask(draft)}}>
-          <textarea rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder="输入调味品名称、指标或想核查的问题…" onKeyDown={event => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {event.preventDefault(); void ask(draft)}
-          }} />
-          <button className="send-button" type="submit" aria-label={busy ? '回答中' : '发送问题'} title={busy ? '回答中' : '发送问题'} disabled={busy || !draft.trim()}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              {busy ? <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /> : <path d="M12 19V5m-6 6 6-6 6 6" />}
-            </svg>
-          </button>
-        </form>
+        <div className="composer-shell">
+          <div className="composer-toolbar" aria-label="提问工具栏">
+            <label className="query-date-picker">
+              <span>查阅日期</span>
+              <input type="date" aria-label="查阅日期" value={queryDate} disabled={busy} onChange={event => setQueryDate(event.target.value)} />
+            </label>
+            {queryDate ? (
+              <div className="query-date-active" role="status">
+                <span>当前查阅日期：{queryDate}</span>
+                <button type="button" className="query-date-reset" disabled={busy} onClick={() => setQueryDate('')}>恢复今日</button>
+              </div>
+            ) : (
+              <span className="query-date-hint">默认按今日（北京时间）核验法规标准效力</span>
+            )}
+          </div>
+          <form className="composer" onSubmit={event => {event.preventDefault(); void ask(draft)}}>
+            <textarea rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder="输入调味品名称、指标或想核查的问题…" onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {event.preventDefault(); void ask(draft)}
+            }} />
+            <button className="send-button" type="submit" aria-label={busy ? '回答中' : '发送问题'} title={busy ? '回答中' : '发送问题'} disabled={busy || !draft.trim()}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                {busy ? <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /> : <path d="M12 19V5m-6 6 6-6 6 6" />}
+              </svg>
+            </button>
+          </form>
+        </div>
         </div>
       </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement self={user.id}/> : page === 'tasks' ? <section className="library">
         <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
@@ -1308,7 +1336,7 @@ function UserManagement({self}:{self:string}) {
     <form className="account-form" onSubmit={async e => {
       e.preventDefault(); const form = e.currentTarget; const data = new FormData(form)
       try {await api('/users', json('POST', Object.fromEntries(data))); form.reset(); setError(''); await refresh()} catch(e) {setError((e as Error).message)}
-    }}><input name="username" placeholder="账号" required maxLength={64}/><input name="password" type="password" placeholder="初始密码（至少10位）" required minLength={10} maxLength={128}/><select name="role">{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><button className="primary">创建账号</button></form>
+    }}><input name="username" placeholder="账号" required maxLength={64}/><input name="password" type="password" placeholder="初始密码（至少10位）" required minLength={10} maxLength={128}/><select name="role" aria-label="角色">{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><button className="primary">创建账号</button></form>
     {notice && <p role="status">{notice}</p>}
     {account && <ResourceModal label={resetMode?'重置密码':'调整角色'} onClose={() => !saving && setAccount(undefined)}>
       <form className="resource-panel" onSubmit={async e=>{
@@ -1327,7 +1355,7 @@ function UserManagement({self}:{self:string}) {
           {resetMode ? <>
             <label className="full-width">新密码<input required name="password" type="password" placeholder="至少 10 个字符" minLength={10} maxLength={128} autoComplete="new-password"/></label>
             <label className="full-width">确认新密码<input required name="confirm" type="password" maxLength={128} autoComplete="new-password"/></label>
-          </> : <label className="full-width">角色<select name="role" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label>}
+          </> : <label className="full-width">角色<select name="role" aria-label="调整角色选项" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label>}
           <small className="full-width">保存后，该账号的所有设备将退出登录，原恢复码将失效。</small>
           {error && <p role="alert" className="full-width">{error}</p>}
         </div>
@@ -1351,11 +1379,12 @@ function Entry() {
   const [registering, setRegistering] = useState(false)
   const [user, setUser] = useState<User>()
   const [setup, setSetup] = useState(false)
+  const [allowSelfRegister, setAllowSelfRegister] = useState(true)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => {void (async () => {
-    try {const state = await api<{setup_required:boolean}>('/auth/state'); setSetup(state.setup_required)
+    try {const state = await api<{setup_required:boolean; allow_self_register?:boolean}>('/auth/state'); setSetup(state.setup_required); setAllowSelfRegister(state.allow_self_register !== false)
       if (!state.setup_required) {const response = await fetch(apiUrl('/auth/me')); if (response.ok) setUser(await response.json()); else if (response.status !== 401) throw new Error('无法获取登录状态')}
     } catch(e) {setError((e as Error).message)} finally {setLoading(false)}
   })()}, [])
@@ -1387,8 +1416,8 @@ function Entry() {
       setUser(await api<User>('/auth/me'))
     } catch (e) {
       setError((e as Error).message)
-      const state = await api<{setup_required: boolean}>('/auth/state').catch(() => undefined)
-      if (state) setSetup(state.setup_required)
+      const state = await api<{setup_required: boolean; allow_self_register?: boolean}>('/auth/state').catch(() => undefined)
+      if (state) {setSetup(state.setup_required); setAllowSelfRegister(state.allow_self_register !== false)}
     } finally {
       setSubmitting(false)
     }
@@ -1404,8 +1433,8 @@ function Entry() {
     <button className="primary" disabled={submitting}>{submitting ? '正在处理…' : resetting ? '重置密码并登录' : setup ? '创建管理员并登录' : registering ? '注册并登录' : '登录'}</button>
     {!setup && <div className="login-switch">
       {creating ? <button type="button" disabled={submitting} onClick={() => {setError('');setResetting(false);setRegistering(false)}}>返回登录</button> :
-        <><button type="button" disabled={submitting} onClick={() => {setError('');setRegistering(true)}}>创建员工账号</button>
-        <span aria-hidden="true"> · </span><button type="button" disabled={submitting} onClick={() => {setError('');setResetting(true)}}>忘记密码？</button></>}
+        <>{allowSelfRegister && <><button type="button" disabled={submitting} onClick={() => {setError('');setRegistering(true)}}>创建员工账号</button>
+        <span aria-hidden="true"> · </span></>}<button type="button" disabled={submitting} onClick={() => {setError('');setResetting(true)}}>忘记密码？</button></>}
     </div>}
   </form></div>
 }

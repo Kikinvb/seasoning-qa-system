@@ -1,0 +1,53 @@
+# 甲方 4×NVIDIA GeForce RTX 5090 本地大模型推理服务编排文件
+# 启动方式（在项目根目录与主系统联动，或独立启动供问答+预警双模块调用）：
+#   docker compose -f compose.yaml -f compose.warning.yaml -f deploy/local-5090/compose.vllm-5090.yaml up -d --wait
+
+services:
+  vllm-5090:
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.8.5}
+    restart: unless-stopped
+    ipc: host
+    shm_size: "32gb"
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-0,1,2,3}
+      NCCL_P2P_DISABLE: ${NCCL_P2P_DISABLE:-0}
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+    volumes:
+      # 将甲方服务器上预先下载好的模型权重目录挂载到容器只读目录 /models/llm
+      - ${LOCAL_LLM_WEIGHTS_DIR:-/opt/models/Qwen2.5-72B-Instruct-AWQ}:/models/llm:ro
+    ports:
+      # 仅绑定宿主机回环网卡，避免向公网直接暴露推理端口
+      - "127.0.0.1:8001:8000"
+    command:
+      - "--model"
+      - "/models/llm"
+      - "--served-model-name"
+      - "${LOCAL_SERVED_MODEL_NAME:-qwen2.5-72b-instruct}"
+      - "--tensor-parallel-size"
+      - "4"
+      - "--gpu-memory-utilization"
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.90}"
+      - "--max-model-len"
+      - "${VLLM_MAX_MODEL_LEN:-32768}"
+      - "--max-num-seqs"
+      - "${VLLM_MAX_NUM_SEQS:-32}"
+      - "--api-key"
+      - "${LOCAL_VLLM_API_KEY:-seasoning-local-5090-key}"
+      - "--trust-remote-code"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 4
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 120s

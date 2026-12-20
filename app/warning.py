@@ -27,7 +27,8 @@ async def forward(request: Request, path: str):
     if len(secret) < 32:
         raise HTTPException(503, "预警服务尚未配置。")
     user = request.state.user
-    identity = f"{user['id']}:{user['role']}:{int(time.time())}"
+    warning_role = "admin" if user["role"] == "admin" else "user"
+    identity = f"{user['id']}:{warning_role}:{int(time.time())}"
     signature = hmac.new(secret, identity.encode(), hashlib.sha256).hexdigest()
     headers = {"X-Warning-Identity": identity, "X-Warning-Signature": signature}
     if "content-type" in request.headers:

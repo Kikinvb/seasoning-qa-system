@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS app_user (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     username text UNIQUE NOT NULL,
     password_hash text NOT NULL,
-    role text NOT NULL CHECK (role IN ('user','admin')),
+    role text NOT NULL CHECK (role IN ('user','maintainer','admin')),
     active boolean NOT NULL DEFAULT true
 );
 ALTER TABLE app_user ADD COLUMN IF NOT EXISTS recovery_digest text;
@@ -17,12 +17,10 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'app_user'::regclass AND conname = 'app_user_role_check'
-          AND pg_get_constraintdef(oid) LIKE '%maintainer%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%maintainer%'
     ) THEN
-        DELETE FROM login_session WHERE user_id IN (SELECT id FROM app_user WHERE role = 'maintainer');
-        UPDATE app_user SET role = 'user' WHERE role = 'maintainer';
         ALTER TABLE app_user DROP CONSTRAINT app_user_role_check;
-        ALTER TABLE app_user ADD CONSTRAINT app_user_role_check CHECK (role IN ('user','admin'));
+        ALTER TABLE app_user ADD CONSTRAINT app_user_role_check CHECK (role IN ('user','maintainer','admin'));
     END IF;
 END $$;
 
