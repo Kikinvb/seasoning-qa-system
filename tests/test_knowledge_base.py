@@ -762,3 +762,13 @@ class KnowledgeBaseTests(unittest.TestCase):
         # Non-seasoning news (e.g.草莓) drops both 酱油 and 食醋 product standards and keeps general Food Safety Law
         berry_filtered = filter_news_kb_references(candidates, [], "日本草莓检出农药残留不合格退运", limit=3)
         self.assertEqual([r["title"] for r in berry_filtered], ["中华人民共和国食品安全法"])
+
+    def test_lexical_query_tokens_filters_conversational_stopwords(self):
+        from app.search import lexical_query_tokens
+
+        tokens = lexical_query_tokens("星河牌特制五香调味粉的水分含量要求是多少？")
+        for expected in ("星河", "特制", "五香", "调味粉", "水分", "含量"):
+            self.assertIn(expected, tokens)
+        for stopword in ("的", "是", "多少", "要求", "牌"):
+            self.assertNotIn(stopword, tokens)
+

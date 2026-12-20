@@ -70,6 +70,11 @@ CONTINUATION_INTENT = re.compile(
     r"合格|达标|超标|符合|违规|违法|处罚|怎么罚|如何罚|罚款|没收|法律责任|赔偿|实测|检测|抽检"
 )
 SAMPLING_FREQUENCY = re.compile(r"(?:多久|多长时间|几批).{0,6}抽(?:样|查|检|[一1]次)")
+LEXICAL_STOPWORDS = frozenset({
+    "的", "了", "吗", "呢", "吧", "啊", "是", "有", "在", "和", "与", "或", "及", "对", "把", "被", "于",
+    "多少", "什么", "哪些", "怎样", "怎么", "如何", "请问", "一下", "是否", "能否", "可以", "应该", "应当",
+    "这个", "那个", "这些", "那些", "我们", "你们", "他们", "这款", "这批", "该批", "要求", "规定",
+})
 
 SEARCH = f"""
 WITH query AS (
@@ -110,7 +115,9 @@ eligible AS MATERIALIZED (
       ))
 ),
 semantic AS (
-    SELECT e.id, row_number() OVER (ORDER BY e.embedding <=> q.embedding, e.id) AS rank
+    SELECT e.id,
+           (1 - (e.embedding <=> q.embedding)) AS sim,
+           row_number() OVER (ORDER BY e.embedding <=> q.embedding, e.id) AS rank
     FROM eligible e CROSS JOIN query q ORDER BY rank LIMIT 36
 ),
 lexical AS (
@@ -123,7 +130,7 @@ lexical AS (
 ),
 ranked AS (
     SELECT id, sum(score) AS score FROM (
-        SELECT id, 1.0 / (30 + rank) AS score FROM semantic
+        SELECT id, 1.0 / (30 + rank) + GREATEST(0.0, sim - 0.55) * 0.15 AS score FROM semantic
         UNION ALL
         SELECT id, 1.0 / (30 + rank) AS score FROM lexical
         UNION ALL
@@ -626,6 +633,14 @@ def expand_indicator_table_chunks(conn, selected, question, session_ctx, as_of, 
     return deduped[:12]
 
 
+def lexical_query_tokens(text):
+    raw = list(dict.fromkeys(keyword_text(text).split()))
+    meaningful = [tok for tok in raw if tok not in LEXICAL_STOPWORDS and (len(tok) > 1 or tok.isdigit())]
+    if not meaningful:
+        meaningful = [tok for tok in raw if tok not in LEXICAL_STOPWORDS]
+    return (meaningful or raw)[:96]
+
+
 def retrieve(conn, question, prior, as_of, historical):
     if not conn.execute(
         "SELECT 1 FROM kb_source WHERE parse_status='ok' LIMIT 1"
@@ -647,7 +662,7 @@ def retrieve(conn, question, prior, as_of, historical):
         if session_ctx["metrics"]:
             lexical_parts.append(" ".join(session_ctx["metrics"][:3]))
 
-    tokens = list(dict.fromkeys(keyword_text(" ".join(lexical_parts)).split()))[:96]
+    tokens = lexical_query_tokens(" ".join(lexical_parts))
     words = " | ".join("'" + token + "'" for token in tokens)
     references = standard_references(question)
     patterns = [re.escape(code).replace(r"\-", "-") + ("" if "-" in code else "(-[0-9]{4})?")
