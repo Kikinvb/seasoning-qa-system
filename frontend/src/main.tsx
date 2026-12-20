@@ -100,6 +100,88 @@ function CitationDetails({citation}: {citation: Citation}) {
 }
 type Message = {role: 'user' | 'assistant'; content: string; citations: Citation[]}
 type StreamEvent = {type: 'text' | 'error'; value: string} | {type: 'citations'; value: Citation[]} | {type: 'done'; value: true}
+type WarningKbReference = {
+  title: string
+  standard_no?: string | null
+  clause_no?: string | null
+  status?: string | null
+  authority_level?: string | null
+  content: string
+}
+type WarningRisk = {category: string; subtype: string; note: string}
+type WarningAlertItem = {
+  id: number
+  news_id: number
+  published_at: string
+  is_read?: number
+  withdrawn?: number
+  title?: string
+  sources?: {url: string; title: string; source_name?: string}[]
+  payload: {
+    food: string
+    region: string
+    company: string
+    batch: string
+    factor: string
+    impact: string
+    advice: string
+    evidence: string
+    summary: string
+    seasoning: boolean
+    kbBasis?: string
+    kbReferences?: WarningKbReference[]
+    risks?: WarningRisk[]
+  }
+}
+type AskAlertEventPayload = {
+  id?: number
+  title?: string
+  food: string
+  region?: string
+  company?: string
+  batch?: string
+  factor: string
+  summary?: string
+  evidence: string
+  seasoning?: boolean
+  kbBasis?: string
+  kbReferences?: WarningKbReference[]
+}
+
+const warningRiskLabels: Record<string, string> = {
+  biological: '生物性风险',
+  chemical: '化学性风险',
+  physical: '物理性风险',
+  other: '其他风险',
+}
+
+function formatWarningTime(value?: string | null) {
+  if (!value) return '近期'
+  return new Date(value).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function buildAlertFollowupQuestion(info: AskAlertEventPayload): string {
+  const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}食品安全风险事件`
+  const lines = [
+    '请结合我国现行食品安全法律法规、部门规章与食品安全标准，针对以下风险预警事件进行分析：',
+    `- 事件标题：${headline}`,
+    `- 涉事食品：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
+    info.region ? `- 涉及地区：${info.region}` : '',
+    info.company ? `- 涉及企业：${info.company}` : '',
+    info.batch ? `- 涉及批次/范围：${info.batch}` : '',
+    `- 风险因素：${info.factor}`,
+    info.summary ? `- 事件摘要：${info.summary}` : '',
+    `- 原文证据摘录：「${info.evidence}」`,
+    '请问：1）该涉事食品及风险指标在我国现行食品安全国家标准或相关规范中有哪些限量指标与合规判定要求？2）依据《中华人民共和国食品安全法》及相关规章，出现此类不合格或风险情形应如何依法处置及承担何种法律责任？',
+  ].filter(Boolean)
+  return lines.join('\n')
+}
 
 function remarkCitations(count: number) {
   return (tree: Root) => {
@@ -404,6 +486,12 @@ function App({user}: {user: User}) {
   const detail = sources.find(s => s.id === detailId)
   const [model, setModel] = useState<{model: string; configured: boolean}>()
   const [citation, setCitation] = useState<Citation>()
+  const [warningFeed, setWarningFeed] = useState<{items: WarningAlertItem[]; unread: number; loaded: boolean}>({items: [], unread: 0, loaded: false})
+  const [warningDetail, setWarningDetail] = useState<WarningAlertItem>()
+  const [warningAutoScroll, setWarningAutoScroll] = useState(true)
+  const warningTrackRef = useRef<HTMLDivElement>(null)
+  const warningPausedRef = useRef(false)
+  const askAlertHandlerRef = useRef<(payload: AskAlertEventPayload) => void>(() => undefined)
   const [uploading, setUploading] = useState(false)
   const end = useRef<HTMLDivElement>(null)
   const selection = useRef(0)
@@ -475,15 +563,26 @@ function App({user}: {user: User}) {
     }
   }
 
-  async function ask(text: string) {
+  async function ask(text: string, options?: {forceNewSession?: boolean}) {
     const question = text.trim()
     if (busy || !question) return
+    const forceNew = Boolean(options?.forceNewSession)
+    if (forceNew) {
+      selection.current += 1
+      setPage('chat')
+      setCitation(undefined)
+      setNotice('')
+    }
     setError('')
     setBusy(true)
     setDraft('')
-    const previous = messages
+    const previous = forceNew ? [] : messages
+    if (forceNew) {
+      setSession(undefined)
+      setMessages([])
+    }
     try {
-      const id = session ?? (await api<Chat>('/chats', {method: 'POST'})).id
+      const id = (!forceNew && session) ? session : (await api<Chat>('/chats', {method: 'POST'})).id
       setSession(id)
       const answer: Message = {role: 'assistant', content: '', citations: []}
       const display = () => setMessages([...previous, {role: 'user', content: question, citations: []}, {...answer}])
@@ -520,6 +619,79 @@ function App({user}: {user: User}) {
       showError(cause)
     } finally {setBusy(false)}
   }
+
+  const refreshWarningBanner = async () => {
+    try {
+      const feed = await api<{items: WarningAlertItem[]; unread?: number}>('/warning/alerts')
+      setWarningFeed({items: Array.isArray(feed.items) ? feed.items.slice(0, 18) : [], unread: feed.unread ?? 0, loaded: true})
+    } catch {
+      setWarningFeed(prev => ({...prev, loaded: true}))
+    }
+  }
+
+  async function openWarningAlertDetail(item: WarningAlertItem) {
+    try {
+      const detailData = await api<WarningAlertItem>('/warning/alerts/' + item.id)
+      void api('/warning/alerts/' + item.id + '/read', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => undefined)
+      setWarningDetail(detailData)
+      setWarningFeed(prev => ({
+        ...prev,
+        unread: Math.max(0, prev.unread - (item.is_read ? 0 : 1)),
+        items: prev.items.map(entry => entry.id === item.id ? {...entry, is_read: 1} : entry),
+      }))
+    } catch {
+      setWarningDetail(item)
+    }
+  }
+
+  function askFromWarningAlert(alertPayload: AskAlertEventPayload) {
+    setWarningDetail(undefined)
+    const structuredQuestion = buildAlertFollowupQuestion(alertPayload)
+    if (busy) {
+      setPage('chat')
+      setDraft(structuredQuestion)
+      setNotice('当前会话正在生成回答，已将所选预警事件问题填入输入框。')
+      return
+    }
+    void ask(structuredQuestion, {forceNewSession: true})
+  }
+
+  askAlertHandlerRef.current = askFromWarningAlert
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return
+      const data = event.data
+      if (!data || typeof data !== 'object' || data.type !== 'seasoning-qa:ask-alert' || !data.alert) return
+      askAlertHandlerRef.current(data.alert as AskAlertEventPayload)
+    }
+    window.addEventListener('message', handleMessage)
+    return () => window.removeEventListener('message', handleMessage)
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'chat') return
+    void refreshWarningBanner()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshWarningBanner()
+    }, 30000)
+    return () => window.clearInterval(timer)
+  }, [page])
+
+  useEffect(() => {
+    if (page !== 'chat' || !warningAutoScroll || warningFeed.items.length <= 1) return
+    const timer = window.setInterval(() => {
+      const track = warningTrackRef.current
+      if (!track || warningPausedRef.current || document.hidden || warningDetail) return
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+      const atEnd = track.scrollLeft + track.clientWidth >= track.scrollWidth - 8
+      track.scrollTo({
+        left: atEnd ? 0 : track.scrollLeft + Math.max(240, track.clientWidth * 0.75),
+        behavior: 'smooth',
+      })
+    }, 6500)
+    return () => window.clearInterval(timer)
+  }, [page, warningAutoScroll, warningFeed.items.length, warningDetail])
 
   async function deleteChat(chat: Chat) {
     if (busy || !window.confirm('删除这段会话及其全部消息？')) return
@@ -648,6 +820,122 @@ function App({user}: {user: User}) {
           }}/>}
         <div className="chat-content">
         <section className="conversation" aria-label="对话">
+          <section
+            className="mini-warning-strip"
+            aria-label="近期食品安全风险预警"
+            onPointerEnter={() => {warningPausedRef.current = true}}
+            onPointerLeave={() => {warningPausedRef.current = false}}
+            onFocusCapture={() => {warningPausedRef.current = true}}
+            onBlurCapture={e => {if (!e.currentTarget.contains(e.relatedTarget as Node)) warningPausedRef.current = false}}
+          >
+            <div className="mini-warning-header">
+              <div className="mini-warning-title">
+                <span className="mini-warning-pulse" aria-hidden="true" />
+                <strong>近期食品安全风险预警</strong>
+                <span className="mini-warning-count">
+                  {warningFeed.items.length ? `${warningFeed.items.length} 条动态` : '实时监测'}
+                  {warningFeed.unread > 0 ? ` · ${warningFeed.unread} 未读` : ''}
+                </span>
+              </div>
+              <div className="mini-warning-controls">
+                {warningFeed.items.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="mini-warning-ctrl"
+                      aria-pressed={warningAutoScroll}
+                      onClick={() => setWarningAutoScroll(v => !v)}
+                    >
+                      {warningAutoScroll ? '暂停滚动' : '自动滚动'}
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-warning-arrow"
+                      aria-label="向左滚动预警"
+                      onClick={() => warningTrackRef.current?.scrollBy({left: -300, behavior: 'smooth'})}
+                    >
+                      ‹
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-warning-arrow"
+                      aria-label="向右滚动预警"
+                      onClick={() => warningTrackRef.current?.scrollBy({left: 300, behavior: 'smooth'})}
+                    >
+                      ›
+                    </button>
+                  </>
+                )}
+                <button type="button" className="mini-warning-more" disabled={busy} onClick={() => setPage('warning')}>
+                  全部预警 →
+                </button>
+              </div>
+            </div>
+            {warningFeed.items.length > 0 ? (
+              <div className="mini-warning-track" ref={warningTrackRef}>
+                {warningFeed.items.map(item => (
+                  <article
+                    key={item.id}
+                    className={'mini-warning-card' + (!item.is_read ? ' is-unread' : '')}
+                    onClick={() => void openWarningAlertDetail(item)}
+                  >
+                    <div className="mini-warning-card-top">
+                      <span className={'mini-warning-tag ' + (item.payload.seasoning ? 'seasoning' : 'general')}>
+                        {item.payload.seasoning ? '调味品相关' : '食品安全'}
+                      </span>
+                      <time className="mini-warning-time">{formatWarningTime(item.published_at)}</time>
+                    </div>
+                    <h3 className="mini-warning-food">
+                      {item.payload.region ? `${item.payload.region} · ` : ''}{item.payload.food}
+                    </h3>
+                    <p className="mini-warning-factor">{item.payload.factor}</p>
+                    <div className="mini-warning-card-actions">
+                      <button
+                        type="button"
+                        className="mini-warning-detail-btn"
+                        onClick={e => {
+                          e.stopPropagation()
+                          void openWarningAlertDetail(item)
+                        }}
+                      >
+                        查看详情
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-warning-ask-btn"
+                        disabled={busy}
+                        onClick={e => {
+                          e.stopPropagation()
+                          askFromWarningAlert({
+                            id: item.id,
+                            title: item.title,
+                            food: item.payload.food,
+                            region: item.payload.region,
+                            company: item.payload.company,
+                            batch: item.payload.batch,
+                            factor: item.payload.factor,
+                            summary: item.payload.summary,
+                            evidence: item.payload.evidence,
+                            seasoning: item.payload.seasoning,
+                            kbBasis: item.payload.kbBasis,
+                            kbReferences: item.payload.kbReferences,
+                          })
+                        }}
+                      >
+                        围绕此事件提问
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <p className="mini-warning-empty">
+                {warningFeed.loaded
+                  ? '暂无已发布的近期食品安全风险预警，后台采集分析后将在此滚动展示。'
+                  : '正在同步近期食品安全风险预警…'}
+              </p>
+            )}
+          </section>
           {messages.length === 0 && <div className="welcome">
             <img className="welcome-logo" src={logo} alt="" /><h1>调味品安全问答</h1>
             <p>可查询调味品标准、检测指标与安全要求，并通过回答中的引用核对原文。</p>
@@ -895,6 +1183,100 @@ function App({user}: {user: User}) {
           await refreshAllLibrary().catch(() => undefined)
         }}
       />
+    </ResourceModal>}
+    {warningDetail && <ResourceModal label="食品安全风险预警详情" onClose={() => setWarningDetail(undefined)}>
+      <section className="resource-panel warning-detail-modal">
+        <div className="resource-panel-head">
+          <div>
+            <div className="resource-badges">
+              <span data-chunk-state="review">食品风险关注</span>
+              {warningDetail.payload.seasoning && <span data-state="published">调味品相关</span>}
+              <span>发布于 {formatWarningTime(warningDetail.published_at)}</span>
+            </div>
+            <h2>{[warningDetail.payload.region, warningDetail.payload.food].filter(Boolean).join(' · ')}</h2>
+            {warningDetail.title && <p>相关新闻：{warningDetail.title}</p>}
+          </div>
+          <button type="button" className="quiet-button" onClick={() => setWarningDetail(undefined)}>关闭 ×</button>
+        </div>
+        <div className="resource-panel-body">
+          <dl className="citation-details">
+            <div><dt>事件摘要</dt><dd>{warningDetail.payload.summary}</dd></div>
+            <div><dt>涉及企业</dt><dd>{warningDetail.payload.company || '原文未明确'}</dd></div>
+            <div><dt>涉及批次 / 范围</dt><dd>{warningDetail.payload.batch || '以新闻描述的涉事产品为限'}</dd></div>
+            <div><dt>风险因素</dt><dd>{warningDetail.payload.factor}</dd></div>
+            {warningDetail.payload.risks && warningDetail.payload.risks.length > 0 && (
+              <div>
+                <dt>风险分类</dt>
+                <dd>
+                  {warningDetail.payload.risks.map((r, i) => (
+                    <div key={i}><strong>{warningRiskLabels[r.category] || r.category}（{r.subtype}）</strong>：{r.note}</div>
+                  ))}
+                </dd>
+              </div>
+            )}
+            <div><dt>可能影响</dt><dd>{warningDetail.payload.impact || '原文未明确'}</dd></div>
+            <div><dt>关注事项</dt><dd>{warningDetail.payload.advice || '关注后续监管通报及涉事产品信息'}</dd></div>
+          </dl>
+          <h3>原文证据摘录</h3>
+          <div className="excerpt">{warningDetail.payload.evidence}</div>
+          <h3>关联知识库法规与标准依据</h3>
+          {warningDetail.payload.kbBasis && <p className="warning-kb-basis">{warningDetail.payload.kbBasis}</p>}
+          {warningDetail.payload.kbReferences && warningDetail.payload.kbReferences.length > 0 ? (
+            <div className="warning-kb-refs">
+              {warningDetail.payload.kbReferences.map((ref, idx) => (
+                <div className="warning-kb-ref-card" key={idx}>
+                  <div className="warning-kb-ref-head">
+                    <strong>{ref.standard_no && !ref.title.includes(ref.standard_no) ? `${ref.standard_no} ${ref.title}` : ref.title}</strong>
+                    <span>{[ref.clause_no, ref.status].filter(Boolean).join(' · ')}</span>
+                  </div>
+                  <p>{ref.content}</p>
+                </div>
+              ))}
+            </div>
+          ) : (
+            !warningDetail.payload.kbBasis && <p>未匹配到专项入库法规标准条款，当前仅依据新闻正文分析。</p>
+          )}
+          {warningDetail.sources && warningDetail.sources.length > 0 && (
+            <>
+              <h3>原文来源链接</h3>
+              <div className="warning-modal-sources">
+                {warningDetail.sources.map(src => (
+                  <a key={src.url} href={src.url} target="_blank" rel="noreferrer">{src.title || src.url} ↗</a>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+        <div className="resource-panel-footer">
+          <span>一键带入事件背景查核标准限量与《食品安全法》处置依据</span>
+          <div className="actions">
+            <button type="button" onClick={() => setWarningDetail(undefined)}>关闭</button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={() =>
+                askFromWarningAlert({
+                  id: warningDetail.id,
+                  title: warningDetail.title,
+                  food: warningDetail.payload.food,
+                  region: warningDetail.payload.region,
+                  company: warningDetail.payload.company,
+                  batch: warningDetail.payload.batch,
+                  factor: warningDetail.payload.factor,
+                  summary: warningDetail.payload.summary,
+                  evidence: warningDetail.payload.evidence,
+                  seasoning: warningDetail.payload.seasoning,
+                  kbBasis: warningDetail.payload.kbBasis,
+                  kbReferences: warningDetail.payload.kbReferences,
+                })
+              }
+            >
+              围绕此事件向问答系统提问
+            </button>
+          </div>
+        </div>
+      </section>
     </ResourceModal>}
     {historyOpen && <ResourceModal label="搜索会话历史" onClose={() => setHistoryOpen(false)}><ChatHistory onClose={() => setHistoryOpen(false)} onOpen={id => {setHistoryOpen(false); void openChat(id)}}/></ResourceModal>}
     {recoveryOpen && <ResourceModal label="账号恢复码" onClose={()=>setRecoveryOpen(false)}><RecoveryForm close={()=>setRecoveryOpen(false)}/></ResourceModal>}

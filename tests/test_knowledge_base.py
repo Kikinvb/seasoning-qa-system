@@ -685,3 +685,80 @@ class KnowledgeBaseTests(unittest.TestCase):
         ):
             for role in ("user", "maintainer", "admin"):
                 self.assertIsNone(check_route_permission(open_path, method, {}, role))
+
+    def test_warning_internal_kb_signature_and_news_reference_filtering(self):
+        import hashlib
+        import hmac
+        import os
+        import time
+        from fastapi import HTTPException
+        from app.main import extract_kb_query_from_news, filter_news_kb_references
+        from app.warning import ADMIN_API, verify_internal_warning_signature
+
+        self.assertIsNotNone(ADMIN_API.fullmatch("admin/no-warnings"))
+        self.assertIsNotNone(ADMIN_API.fullmatch("admin/news"))
+
+        secret = "s" * 40
+        raw_body = '{"title":"俄罗斯通报我国出口辣椒不合格","body":"检出微生物超标","limit":3}'.encode("utf-8")
+        now_ts = str(int(time.time()))
+        valid_sig = hmac.new(secret.encode(), f"{now_ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
+
+        with patch.dict(os.environ, {"WARNING_INTEGRATION_SECRET": secret}):
+            verify_internal_warning_signature(now_ts, raw_body, valid_sig)
+            with self.assertRaises(HTTPException) as bad_sig:
+                verify_internal_warning_signature(now_ts, raw_body, "0" * 64)
+            self.assertEqual(bad_sig.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as expired_sig:
+                old_ts = str(int(time.time()) - 300)
+                old_hmac = hmac.new(secret.encode(), f"{old_ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
+                verify_internal_warning_signature(old_ts, raw_body, old_hmac)
+            self.assertEqual(expired_sig.exception.status_code, 401)
+
+        query, subjects = extract_kb_query_from_news(
+            "某批次酿造酱油抽检氨基酸态氮与菌落总数不合格",
+            "市场监管部门开展抽检，发现1批次酿造酱油菌落总数超标。",
+        )
+        self.assertIn("酱油", subjects)
+        self.assertIn("氨基酸态氮", query)
+
+        candidates = [
+            {
+                "title": "食品安全国家标准 酱油",
+                "standard_no": "GB 2717-2018",
+                "clause_no": "表2",
+                "status": "现行有效",
+                "authority_level": "标准",
+                "content": "酿造酱油微生物限量应符合表2规定。",
+            },
+            {
+                "title": "食品安全国家标准 食醋",
+                "standard_no": "GB 2719-2018",
+                "clause_no": "表1",
+                "status": "现行有效",
+                "authority_level": "标准",
+                "content": "食醋总酸不低于3.5g/100mL。",
+            },
+            {
+                "title": "高盐稀态酱油发酵风味研究",
+                "standard_no": None,
+                "clause_no": None,
+                "status": "参考信息（非规范文件）",
+                "authority_level": "文献资料",
+                "content": "文献研究内容。",
+            },
+            {
+                "title": "中华人民共和国食品安全法",
+                "standard_no": "主席令第二十一号",
+                "clause_no": "第三十四条",
+                "status": "现行有效",
+                "authority_level": "法律",
+                "content": "禁止生产经营致病性微生物等超过食品安全标准限量的食品。",
+            },
+        ]
+        # Soy sauce news keeps GB 2717-2018 and Food Safety Law, drops unrelated 食醋 GB 2719-2018 and non-normative literature
+        soy_filtered = filter_news_kb_references(candidates, ["酱油"], "某批次酿造酱油抽检不合格", limit=3)
+        self.assertEqual([r["title"] for r in soy_filtered], ["食品安全国家标准 酱油", "中华人民共和国食品安全法"])
+
+        # Non-seasoning news (e.g.草莓) drops both 酱油 and 食醋 product standards and keeps general Food Safety Law
+        berry_filtered = filter_news_kb_references(candidates, [], "日本草莓检出农药残留不合格退运", limit=3)
+        self.assertEqual([r["title"] for r in berry_filtered], ["中华人民共和国食品安全法"])

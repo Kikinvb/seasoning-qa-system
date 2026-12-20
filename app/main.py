@@ -27,15 +27,16 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAUSE, COLLECTION_STATES,
-                     DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, combine_collection_parts, embedding_text,
+                     DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, STANDARD, combine_collection_parts, embedding_text,
                      index_source, keyword_text, knowledge_filename, merge_collection_upload, queue_source,
                      refresh_seed, vector_literal, vectors)
 from .kb_audit import audit_knowledge_base
-from .search import (extract_session_context, focus_terms, implementation_evidence, implementation_standard,
-                     is_hierarchical_overview_question, is_penalty_question, requires_standard_evidence,
-                     retrieve, standard_references)
+from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, METRIC_TOPIC, PRODUCT_TOPIC,
+                     extract_session_context, finalize_evidence_item, focus_terms, implementation_evidence,
+                     implementation_standard, is_hierarchical_overview_question, is_penalty_question,
+                     requires_standard_evidence, retrieve, standard_references)
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
-from .warning import router as warning_router
+from .warning import router as warning_router, verify_internal_warning_signature
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT.parent / "frontend" / "dist"
@@ -221,7 +222,7 @@ async def protect_local_api(request: Request, call_next):
         local_origin = f"{request.url.scheme}://{request.headers.get('host')}"
         if origin and origin != local_origin:
             return JSONResponse({"detail": "请从本机助手页面发起操作。"}, status_code=403)
-    if request.url.path.startswith("/api/") and request.url.path not in {"/api/auth/login", "/api/auth/setup", "/api/auth/state", "/api/auth/register", "/api/auth/recover"}:
+    if request.url.path.startswith("/api/") and request.url.path not in {"/api/auth/login", "/api/auth/setup", "/api/auth/state", "/api/auth/register", "/api/auth/recover", "/api/internal/kb-references"}:
         with db() as conn:
             user = conn.execute("SELECT u.id,u.username,u.role FROM login_session s JOIN app_user u ON u.id=s.user_id WHERE s.token_hash=%s AND s.expires_at>now() AND u.active", (token_hash(request.cookies.get(SESSION_COOKIE_NAME, "")),)).fetchone()
             if not user:
@@ -519,6 +520,158 @@ def toggle_user(user_id: UUID, request: Request):
 def get_status():
     key, _, model = model_config()
     return {"model": model, "configured": bool(key)}
+
+
+GENERAL_RISK_KEYWORDS = re.compile(
+    r"农药残留|兽药残留|重金属|食品添加剂|防腐剂|甜味剂|二氧化硫|菌落总数|大肠菌群|沙门氏菌|致病菌|"
+    r"黄曲霉|霉变|腐败|变质|超标|不合格|召回|退运|进口|出口|标签|掺假|投诉|抽检|贮存|受潮|高温"
+)
+
+
+class InternalKbQuery(BaseModel):
+    title: str = Field(default="", max_length=500)
+    body: str = Field(default="", max_length=8000)
+    limit: int = Field(default=3, ge=1, le=5)
+
+
+def extract_kb_query_from_news(title: str, body: str) -> tuple[str, list[str]]:
+    sample = f"{title.strip()} {body.strip()[:2500]}".strip()
+    subjects = list(dict.fromkeys(PRODUCT_TOPIC.findall(sample)))
+    metrics = list(dict.fromkeys(METRIC_TOPIC.findall(sample)))
+    hazards = list(dict.fromkeys(GENERAL_RISK_KEYWORDS.findall(sample)))
+    standards = list(dict.fromkeys(m.group() for m in STANDARD.finditer(sample)))
+    parts = [
+        title.strip()[:160],
+        " ".join(subjects[:5]),
+        " ".join(metrics[:6]),
+        " ".join(hazards[:6]),
+        " ".join(standards[:3]),
+        "食品安全国家标准 限量 合规要求 中华人民共和国食品安全法",
+    ]
+    if not subjects and not metrics and not standards:
+        parts.insert(1, body.strip()[:220])
+    query = " ".join(p for p in parts if p).strip()[:500]
+    return query, subjects
+
+
+def filter_news_kb_references(rows: list[dict], news_subjects: list[str], full_text: str, limit: int = 3) -> list[dict]:
+    subject_set = set(news_subjects)
+    chosen = []
+    seen = set()
+    for row in rows:
+        if row.get("authority_level") == "文献资料" or row.get("status") == "参考信息（非规范文件）":
+            continue
+        title = (row.get("title") or "").strip()
+        std_no = (row.get("standard_no") or "").strip() or None
+        # Prevent attaching a product-specific seasoning standard (e.g. 酱油 / 食醋) when that product does not appear in the news
+        doc_products = set(PRODUCT_TOPIC.findall(title))
+        generic_terms = {"调味品", "调味料", "复合调味料"}
+        specific_doc_products = doc_products - generic_terms
+        if specific_doc_products and not (specific_doc_products & subject_set):
+            if not any(prod in full_text for prod in specific_doc_products):
+                if not (std_no and std_no.replace(" ", "") in full_text.replace(" ", "")):
+                    continue
+        clause = (row.get("clause_no") or row.get("position") or row.get("heading_path") or "").strip() or None
+        dedup_key = (std_no or title, clause or "")
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        content = re.sub(r"\s+", " ", (row.get("content") or "").strip())[:450]
+        if not title or not content:
+            continue
+        chosen.append({
+            "title": title,
+            "standard_no": std_no,
+            "clause_no": clause,
+            "status": row.get("status") or "现行有效",
+            "authority_level": row.get("authority_level"),
+            "content": content,
+        })
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
+def fallback_general_law_references(conn, full_text: str, as_of: date, existing_keys: set, needed: int) -> list[dict]:
+    if needed <= 0:
+        return []
+    prefer_clauses = ["第三十四条"]
+    if re.search(r"进口|出口|境外|海关|退运", full_text):
+        prefer_clauses.insert(0, "第九十二条")
+    if re.search(r"召回|下架|停止经营", full_text):
+        prefer_clauses.append("第六十三条")
+    if re.search(r"标签|标识|保质期|生产日期", full_text):
+        prefer_clauses.append("第六十七条")
+    rows = conn.execute(
+        f"""{CHUNK_COLUMNS_SQL}
+            WHERE {ELIGIBLE_DOC_FILTER_SQL}
+              AND d.authority_level IN ('法律', '行政法规', '规章')
+              AND (
+                (strpos(d.title, '中华人民共和国食品安全法') > 0 AND coalesce(c.clause_no, '') = ANY(%(clauses)s))
+                OR (strpos(d.title, '食品安全抽样检验管理办法') > 0 AND c.seq <= 3)
+                OR (strpos(d.title, '食品召回管理办法') > 0 AND c.seq <= 3)
+              )
+            ORDER BY
+              (strpos(d.title, '中华人民共和国食品安全法') > 0) DESC,
+              (coalesce(c.clause_no, '') = ANY(%(clauses)s)) DESC,
+              c.seq ASC
+            LIMIT 6""",
+        {"as_of": as_of, "historical": False, "clauses": prefer_clauses},
+    ).fetchall()
+    extra = []
+    for raw in rows:
+        item = finalize_evidence_item(raw, as_of)
+        title = (item.get("title") or "").strip()
+        std_no = (item.get("standard_no") or "").strip() or None
+        clause = (item.get("clause_no") or item.get("position") or "").strip() or None
+        key = (std_no or title, clause or "")
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        content = re.sub(r"\s+", " ", (item.get("content") or "").strip())[:450]
+        if title and content:
+            extra.append({
+                "title": title,
+                "standard_no": std_no,
+                "clause_no": clause,
+                "status": item.get("status") or "现行有效",
+                "authority_level": item.get("authority_level"),
+                "content": content,
+            })
+        if len(extra) >= needed:
+            break
+    return extra
+
+
+def _query_internal_kb_references(title: str, body: str, limit: int) -> list[dict]:
+    full_text = f"{title} {body}".strip()
+    if not full_text:
+        return []
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    query, news_subjects = extract_kb_query_from_news(title, body)
+    with db() as conn:
+        retrieved = retrieve(conn, query, [], today, False)
+        items = filter_news_kb_references(retrieved, news_subjects, full_text, limit)
+        if len(items) < limit and GENERAL_RISK_KEYWORDS.search(full_text):
+            seen = {(it["standard_no"] or it["title"], it["clause_no"] or "") for it in items}
+            items.extend(fallback_general_law_references(conn, full_text, today, seen, limit - len(items)))
+    return jsonable_encoder(items[:limit])
+
+
+@app.post("/api/internal/kb-references")
+async def internal_kb_references(request: Request):
+    raw_body = await request.body()
+    verify_internal_warning_signature(
+        request.headers.get("X-Warning-Timestamp", ""),
+        raw_body,
+        request.headers.get("X-Warning-Signature", ""),
+    )
+    try:
+        payload = InternalKbQuery.model_validate_json(raw_body)
+    except Exception:
+        raise HTTPException(400, "请求参数格式无效。") from None
+    items = await asyncio.to_thread(_query_internal_kb_references, payload.title, payload.body, payload.limit)
+    return {"items": items}
 
 
 def model_config():

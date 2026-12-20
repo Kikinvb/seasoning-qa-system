@@ -15,17 +15,40 @@ PUBLIC_API = {
     "GET": re.compile(r"me|alerts(?:/[0-9]+)?"),
     "POST": re.compile(r"alerts/[0-9]+/read|notifications/claim"),
 }
-ADMIN_API = re.compile(r"admin/(?:overview|jobs(?:/[0-9]+)?|news(?:/[0-9]+/retry)?|failures(?:/[0-9]+/retry)?|collect|alerts(?:/[0-9]+/withdraw)?|config|model/test)")
+ADMIN_API = re.compile(r"admin/(?:overview|jobs(?:/[0-9]+)?|news(?:/[0-9]+/retry)?|no-warnings|failures(?:/[0-9]+/retry)?|collect|alerts(?:/[0-9]+/withdraw)?|config|model/test)")
 ADMIN_VIEWS = {"overview", "news", "alerts", "settings"}
 
 
-async def forward(request: Request, path: str):
+def read_warning_secret() -> bytes:
+    inline = os.getenv("WARNING_INTEGRATION_SECRET", "").strip()
+    if len(inline) >= 32:
+        return inline.encode()
     try:
         secret = SECRET.read_bytes().strip()
     except OSError:
         raise HTTPException(503, "预警服务尚未配置。") from None
     if len(secret) < 32:
         raise HTTPException(503, "预警服务尚未配置。")
+    return secret
+
+
+def verify_internal_warning_signature(timestamp: str, raw_body: bytes, signature: str) -> None:
+    secret = read_warning_secret()
+    if not timestamp or not re.fullmatch(r"\d{9,12}", timestamp.strip()):
+        raise HTTPException(401, "内部请求时间戳无效。")
+    ts = int(timestamp.strip())
+    if abs(time.time() - ts) > 60:
+        raise HTTPException(401, "内部请求签名已过期。")
+    sig = (signature or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sig):
+        raise HTTPException(401, "内部请求签名格式无效。")
+    expected = hmac.new(secret, f"{ts}.".encode() + raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(401, "内部请求签名校验失败。")
+
+
+async def forward(request: Request, path: str):
+    secret = read_warning_secret()
     user = request.state.user
     warning_role = "admin" if user["role"] == "admin" else "user"
     identity = f"{user['id']}:{warning_role}:{int(time.time())}"
