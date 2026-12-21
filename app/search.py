@@ -54,6 +54,12 @@ CATALOG_EXCLUDE_SIGNALS = re.compile(
 PENALTY_QUESTION = re.compile(
     r"处罚|怎么罚|如何罚|罚款|没收|吊销.{0,6}许可证|法律责任|违法.{0,10}(?:责任|后果|处理|处罚)|行政处罚|追责|赔偿"
 )
+CASE_LOOKUP_QUESTION = re.compile(
+    r"(?:处罚|违法|违规|抽检|不合格|监管|食安|食品安全|典型).{0,8}(?:案例|实例|案件|通报|通告|曝光|事件)|"
+    r"(?:典型案例|处罚案例|抽检通报|不合格通报|曝光案例)|"
+    r"有没有.{0,12}(?:被处罚|处罚|抽检|不合格|召回|曝光|查处|违规).{0,8}(?:案例|实例|案件|事件|通报|通告|新闻|记录|吗|呢)?|"
+    r"(?:最近|近期|今年|本月|上周|近来).{0,10}(?:被处罚|处罚|抽检|不合格|查处|曝光|召回|通报|违规|出事)"
+)
 INDICATOR_CHECK_QUESTION = re.compile(
     r"合格|达标|超标|符合|判定|判断|质量通则|等级|特级|一级|二级|三级|理化指标|食品安全指标|哪些.{0,6}指标|"
     r"\d+(?:\.\d+)?\s*(?:g/100\s*mL|g/100\s*g|mg/kg|μg/kg|ug/kg|CFU)"
@@ -266,7 +272,7 @@ ranked AS (
         WHERE id IN (SELECT id FROM semantic UNION SELECT id FROM lexical)
     ) matches GROUP BY id ORDER BY score DESC, id LIMIT 20
 )
-SELECT c.id, c.content, c.position, c.clause_no, c.heading_path,
+SELECT c.id, c.document_id, c.content, c.position, c.clause_no, c.heading_path,
        d.title, d.standard_no, d.version_label, d.scope_text, d.status,
        d.publish_date, d.effective_date, d.withdrawn_date, d.file_uri, d.authority_level, s.filename, s.id AS source_id, s.source_type,
        d.extra->>'issuer' AS issuer, {DOCUMENT_KIND_SQL} AS document_kind, d.extra->>'data_issue' AS data_issue,
@@ -293,7 +299,7 @@ AND (
 """
 
 CHUNK_COLUMNS_SQL = f"""
-SELECT c.id, c.content, c.position, c.clause_no, c.heading_path,
+SELECT c.id, c.document_id, c.content, c.position, c.clause_no, c.heading_path,
        d.title, d.standard_no, d.version_label, d.scope_text, d.status,
        d.publish_date, d.effective_date, d.withdrawn_date, d.file_uri, d.authority_level,
        s.filename, s.id AS source_id, s.source_type,
@@ -709,6 +715,7 @@ def plan_query(question: str, history=None, context_state: dict | None = None, m
         or CONTINUATION_INTENT.search(q)
         or JUMP_FOLLOW_UP_RE.search(q)
         or is_penalty_question(q)
+        or is_case_lookup_question(q)
         or (not direct_subjects and not direct_standards and len(q) <= 28)
         or (
             direct_foods and prev_foods
@@ -720,6 +727,7 @@ def plan_query(question: str, history=None, context_state: dict | None = None, m
         explicit_signal = bool(
             FOLLOW_UP.search(q) or CONTINUATION_INTENT.search(q) or JUMP_FOLLOW_UP_RE.search(q)
             or direct_foods or direct_metrics or direct_standards or is_penalty_question(q)
+            or is_case_lookup_question(q)
         )
         confidence = 0.92 if explicit_signal else 0.65
     else:
@@ -1020,6 +1028,10 @@ def is_penalty_question(question):
     return bool(PENALTY_QUESTION.search(question))
 
 
+def is_case_lookup_question(question):
+    return bool(CASE_LOOKUP_QUESTION.search((question or "").strip()))
+
+
 def is_catalog_inventory_question(question):
     q = (question or "").strip()
     if not q or STANDARD.search(q):
@@ -1150,6 +1162,7 @@ def retrieve_catalog_inventory(conn, question: str, as_of, subjects: list[str] |
             meta_parts.append(f"适用范围：{str(item['scope_text'])[:180]}")
         citations.append({
             "id": item["id"],
+            "document_id": item["id"],
             "title": item["title"],
             "standard_no": item.get("standard_no"),
             "version_label": item.get("version_label"),
@@ -1283,6 +1296,8 @@ def exclude_non_normative_literature(question):
 
 
 def requires_standard_evidence(question):
+    if is_case_lookup_question(question) and not STANDARD.search(question):
+        return False
     return bool(
         STANDARD.search(question)
         or REGULATORY_QUESTION.search(question)
@@ -1752,6 +1767,7 @@ def implementation_evidence(conn, standard, as_of):
         summary += '。'
     return {
         **row,
+        "document_id": row["id"],
         "withdrawn_date": withdrawn_date,
         "status": status,
         "position": "标准发布日期与实施日期",

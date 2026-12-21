@@ -1191,4 +1191,143 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(inserted_rows[0][2], "第三条")
         self.assertEqual(inserted_rows[0][7], "条目 KB04248")
 
+    def test_kb_reference_truncation_sentence_boundary_and_web_noise_cleaning(self):
+        from app.main import (
+            _clean_kb_reference_content,
+            _truncate_kb_reference_content,
+            filter_news_kb_references,
+        )
+
+        # 1) Normal length (<= 1100 chars, including 840 chars) preserved completely with web nav noise removed
+        noisy_text = (
+            "本标准经食品安全国家标准审评委员会第五次主任会议审查通过，于2011年4月20日公布，自2012年4月20日正式施行。"
+            + ("四、标准修订完善的主要内容包括明确食品添加剂标示与致敏物质提示要求。" * 10)
+            + "\n您当前的位置：首页 >> 动态字体大小："
+        )
+        cleaned = _clean_kb_reference_content(noisy_text)
+        self.assertNotIn("您当前的位置", cleaned)
+        self.assertNotIn("动态字体大小", cleaned)
+        kept = _truncate_kb_reference_content(noisy_text, max_chars=1100)
+        self.assertIn("自2012年4月20日正式施行。", kept)
+        self.assertFalse(kept.endswith("……"))
+        self.assertLessEqual(len(kept), 1100)
+
+        # 2) Oversized text (> 1100 chars) truncates on sentence boundary with ellipsis, never mid-year/mid-number
+        long_text = (
+            "本标准经审评委员会通过，于2011年4月20日公布，自2012年4月20日正式施行。" * 35
+        )
+        self.assertGreater(len(long_text), 1100)
+        truncated = _truncate_kb_reference_content(long_text, max_chars=1100)
+        self.assertLessEqual(len(truncated), 1100)
+        self.assertTrue(truncated.endswith("。……"), truncated[-20:])
+        self.assertNotRegex(truncated, r"自20……$")
+
+        # 3) filter_news_kb_references uses new 1100-char boundary instead of hard [:450]
+        rows = [{
+            "title": "GB 7718-2011 食品安全国家标准 预包装食品标签通则",
+            "standard_no": "GB 7718-2011",
+            "clause_no": "条目 KB04595",
+            "status": "现行有效",
+            "authority_level": "标准",
+            "content": noisy_text,
+        }]
+        out = filter_news_kb_references(rows, [], "预包装食品标签抽检不合格", limit=3)
+        self.assertEqual(len(out), 1)
+        self.assertIn("自2012年4月20日正式施行。", out[0]["content"])
+        self.assertNotIn("动态字体大小", out[0]["content"])
+
+    def test_document_file_uri_validation_and_link_health_audit(self):
+        from fastapi import HTTPException
+        from app.kb_audit import check_document_links, render_health_markdown, summarize_documents_health
+        from app.main import DocumentMetadataUpdate, attach_document_health, validate_document_metadata, validate_file_uri
+
+        # file_uri validation accepts http/https, clears blank, rejects bad schemes & credentials
+        self.assertEqual(
+            validate_file_uri("https://down.foodmate.net/standard/sort/3/53161.html"),
+            "https://down.foodmate.net/standard/sort/3/53161.html",
+        )
+        self.assertIsNone(validate_file_uri("   "))
+        for bad_uri in (
+            "javascript:alert(1)",
+            "ftp://down.foodmate.net/53161.pdf",
+            "https://user:secret@down.foodmate.net/53161.html",
+            "not-a-url",
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                validate_file_uri(bad_uri)
+            self.assertEqual(ctx.exception.status_code, 400, bad_uri)
+
+        # Omitting file_uri in DocumentMetadataUpdate keeps field absent from validated patch dict
+        omitted = validate_document_metadata(DocumentMetadataUpdate(
+            title="GB 2717-2018 食品安全国家标准 酱油",
+            status="现行有效",
+        ))
+        self.assertNotIn("file_uri", omitted)
+        provided = validate_document_metadata(DocumentMetadataUpdate(
+            title="GB 2717-2018 食品安全国家标准 酱油",
+            status="现行有效",
+            file_uri="https://down.foodmate.net/standard/sort/3/53161.html",
+        ))
+        self.assertEqual(provided["file_uri"], "https://down.foodmate.net/standard/sort/3/53161.html")
+
+        # Link audit probes unique URLs and classifies ok / broken (404/410) / error, and renders markdown
+        sample_rows = [
+            {
+                "id": "d1", "standard_no": "GB 2717-2018", "title": "酱油", "category_group": "国家标准",
+                "status": "现行有效", "authority_level": "标准", "publish_date": date(2018, 6, 21),
+                "effective_date": date(2019, 12, 21), "withdrawn_date": None, "publication": "published",
+                "file_uri": "https://down.foodmate.net/standard/sort/3/53161.html", "review_chunks": 0,
+            },
+            {
+                "id": "d2", "standard_no": "GB 4789.2-2016", "title": "旧版微生物", "category_group": "国家标准",
+                "status": "已废止/失效", "authority_level": "标准", "publish_date": date(2016, 12, 23),
+                "effective_date": date(2017, 6, 23), "withdrawn_date": None, "publication": "published",
+                "file_uri": "https://scjgj.sc.gov.cn/old-dead.pdf", "review_chunks": 0,
+            },
+        ]
+        def fake_prober(url, timeout=6.0):
+            if "dead" in url:
+                return {"url": url, "state": "broken", "status_code": 404, "detail": "HTTP 404 死链"}
+            return {"url": url, "state": "ok", "status_code": 200, "detail": "HTTP 200"}
+
+        link_report = check_document_links(sample_rows, prober=fake_prober)
+        self.assertEqual(link_report["checked_urls"], 2)
+        self.assertEqual(link_report["ok_count"], 1)
+        self.assertEqual(link_report["broken_count"], 1)
+        self.assertEqual(link_report["broken_items"][0]["status_code"], 404)
+
+        summary = summarize_documents_health(sample_rows, date(2026, 12, 21))
+        summary["link_check"] = link_report
+        md = render_health_markdown(summary)
+        self.assertIn("外部来源链接巡检结果", md)
+        self.assertIn("HTTP 404 死链", md)
+
+        # attach_document_health populates health_grade and health_issues for catalog filtering (V2-ISSUE-08)
+        doc_a = attach_document_health(sample_rows[0], date(2026, 12, 21))
+        doc_b = attach_document_health(sample_rows[1], date(2026, 12, 21))
+        self.assertEqual(doc_a["health_grade"], "A")
+        self.assertEqual(doc_a["health_issues"], [])
+        self.assertEqual(doc_b["health_grade"], "B")
+        self.assertIn("缺少废止日期", doc_b["health_issues"][0])
+
+    def test_collection_csv_template_passes_ingest_validation(self):
+        from app.ingest import collection_rows, uploaded_csv_documents
+
+        csv_template = "\r\n".join([
+            "doc_id,doc_title,content,source_url,doc_number,doc_type,subcategory,section,published_at,effective_at,withdrawn_at,version,status,scope,issuer",
+            '"DEMO-STD-001","GB 2717-2018 食品安全国家标准 酱油","本标准适用于酱油的生产、加工和检验。","https://down.foodmate.net/standard/sort/3/53161.html","GB 2717-2018","标准","国家标准","1 范围","2018-06-21","2019-12-21","","2018","现行有效","适用于酱油","国家卫生健康委员会、国家市场监督管理总局"',
+            '"DEMO-STD-001","GB 2717-2018 食品安全国家标准 酱油","酿造酱油氨基酸态氮（以氮计）应 ≥ 0.4 g/100mL。","https://down.foodmate.net/standard/sort/3/53161.html","GB 2717-2018","标准","国家标准","3.3 理化指标","2018-06-21","2019-12-21","","2018","现行有效","适用于酱油","国家卫生健康委员会、国家市场监督管理总局"',
+        ]).encode("utf-8-sig")
+        fields, rows = collection_rows(csv_template)
+        self.assertIn("doc_id", fields)
+        self.assertEqual(len(rows), 2)
+        docs = list(uploaded_csv_documents(csv_template, collection=True))
+        self.assertEqual(len(docs), 1)
+        meta, chunks = docs[0]
+        self.assertEqual(meta["standard_no"], "GB 2717-2018")
+        self.assertEqual(meta["status"], "现行有效")
+        self.assertEqual(meta["file_uri"], "https://down.foodmate.net/standard/sort/3/53161.html")
+        self.assertEqual(len(chunks), 2)
+
+
 

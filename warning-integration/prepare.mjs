@@ -40,8 +40,8 @@ edit('server/pipeline.ts', [
     if (!Number.isSafeInteger(cells) || cells < 1 || cells > 250000)
       throw new Error('Excel工作表范围过大，需人工核查');
     const rows=XLSX.utils.sheet_to_json<any[]>(sheet`],
-  ['    const text=await attachmentText(await fetchBinary(a.url),a.url);',
-    '    const text=await parseAttachmentInProcess(await fetchBinary(a.url),a.url);'],
+  ['      const text=await attachmentText(await fetchBinary(a.url),a.url);',
+    '      const text=await parseAttachmentInProcess(await fetchBinary(a.url),a.url);'],
 ]);
 
 edit('src/failures.tsx', [

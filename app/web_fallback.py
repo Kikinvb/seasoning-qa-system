@@ -13,7 +13,7 @@ import httpx
 
 from .ingest import STANDARD, standard_key
 from .search import (COLLOQUIAL_SYNONYMS, METRIC_TOPIC, PRODUCT_TOPIC,
-                     expand_colloquial_terms)
+                     expand_colloquial_terms, is_case_lookup_question)
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +22,7 @@ DEFAULT_WEB_FALLBACK_DOMAINS = (
     "nhc.gov.cn",
     "sppt.cfsa.net.cn",
     "foodmate.net",
+    "cfsn.cn",
     "gb688.cn",
     "sac.gov.cn",
 )
@@ -106,12 +107,22 @@ _GENERIC_INTENT_KEYWORDS = (
     "标签",
     "召回",
     "处罚",
+    "案例",
+    "抽检",
+    "不合格",
+    "通报",
     "规定",
 )
 
 
 def allow_web_fallback() -> bool:
     return os.getenv("ALLOW_WEB_FALLBACK", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def auto_web_fallback() -> bool:
+    if not allow_web_fallback():
+        return False
+    return os.getenv("AUTO_WEB_FALLBACK", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def web_fallback_domains() -> list[str]:
@@ -439,7 +450,236 @@ def _search_openstd_samr(client: httpx.Client, terms: list[str], allowed_domains
     return results, blocked_reasons
 
 
-def _summarize_web_results_with_model(sanitized_query: str, sources: list[dict], model_cfg: tuple) -> str | None:
+_CASE_HEADLINE_RE = re.compile(
+    r"处罚|罚款|没收|查处|典型案例|案例|曝光|抽检|不合格|通报|通告|召回|退运|违法|违规|整治|幽灵外卖|行政处罚"
+)
+
+
+def _decode_html_bytes(resp: httpx.Response) -> str:
+    ct = (resp.headers.get("content-type") or "").lower()
+    raw = resp.content
+    if "utf-8" in ct or "utf8" in ct:
+        return raw.decode("utf-8", errors="replace")
+    if "gb" in ct:
+        return raw.decode("gb18030", errors="replace")
+    head = raw[:1024].decode("ascii", errors="ignore").lower()
+    if "gb2312" in head or "gbk" in head or "gb18030" in head:
+        return raw.decode("gb18030", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _fetch_article_meta_snippet(client: httpx.Client, url: str, allowed_domains: list[str]) -> str:
+    try:
+        resp, err = _safe_get(client, url, allowed_domains)
+        if err or resp is None or resp.status_code != 200:
+            return ""
+        html = _decode_html_bytes(resp)
+        if _detect_block_reason(resp.status_code, html):
+            return ""
+        desc = re.search(
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            html,
+            re.I,
+        )
+        if desc:
+            cleaned = _strip_html(desc.group(1))
+            if len(cleaned) >= 16:
+                return cleaned[:260]
+        body_m = re.search(r'<div[^>]+id=["\']article["\'][^>]*>(.*?)</div>', html, re.I | re.S)
+        if body_m:
+            cleaned = _strip_html(body_m.group(1))
+            if len(cleaned) >= 16:
+                return cleaned[:260]
+        return ""
+    except Exception:
+        return ""
+
+
+def _search_foodmate_cases(
+    client: httpx.Client,
+    sanitized_info: dict,
+    allowed_domains: list[str],
+) -> tuple[list[dict], list[str]]:
+    """Query open, zero-CAPTCHA Foodmate regulatory/inspection/seasoning bulletin pages."""
+    if not is_allowed_web_domain("https://news.foodmate.net/", allowed_domains):
+        return [], []
+    foods = list(sanitized_info.get("foods") or [])
+    metrics = list(sanitized_info.get("metrics") or [])
+    columns = [
+        ("https://news.foodmate.net/industry_7.html", "食品伙伴网·调味品行业资讯"),
+        ("https://news.foodmate.net/guonei/", "食品伙伴网·国内监管与抽检动态"),
+        ("https://news.foodmate.net/yujing/", "食品伙伴网·国际预警与通报"),
+    ]
+    candidates: list[tuple[int, dict]] = []
+    seen_urls: set[str] = set()
+    blocked_reasons: list[str] = []
+
+    for col_url, col_label in columns:
+        try:
+            resp, err = _safe_get(client, col_url, allowed_domains)
+            if err:
+                blocked_reasons.append(f"news.foodmate.net：{err}")
+                continue
+            if resp is None:
+                continue
+            html = _decode_html_bytes(resp)
+            block_reason = _detect_block_reason(resp.status_code, html)
+            if block_reason:
+                blocked_reasons.append(f"news.foodmate.net：{block_reason}")
+                break
+            if resp.status_code != 200:
+                blocked_reasons.append(f"news.foodmate.net：HTTP {resp.status_code}")
+                continue
+            matches = re.findall(
+                r'<a[^>]+href=["\']([^"\']*/20\d{2}/\d{2}/\d+\.html)["\'][^>]*>(.*?)</a>',
+                html,
+                re.I | re.S,
+            )
+            for href, raw_title in matches:
+                abs_url = urljoin(col_url, href)
+                if not is_allowed_web_domain(abs_url, allowed_domains) or abs_url in seen_urls:
+                    continue
+                title = _strip_html(raw_title)
+                if len(title) < 8:
+                    continue
+                has_case = bool(_CASE_HEADLINE_RE.search(title))
+                food_hits = sum(1 for f in foods if f and f in title)
+                metric_hits = sum(1 for m in metrics if m and m in title)
+                if not has_case and not food_hits:
+                    continue
+                seen_urls.add(abs_url)
+                score = food_hits * 40 + metric_hits * 20 + (20 if has_case else 0) + (8 if "industry_7" in col_url else 4)
+                candidates.append((score, {
+                    "title": title[:160],
+                    "url": abs_url,
+                    "domain": (urlsplit(abs_url).hostname or "news.foodmate.net").lower(),
+                    "snippet": f"{col_label}公开通报：{title[:140]}",
+                    "_col_label": col_label,
+                }))
+        except httpx.TimeoutException:
+            blocked_reasons.append("news.foodmate.net：请求超时")
+        except httpx.RequestError:
+            blocked_reasons.append("news.foodmate.net：网络连接受限")
+
+    candidates.sort(key=lambda pair: (-pair[0], pair[1]["url"]))
+    picked = []
+    for _, item in candidates[:3]:
+        detail = _fetch_article_meta_snippet(client, item["url"], allowed_domains)
+        picked.append({
+            "title": item["title"],
+            "url": item["url"],
+            "domain": item["domain"],
+            "snippet": detail or item["snippet"],
+        })
+    return picked, blocked_reasons
+
+
+def _split_anchor_title_excerpt(raw_html: str) -> tuple[str, str]:
+    """Split an anchor's inner HTML into a clean short title and distinct excerpt."""
+    cleaned = re.sub(r"<script.*?</script>|<style.*?</style>", " ", raw_html, flags=re.I | re.S)
+    # Preserve structural boundaries between heading/paragraph/div blocks before stripping tags.
+    marked = re.sub(
+        r"</?(?:h[1-6]|p|div|li|br|dt|dd|section|article|header|footer)\b[^>]*>",
+        "\n",
+        cleaned,
+        flags=re.I,
+    )
+    marked = re.sub(r"<[^>]+>", " ", marked)
+    marked = unescape(marked)
+    segments: list[str] = []
+    for line in marked.splitlines():
+        for part in re.split(r"[ \t\u3000]{2,}", line):
+            seg = re.sub(r"\s+", " ", part).strip()
+            if not seg:
+                continue
+            # Drop standalone date stamps or "查看详情" chrome inside card anchors.
+            if re.fullmatch(r"\d{4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?", seg) or seg in {"查看详情", "详情", "更多"}:
+                continue
+            segments.append(seg)
+    if not segments:
+        return "", ""
+    title = segments[0][:120]
+    rest = [seg for seg in segments[1:] if seg != title and not title.startswith(seg)]
+    excerpt = " ".join(rest).strip()[:220]
+    return title, excerpt
+
+
+def _search_cfsn_cases(
+    client: httpx.Client,
+    sanitized_info: dict,
+    allowed_domains: list[str],
+) -> tuple[list[dict], list[str]]:
+    """Query open, zero-CAPTCHA China Food Safety News enforcement & case columns."""
+    if not is_allowed_web_domain("https://www.cfsn.cn/", allowed_domains):
+        return [], []
+    foods = list(sanitized_info.get("foods") or [])
+    metrics = list(sanitized_info.get("metrics") or [])
+    columns = [
+        ("https://www.cfsn.cn/news/2430.html", "中国食品安全网·投诉曝光与案例透视"),
+        ("https://www.cfsn.cn/news/2037.html", "中国食品安全网·食安特报"),
+    ]
+    candidates: list[tuple[int, dict]] = []
+    seen_urls: set[str] = set()
+    blocked_reasons: list[str] = []
+
+    for col_url, col_label in columns:
+        try:
+            resp, err = _safe_get(client, col_url, allowed_domains)
+            if err:
+                blocked_reasons.append(f"cfsn.cn：{err}")
+                continue
+            if resp is None:
+                continue
+            html = _decode_html_bytes(resp)
+            block_reason = _detect_block_reason(resp.status_code, html)
+            if block_reason:
+                blocked_reasons.append(f"cfsn.cn：{block_reason}")
+                break
+            if resp.status_code != 200:
+                blocked_reasons.append(f"cfsn.cn：HTTP {resp.status_code}")
+                continue
+            matches = re.findall(
+                r'<a[^>]+href=["\']([^"\']*/news/detail/\d+/\d+\.html)["\'][^>]*>(.*?)</a>',
+                html,
+                re.I | re.S,
+            )
+            for href, raw_text in matches:
+                abs_url = urljoin(col_url, href)
+                if not is_allowed_web_domain(abs_url, allowed_domains) or abs_url in seen_urls:
+                    continue
+                title, excerpt = _split_anchor_title_excerpt(raw_text)
+                full_text = f"{title} {excerpt}".strip()
+                if len(title) < 8:
+                    continue
+                has_case = bool(_CASE_HEADLINE_RE.search(full_text))
+                food_hits = sum(1 for f in foods if f and f in full_text)
+                metric_hits = sum(1 for m in metrics if m and m in full_text)
+                if not has_case and not food_hits:
+                    continue
+                seen_urls.add(abs_url)
+                score = food_hits * 40 + metric_hits * 20 + (22 if has_case else 0) + (6 if "2430" in col_url else 2)
+                candidates.append((score, {
+                    "title": title,
+                    "url": abs_url,
+                    "domain": "www.cfsn.cn",
+                    "snippet": excerpt or f"{col_label}公开报道",
+                }))
+        except httpx.TimeoutException:
+            blocked_reasons.append("cfsn.cn：请求超时")
+        except httpx.RequestError:
+            blocked_reasons.append("cfsn.cn：网络连接受限")
+
+    candidates.sort(key=lambda pair: (-pair[0], pair[1]["url"]))
+    return [item for _, item in candidates[:3]], blocked_reasons
+
+
+def _summarize_web_results_with_model(
+    sanitized_query: str,
+    sources: list[dict],
+    model_cfg: tuple,
+    *,
+    case_mode: bool = False,
+) -> str | None:
     key, base_url, model = model_cfg
     if not key or not sources:
         return None
@@ -453,13 +693,22 @@ def _summarize_web_results_with_model(sanitized_query: str, sources: list[dict],
         }
         for idx, item in enumerate(sources, 1)
     ]
-    system_prompt = (
-        "你是食品安全外部公开网页信息整理助手。请严格遵守以下规则：\n"
-        "1. 只能基于提供的公开白名单网页摘录整理客观参考要点，严禁编造摘录中未出现的具体限量数值、条款或 URL。\n"
-        "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部来源A/B”或直接写出标准名称。\n"
-        "3. 如果公开目录页只包含标准编号、实施日期、状态或适用范围摘要，未给出具体限量数值表，请如实说明已检索到的对应标准版本与实施状态，并提醒用户参考官方原文或待管理员补录进本地知识库。\n"
-        "4. 输出简洁清晰（200～420字），包含 2～4 条要点。"
-    )
+    if case_mode:
+        system_prompt = (
+            "你是食品安全外部公开通报与案例整理助手。请严格遵守以下规则：\n"
+            "1. 只能基于提供的白名单公开通报/新闻摘录客观整理参考要点，严禁编造摘录中未出现的企业名、批次、罚款金额、标准限值或 URL。\n"
+            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部来源A/B”或直接写出通报标题。\n"
+            "3. 若当前公开栏目返回的是近期食品安全综合执法/抽检典型案例，并未直接点名用户检索的具体细分食品，请如实说明“公开栏目近期暂未见该细分品类的专项通报，以下为近期食品安全监管典型案例参考”，并提醒如需按企业/地区精确检索可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
+            "4. 输出自然简洁（180～380字），包含 2～4 条要点。"
+        )
+    else:
+        system_prompt = (
+            "你是食品安全外部公开网页信息整理助手。请严格遵守以下规则：\n"
+            "1. 只能基于提供的公开白名单网页摘录整理客观参考要点，严禁编造摘录中未出现的具体限量数值、条款或 URL。\n"
+            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部来源A/B”或直接写出标准名称。\n"
+            "3. 如果公开目录页只包含标准编号、实施日期、状态或适用范围摘要，未给出具体限量数值表，请如实说明已检索到的对应标准版本与实施状态，并提醒用户参考官方原文或待管理员补录进本地知识库。\n"
+            "4. 输出简洁清晰（200～420字），包含 2～4 条要点。"
+        )
     user_payload = (
         f"脱敏检索词：{sanitized_query}\n"
         f"白名单公开网页摘录：\n"
@@ -497,7 +746,14 @@ def _summarize_web_results_with_model(sanitized_query: str, sources: list[dict],
     return None
 
 
-def _build_deterministic_summary(sanitized_query: str, sources: list[dict]) -> str:
+def _build_deterministic_summary(sanitized_query: str, sources: list[dict], *, case_mode: bool = False) -> str:
+    if case_mode:
+        lines = [f"围绕脱敏检索词「{sanitized_query}」，从权威白名单公开监管与食安资讯栏目检索到以下近期通报与典型案例线索："]
+        for idx, item in enumerate(sources[:5], 1):
+            tag = chr(64 + idx)
+            lines.append(f"- **外部来源{tag}（{item['domain']}）**：{item['title']}。{item['snippet']}")
+        lines.append("说明：以上为外部公开网页摘录，仅作线索参考；如需核查特定企业或地区的行政处罚文书，请以市场监管部门官网或国家企业信用信息公示系统公布为准。")
+        return "\n".join(lines)
     lines = [f"围绕脱敏检索词「{sanitized_query}」，从权威白名单公开目录检索到以下参考线索："]
     for idx, item in enumerate(sources[:5], 1):
         tag = chr(64 + idx)
@@ -518,6 +774,7 @@ def run_web_fallback(
     sanitized_info = sanitize_web_query(question, context_state=context_state)
     sanitized_query = sanitized_info["sanitized_query"]
     fetched_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+    case_mode = is_case_lookup_question(question) and not sanitized_info["standards"]
 
     # Build targeted search terms: prefer exact standard no first, then food topic, then full sanitized query
     search_terms: list[str] = []
@@ -539,13 +796,22 @@ def run_web_fallback(
             follow_redirects=False,
             headers={"User-Agent": _BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
         ) as client:
-            fm_items, fm_blocks = _search_foodmate(client, search_terms, domains)
-            sources.extend(fm_items)
-            blocked_reasons.extend(fm_blocks)
+            if case_mode:
+                fm_cases, fm_case_blocks = _search_foodmate_cases(client, sanitized_info, domains)
+                sources.extend(fm_cases)
+                blocked_reasons.extend(fm_case_blocks)
 
-            samr_items, samr_blocks = _search_openstd_samr(client, search_terms, domains)
-            sources.extend(samr_items)
-            blocked_reasons.extend(samr_blocks)
+                cfsn_cases, cfsn_blocks = _search_cfsn_cases(client, sanitized_info, domains)
+                sources.extend(cfsn_cases)
+                blocked_reasons.extend(cfsn_blocks)
+            else:
+                fm_items, fm_blocks = _search_foodmate(client, search_terms, domains)
+                sources.extend(fm_items)
+                blocked_reasons.extend(fm_blocks)
+
+                samr_items, samr_blocks = _search_openstd_samr(client, search_terms, domains)
+                sources.extend(samr_items)
+                blocked_reasons.extend(samr_blocks)
     except Exception:
         log.warning("Controlled web fallback client error", exc_info=True)
         blocked_reasons.append("外部网络请求异常")
@@ -569,11 +835,14 @@ def run_web_fallback(
     if safe_sources:
         summary = None
         if model_cfg:
-            summary = _summarize_web_results_with_model(sanitized_query, safe_sources, model_cfg)
+            summary = _summarize_web_results_with_model(
+                sanitized_query, safe_sources, model_cfg, case_mode=case_mode
+            )
         if not summary:
-            summary = _build_deterministic_summary(sanitized_query, safe_sources)
+            summary = _build_deterministic_summary(sanitized_query, safe_sources, case_mode=case_mode)
         return {
             "status": "ok",
+            "mode": "case" if case_mode else "standard",
             "disclaimer": WEB_FALLBACK_DISCLAIMER,
             "sanitized_query": sanitized_query,
             "stripped_categories": sanitized_info["stripped_categories"],
@@ -584,7 +853,7 @@ def run_web_fallback(
             "fetched_at": fetched_at,
         }
 
-    reason_text = "；".join(dict.fromkeys(blocked_reasons)) if blocked_reasons else "白名单公开目录未返回匹配条目或当前外网受限"
+    reason_text = "；".join(dict.fromkeys(blocked_reasons)) if blocked_reasons else "白名单公开栏目未返回匹配条目或当前外网受限"
     degraded_summary = (
         f"外部白名单站点暂不可访问或未返回公开可解析结果（{reason_text}）。\n"
         f"本次仅使用了脱敏检索词「{sanitized_query}」，且系统已自动将该知识缺口登记至后台「待补书单」，"
@@ -592,6 +861,7 @@ def run_web_fallback(
     )
     return {
         "status": "degraded",
+        "mode": "case" if case_mode else "standard",
         "disclaimer": WEB_FALLBACK_DISCLAIMER,
         "sanitized_query": sanitized_query,
         "stripped_categories": sanitized_info["stripped_categories"],

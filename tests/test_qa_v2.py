@@ -459,6 +459,166 @@ class QAV2Tests(unittest.TestCase):
         self.assertEqual(std, "GB 2760-2024")
         self.assertEqual(topic, "蚝油")
 
+    def test_case_lookup_distinguishes_from_statutory_penalty_and_supports_alert_lookup_and_auto_fallback(self):
+        from app.search import is_case_lookup_question, is_penalty_question, requires_standard_evidence
+        from app.warning import fetch_recent_warning_alerts
+        from app.web_fallback import auto_web_fallback
+
+        # 1) Distinguish real-world penalty/inspection case queries from statutory penalty rule queries
+        for case_q in (
+            "最近有没有被处罚的案例",
+            "近期酱油有没有抽检不合格通报？",
+            "最近有没有调味品违法处罚案例？",
+        ):
+            self.assertTrue(is_case_lookup_question(case_q), case_q)
+            self.assertFalse(requires_standard_evidence(case_q), case_q)
+
+        for rule_q in (
+            "那货值金额 2 万元的话依法怎么处罚？",
+            "违法生产经营不符合食品安全标准的食品怎么处罚？",
+            "抽检了一批食醋，菌落总数超标不合格，怎么处罚？",
+        ):
+            self.assertFalse(is_case_lookup_question(rule_q), rule_q)
+            self.assertTrue(is_penalty_question(rule_q), rule_q)
+
+        # 2) should_offer_web_fallback offers fallback on case lookup when no exact local warning alert exists,
+        #    even when Food Safety Law clauses are present in local citations
+        law_citations = [{"id": "c1", "authority_level": "法律", "title": "中华人民共和国食品安全法"}]
+        self.assertTrue(
+            should_offer_web_fallback(
+                "最近有没有被处罚的案例",
+                "本地标准知识库主要收录现行法规与标准，暂未收录具体企业酱油处罚案例，可参考《食品安全法》第一百二十四条 [1]。",
+                law_citations,
+                False,
+                {"intent": "follow_up", "active_food": ["酱油"]},
+                local_warning_alerts={"available": True, "exact_matches": [], "related_matches": [{"id": 23}]},
+            )
+        )
+        # Statutory penalty rule query still suppresses web fallback when Food Safety Law is cited
+        self.assertFalse(
+            should_offer_web_fallback(
+                "那货值金额 2 万元的话依法怎么处罚？",
+                "依据《食品安全法》第一百二十四条没收并处罚款 [1]。",
+                law_citations,
+                True,
+                {"intent": "follow_up", "active_food": ["酱油"]},
+            )
+        )
+
+        # 3) sanitize_web_query preserves safe case keywords + inherited food without sensitive data
+        sq = sanitize_web_query("XX公司最近有没有被处罚的案例？", {"food": ["酱油"]})
+        self.assertIn("酱油", sq["sanitized_query"])
+        self.assertIn("处罚", sq["sanitized_query"])
+        self.assertIn("案例", sq["sanitized_query"])
+        self.assertNotIn("XX", sq["sanitized_query"])
+
+        # 4) Reverse-query warning alerts prioritizes exact food match and falls back to related seasoning cases
+        mock_alerts = {
+            "items": [
+                {
+                    "id": 23, "title": "甘肃省市场监管局发布2026年网络餐饮食品安全典型案例",
+                    "published_at": "2026-12-21T02:00:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "黑胡椒酱、蜂蜜芥末酱", "region": "庆阳市环县", "company": "",
+                        "factor": "超过保质期", "impact": "已被没收并处罚", "evidence": "黑胡椒酱超过保质期",
+                        "summary": "网络餐饮典型案例", "seasoning": True,
+                    },
+                },
+                {
+                    "id": 1, "title": "俄罗斯通报我国出口辣椒不合格",
+                    "published_at": "2026-12-21T01:28:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "辣椒", "region": "中国", "company": "",
+                        "factor": "番茄褐色皱果病毒", "impact": "重约68公斤出口辣椒不合格", "evidence": "出口辣椒检出病毒",
+                        "summary": "周报通报", "seasoning": False,
+                    },
+                },
+                {
+                    "id": 9, "title": "德国通报韩国出口干海藻碘含量过高",
+                    "published_at": "2026-12-21T01:28:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "干海藻", "region": "韩国", "company": "",
+                        "factor": "碘含量过高", "impact": "未向其他成员国分销", "evidence": "干海藻碘含量高",
+                        "summary": "RASFF 通报", "seasoning": False,
+                    },
+                },
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = mock_alerts
+        with patch.dict(os.environ, {"WARNING_INTEGRATION_SECRET": "k" * 40}), \
+             patch("app.warning.httpx.Client") as mocked_warn_client:
+            mocked_warn_client.return_value.__enter__.return_value.get.return_value = mock_resp
+            soy_lookup = fetch_recent_warning_alerts("11111111-1111-1111-1111-111111111111", "user", ["酱油"], question="最近有没有被处罚的案例")
+            self.assertTrue(soy_lookup["available"])
+            self.assertEqual(soy_lookup["exact_matches"], [])
+            # Domestic seasoning penalty case (#23) is ranked first; non-seasoning overseas alert (#9) is excluded
+            self.assertEqual(soy_lookup["related_matches"][0]["id"], 23)
+            self.assertNotIn(9, [x["id"] for x in soy_lookup["related_matches"]])
+
+            chili_lookup = fetch_recent_warning_alerts("11111111-1111-1111-1111-111111111111", "user", ["辣椒"], question="最近辣椒有通报吗")
+            self.assertEqual([x["id"] for x in chili_lookup["exact_matches"]], [1])
+
+        # 5) run_web_fallback in case mode queries whitelisted news.foodmate.net & cfsn.cn with zero bypass
+        fm_news_html = (
+            '<html><body>'
+            '<a href="https://news.foodmate.net/2026/12/759711.html">四川曝光6起食品违法处罚典型案例（含酱油标签违规）</a>'
+            '<a href="https://evil.example.com/2026/12/999999.html">站外钓鱼案例</a>'
+            '</body></html>'
+        ).encode("utf-8")
+        cfsn_html = (
+            '<html><body>'
+            '<a href="/news/detail/2430/385368.html">'
+            '<h3>山东省市场监管局公布食品安全专项整治典型案例</h3>'
+            '<p>2026年选取一批处罚案例予以公布。</p>'
+            '</a>'
+            '</body></html>'
+        ).encode("utf-8")
+
+        def fake_case_get(url, follow_redirects=False):
+            resp = MagicMock()
+            resp.headers = {"content-type": "text/html; charset=utf-8"}
+            resp.status_code = 200
+            if "cfsn.cn" in url:
+                resp.content = cfsn_html
+                resp.text = cfsn_html.decode("utf-8")
+            elif "759711.html" in url:
+                detail = '<html><head><meta name="description" content="四川市场监管部门公布6起食品违法处罚典型案例详情。"></head></html>'.encode("utf-8")
+                resp.content = detail
+                resp.text = detail.decode("utf-8")
+            else:
+                resp.content = fm_news_html
+                resp.text = fm_news_html.decode("utf-8")
+            return resp
+
+        with patch("app.web_fallback.httpx.Client") as mocked_client:
+            mocked_client.return_value.__enter__.return_value.get.side_effect = fake_case_get
+            case_res = run_web_fallback(
+                "最近有没有被处罚的案例？",
+                context_state={"food": ["酱油"]},
+                allowed_domains=["foodmate.net", "cfsn.cn"],
+                model_cfg=None,
+            )
+        self.assertEqual(case_res["status"], "ok")
+        self.assertEqual(case_res["mode"], "case")
+        self.assertEqual(case_res["disclaimer"], WEB_FALLBACK_DISCLAIMER)
+        self.assertGreaterEqual(len(case_res["sources"]), 2)
+        self.assertTrue(all(s["domain"] in {"news.foodmate.net", "www.cfsn.cn"} for s in case_res["sources"]))
+        cfsn_sources = [s for s in case_res["sources"] if s["domain"] == "www.cfsn.cn"]
+        self.assertEqual(len(cfsn_sources), 1)
+        self.assertEqual(cfsn_sources[0]["title"], "山东省市场监管局公布食品安全专项整治典型案例")
+        self.assertEqual(cfsn_sources[0]["snippet"], "2026年选取一批处罚案例予以公布。")
+        self.assertNotIn("[1]", case_res["summary"])
+
+        # 6) AUTO_WEB_FALLBACK toggle respects ALLOW_WEB_FALLBACK master switch
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "true", "AUTO_WEB_FALLBACK": "false"}):
+            self.assertFalse(auto_web_fallback())
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "true", "AUTO_WEB_FALLBACK": "true"}):
+            self.assertTrue(auto_web_fallback())
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "false", "AUTO_WEB_FALLBACK": "true"}):
+            self.assertFalse(auto_web_fallback())
+
 
 if __name__ == "__main__":
     unittest.main()

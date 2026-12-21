@@ -31,18 +31,20 @@ from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAU
                      embedding_text, index_source, keyword_text, knowledge_filename, merge_collection_upload,
                      normalize_archived_standard_text, queue_source, refresh_seed, standard_base_key,
                      standard_key, vector_literal, vectors)
-from .kb_audit import audit_knowledge_base
+from .kb_audit import audit_knowledge_base, classify_document_health
 from .kb_gaps import (GAP_STATUS_LABELS, VALID_GAP_STATUSES, delete_kb_gap, list_kb_gaps,
                       normalize_gap_key, record_kb_gap, update_kb_gap_status)
 from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, EXPORT_JUMP_RE, METRIC_TOPIC, PRODUCT_TOPIC,
                      extract_session_context, finalize_evidence_item, focus_terms, format_catalog_inventory_answer,
-                     implementation_evidence, implementation_standard, is_hierarchical_overview_question,
-                     is_penalty_question, plan_query, requires_standard_evidence, retrieve,
-                     retrieve_catalog_inventory, standard_references, update_context_state)
-from .web_fallback import (allow_web_fallback, is_allowed_web_domain, run_web_fallback,
+                     implementation_evidence, implementation_standard, is_case_lookup_question,
+                     is_hierarchical_overview_question, is_penalty_question, plan_query,
+                     requires_standard_evidence, retrieve, retrieve_catalog_inventory, standard_references,
+                     update_context_state)
+from .web_fallback import (allow_web_fallback, auto_web_fallback, is_allowed_web_domain, run_web_fallback,
                            sanitize_web_query, web_fallback_domains)
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
-from .warning import router as warning_router, verify_internal_warning_signature
+from .warning import (fetch_recent_warning_alerts, router as warning_router,
+                      verify_internal_warning_signature)
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT.parent / "frontend" / "dist"
@@ -58,13 +60,16 @@ QUERY_DATE = re.compile(
 VALID_ROLES = {"user", "maintainer", "admin"}
 EVIDENCE_RULE = (
     "标准与法规类结论须引用直接支持结论的适用条款或标准元数据，所有引用编号必须取自当前轮 evidence 的 number（[1]..[N]）。"
-    "依据不足时明确说明本次未检索到可核实的依据，不得据此推断该标准没有规定。"
+    "绝不编造不存在的标准编号、限量数值或处罚案例；当本地知识库缺少直接依据时，用自然、面向业务人员的口吻清晰说明暂缺哪些具体依据（避免生硬的后台日志式“本次检索未命中”措辞），也不得据此推断该标准没有规定。"
     "按用户指定的查询日期判断；已公开但尚未实施的版本不得用于当日的适用性判断。"
     "资料没有明示效力或适用时间时，不能仅凭发布日期确认现行效力。"
     "按日期来源表述：question 是用户在问题中写明的日期，request 是接口传入的查阅日期，"
     "default 是系统按北京时间当天取值。只有 question 可以说‘你在问题中指定的日期’，其余说‘本次按该日期查询’。"
-    "当用户询问跨层级法规、规章、标准与技术依据或要求按效力层级梳理时，严格按照‘一、食品法律法规 → 二、部门规章 → 三、标准（国家标准 → 行业标准 → 地方标准）→ 四、与调味品相关的文献资料’的四层级顺序分节组织回答并标注引用；"
-    "若某一子层级（如行业标准）在本次 evidence 中无现行有效文件命中，如实说明本次未检索到该子层级现行文件，禁止虚构编号；若用户仅针对具体单项问题（如某标准指标、某批次是否超标或某违法行为如何处罚）提问，直接聚焦所问内容与命中依据作答，不必机械列出未涉及的空层级标题。"
+    "仅当 query_plan.intent 为 hierarchical_overview（用户询问跨层级法规、规章、标准与技术体系或要求按效力层级梳理）时，按‘一、食品法律法规 → 二、部门规章 → 三、标准（国家标准 → 行业标准 → 地方标准）→ 四、与调味品相关的文献资料’的顺序组织回答并标注引用；"
+    "严禁输出没有命中内容的空层级标题（例如若本次 evidence 中无部门规章或行业标准，直接省略该空节标题，仅在文末用一句自然的话补充说明本地库暂未收录对应层级文件，禁止虚构编号）。当用户仅询问具体单项问题（如某标准指标、某批次是否超标、某违法行为怎么罚或近期处罚案例）时，直接聚焦所问内容作答，切勿机械套用四层级模板。"
+    "当输入包含 local_warning_alerts（来自本系统「风险预警」模块的近期官方通报/预警记录）且用户询问近期处罚案例、抽检不合格通报或曝光事件时："
+    "优先清晰呈现 exact_matches 中与所问食品直接相关的站内预警通报（注明日期、地区、涉事食品、不合格原因与处置情况，不编造细节，不要给站内预警加 [1] 编号，以免与法规条文引用混淆）；"
+    "若 exact_matches 为空，用自然语气温和说明本地标准知识库主要收录现行法规与标准正文，且本系统「风险预警」近期暂未收录该具体品类的个案处罚通报，同时可顺带列出 related_matches 中 1～2 条近期同类调味品或监管典型案例作为参考（明确标注属于同类/其他品类线索），再简要补充对应违法情形适用的法定处罚依据（如《食品安全法》条款并标注 [1]），并引导用户查看下方「外部公开网页参考」或点击「联网补充参考」获取公开通报线索。"
     "凡 authority_level 为‘文献资料’或 status 为‘参考信息（非规范文件）’的调味品文献，仅可作为生产发酵工艺、风味机理与技术风险背景参考，回答中必须注明‘文献资料仅供工艺与技术参考，不作为法定强制性限量或行政处罚依据’。"
     "多轮连续对话中，结合 conversation_history、inherited_context 与 case_context_card（案情状态卡，包含早期轮次记录的涉事食品 food、生产/抽检日期 product_date、发酵工艺与质量等级 process_grade、历史实测指标 measurements、合格/不合格定性 verdict、货值金额 goods_value 及核心标准 standards）自动承接前序事实；"
     "即使第 1 轮原文已滑出最近 5 轮原文窗口，仍必须稳定读取并准确承接 case_context_card 中的生产日期、工艺、等级与涉事食品，不得遗忘或编造。"
@@ -550,6 +555,7 @@ def get_status():
         "model": model,
         "configured": bool(key),
         "allow_web_fallback": allow_web_fallback(),
+        "auto_web_fallback": auto_web_fallback(),
         "web_fallback_domains": web_fallback_domains(),
     }
 
@@ -586,6 +592,54 @@ def extract_kb_query_from_news(title: str, body: str) -> tuple[str, list[str]]:
     return query, subjects
 
 
+KB_REF_WEB_NOISE_PATTERNS = (
+    re.compile(r"您当前的位置[：:].*?(?:动态字体大小[：:]?(?:\s*(?:大|中|小|【[^】]*】))*|打印本页|关闭窗口|$)", re.S),
+    re.compile(r"动态字体大小[：:]?(?:\s*(?:大|中|小|【[^】]*】))*"),
+    re.compile(r"(?:打印本页|关闭窗口|返回顶部|字体[：:]\s*大\s*中\s*小)+"),
+)
+
+
+def _clean_kb_reference_content(text: str) -> str:
+    cleaned = text or ""
+    for pattern in KB_REF_WEB_NOISE_PATTERNS:
+        cleaned = pattern.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _truncate_kb_reference_content(text: str, max_chars: int = 1100) -> str:
+    cleaned = _clean_kb_reference_content(text)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    ellipsis = "……"
+    budget = max(1, max_chars - len(ellipsis))
+    candidate = cleaned[:budget]
+    min_cut = max(1, int(budget * 0.45))
+
+    # Prefer natural sentence boundaries (。；！？) so we never cut mid-sentence or mid-number
+    cut = -1
+    for m in re.finditer(r"[。；！？!?\n]|(?:\.(?=\s|$))", candidate):
+        pos = m.end()
+        if pos >= min_cut:
+            cut = pos
+    if cut > 0:
+        return candidate[:cut].rstrip() + ellipsis
+
+    # Fallback to clause/delimiter boundary while avoiding splitting alphanumeric tokens or numbers
+    for m in re.finditer(r"[，、；：,\s|]", candidate):
+        pos = m.start()
+        if pos >= min_cut:
+            cut = pos
+    if cut > 0:
+        return candidate[:cut].rstrip("，、；：,| ") + ellipsis
+
+    # Last resort: avoid slicing inside an ASCII number/word token
+    cut = budget
+    if cut < len(cleaned) and cleaned[cut - 1].isascii() and cleaned[cut - 1].isalnum() and cleaned[cut].isascii() and cleaned[cut].isalnum():
+        while cut > min_cut and cleaned[cut - 1].isascii() and (cleaned[cut - 1].isalnum() or cleaned[cut - 1] in ".-_/"):
+            cut -= 1
+    return candidate[:cut].rstrip() + ellipsis
+
+
 def filter_news_kb_references(rows: list[dict], news_subjects: list[str], full_text: str, limit: int = 3) -> list[dict]:
     subject_set = set(news_subjects)
     chosen = []
@@ -608,7 +662,7 @@ def filter_news_kb_references(rows: list[dict], news_subjects: list[str], full_t
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        content = re.sub(r"\s+", " ", (row.get("content") or "").strip())[:450]
+        content = _truncate_kb_reference_content(row.get("content") or "")
         if not title or not content:
             continue
         chosen.append({
@@ -660,7 +714,7 @@ def fallback_general_law_references(conn, full_text: str, as_of: date, existing_
         if key in existing_keys:
             continue
         existing_keys.add(key)
-        content = re.sub(r"\s+", " ", (item.get("content") or "").strip())[:450]
+        content = _truncate_kb_reference_content(item.get("content") or "")
         if title and content:
             extra.append({
                 "title": title,
@@ -831,18 +885,33 @@ FROM kb_document d JOIN kb_source s ON s.id=d.source_id
 """
 
 
+def attach_document_health(row: dict, as_of: date) -> dict:
+    health = classify_document_health(row, as_of)
+    return {
+        **row,
+        "health_grade": health["grade"],
+        "health_issues": health["issues"],
+        "health_issue_codes": health["issue_codes"],
+    }
+
+
 @app.get("/api/sources/documents")
 def document_catalog(
     category_group: str = "",
     authority_level: str = "",
     status: str = "",
+    health_grade: str = "",
     only_review: bool = False,
     q: str = "",
 ):
     group_filter = category_group.strip()
     auth_filter = authority_level.strip()
     status_filter = status.strip()
+    grade_filter = health_grade.strip().upper()
+    if grade_filter not in {"", "A", "B", "C"}:
+        raise HTTPException(400, "无效的健康分级筛选参数，可选值：A、B、C。")
     keyword = re.sub(r"\s+", "", q.strip().lower()).translate(str.maketrans("—–－", "---"))
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     with db() as conn:
         rows = conn.execute(
             f"""WITH catalog AS (
@@ -879,7 +948,10 @@ def document_catalog(
             (group_filter, group_filter, auth_filter, auth_filter, status_filter, status_filter,
              only_review, keyword, keyword),
         ).fetchall()
-    return rows
+    enriched = [attach_document_health(row, today) for row in rows]
+    if grade_filter:
+        enriched = [row for row in enriched if row["health_grade"] == grade_filter]
+    return enriched
 
 
 @app.get("/api/sources/health")
@@ -1115,6 +1187,22 @@ class DocumentMetadataUpdate(BaseModel):
     effective_date: date | None = None
     withdrawn_date: date | None = None
     scope_text: str | None = Field(default=None, max_length=5000)
+    file_uri: str | None = Field(default=None, max_length=2000)
+
+
+def validate_file_uri(raw: str | None) -> str | None:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise HTTPException(400, "来源网页链接格式无效，请填写有效的 http:// 或 https:// 地址。") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise HTTPException(400, "来源网页链接仅支持 http:// 或 https:// 公开网址。")
+    if parsed.username or parsed.password:
+        raise HTTPException(400, "来源网页链接禁止包含账号或密码凭据。")
+    return cleaned
 
 
 def validate_document_metadata(value: DocumentMetadataUpdate):
@@ -1133,7 +1221,7 @@ def validate_document_metadata(value: DocumentMetadataUpdate):
         raise HTTPException(400, "废止日期不能早于发布日期。")
     if value.effective_date and value.withdrawn_date and value.effective_date > value.withdrawn_date:
         raise HTTPException(400, "废止日期不能早于实施日期。")
-    return {
+    result = {
         "title": title,
         "standard_no": (value.standard_no or "").strip() or None,
         "authority_level": authority_level,
@@ -1145,13 +1233,17 @@ def validate_document_metadata(value: DocumentMetadataUpdate):
         "withdrawn_date": value.withdrawn_date,
         "scope_text": (value.scope_text or "").strip() or None,
     }
+    if "file_uri" in value.model_fields_set:
+        result["file_uri"] = validate_file_uri(value.file_uri)
+    return result
 
 
 def apply_document_metadata_update(conn, doc_id: UUID, value: DocumentMetadataUpdate):
     cleaned = validate_document_metadata(value)
+    update_file_uri = "file_uri" in cleaned
     with conn.transaction(), conn.cursor() as cursor:
         existing = cursor.execute(
-            """SELECT d.id, d.title, d.standard_no, s.archived_at
+            """SELECT d.id, d.title, d.standard_no, d.file_uri, s.archived_at
                FROM kb_document d JOIN kb_source s ON s.id=d.source_id
                WHERE d.id=%s FOR UPDATE OF d""",
             (doc_id,),
@@ -1160,16 +1252,17 @@ def apply_document_metadata_update(conn, doc_id: UUID, value: DocumentMetadataUp
             raise HTTPException(404, "文档不存在。")
         if existing["archived_at"]:
             raise HTTPException(409, "归档资料不可修改元数据。")
+        next_file_uri = cleaned["file_uri"] if update_file_uri else existing.get("file_uri")
         cursor.execute(
             """UPDATE kb_document
                SET title=%s, standard_no=%s, authority_level=%s, category=%s,
                    version_label=%s, status=%s, publish_date=%s, effective_date=%s,
-                   withdrawn_date=%s, scope_text=%s
+                   withdrawn_date=%s, scope_text=%s, file_uri=%s
                WHERE id=%s""",
             (
                 cleaned["title"], cleaned["standard_no"], cleaned["authority_level"], cleaned["category"],
                 cleaned["version_label"], cleaned["status"], cleaned["publish_date"], cleaned["effective_date"],
-                cleaned["withdrawn_date"], cleaned["scope_text"], doc_id,
+                cleaned["withdrawn_date"], cleaned["scope_text"], next_file_uri, doc_id,
             ),
         )
         if existing["title"] != cleaned["title"] or (existing["standard_no"] or None) != cleaned["standard_no"]:
@@ -1190,7 +1283,8 @@ def apply_document_metadata_update(conn, doc_id: UUID, value: DocumentMetadataUp
             DOCUMENT_DETAIL_SELECT + " WHERE d.id=%s",
             (doc_id,),
         ).fetchone()
-    return updated
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return attach_document_health(updated, today)
 
 
 @app.get("/api/documents/{doc_id}")
@@ -1202,7 +1296,8 @@ def get_document(doc_id: UUID):
         ).fetchone()
     if not item:
         raise HTTPException(404, "文档不存在。")
-    return item
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    return attach_document_health(item, today)
 
 
 @app.patch("/api/documents/{doc_id}")
@@ -1238,6 +1333,31 @@ def source_review_chunks(source_id: UUID, include_all: bool = False):
             (source_id, include_all),
         ).fetchall()
     return rows
+
+
+@app.get("/api/kb/documents/{doc_id}/clauses")
+def published_document_clauses(doc_id: UUID):
+    """Read-only published clauses view for any logged-in user (citation drawer in-app reading fallback)."""
+    with db() as conn:
+        doc = conn.execute(
+            """SELECT d.id, d.title, d.standard_no, d.version_label, d.authority_level,
+                      d.status, d.publish_date, d.effective_date, d.withdrawn_date,
+                      d.scope_text, d.file_uri, d.source_id, s.filename, s.source_type
+               FROM kb_document d
+               JOIN kb_source s ON s.id=d.source_id
+               WHERE d.id=%s AND s.parse_status='ok' AND s.publication='published' AND s.archived_at IS NULL""",
+            (doc_id,),
+        ).fetchone()
+        if not doc:
+            raise HTTPException(404, "未找到已发布的知识库文档。")
+        clauses = conn.execute(
+            """SELECT id, seq, clause_no, heading_path, page_no, position, content
+               FROM kb_chunk
+               WHERE document_id=%s AND review_reason IS NULL
+               ORDER BY seq, id""",
+            (doc_id,),
+        ).fetchall()
+    return {"document": doc, "total": len(clauses), "clauses": clauses}
 
 
 @app.get("/api/documents/{doc_id}/chunks")
@@ -1660,7 +1780,15 @@ GAP_ANSWER_SIGNAL = re.compile(
 )
 
 
-def should_offer_web_fallback(question: str, answer: str, citations: list, check_citations: bool, query_plan: dict | None = None) -> bool:
+def should_offer_web_fallback(
+    question: str,
+    answer: str,
+    citations: list,
+    check_citations: bool,
+    query_plan: dict | None = None,
+    *,
+    local_warning_alerts: dict | None = None,
+) -> bool:
     if answer in {NO_STANDARD_EVIDENCE, "本次未检索到可核实的标准发布日期和实施日期。"}:
         return True
     intent = (query_plan or {}).get("intent")
@@ -1668,7 +1796,14 @@ def should_offer_web_fallback(question: str, answer: str, citations: list, check
         return not citations
     if intent == "hierarchical_overview" and citations:
         return False
-    if is_penalty_question(question) and any(
+
+    case_lookup = is_case_lookup_question(question)
+    if case_lookup:
+        exact_alerts = (local_warning_alerts or {}).get("exact_matches") if isinstance(local_warning_alerts, dict) else []
+        if not exact_alerts:
+            return True
+
+    if is_penalty_question(question) and not case_lookup and any(
         isinstance(c, dict) and c.get("authority_level") in {"法律", "行政法规", "规章"}
         for c in (citations or [])
     ):
@@ -1678,6 +1813,8 @@ def should_offer_web_fallback(question: str, answer: str, citations: list, check
         or PRODUCT_TOPIC.search(question)
         or METRIC_TOPIC.search(question)
         or EXPORT_JUMP_RE.search(question)
+        or case_lookup
+        or bool((query_plan or {}).get("active_food"))
         or check_citations
     )
     if not has_domain_signal:
@@ -1896,6 +2033,7 @@ def _build_meta_event_payload(question: str, saved: dict, *, fallback_eligible: 
         "message_id": saved.get("assistant_message_id"),
         "fallback_eligible": bool(fallback_eligible),
         "allow_web_fallback": allow_web_fallback(),
+        "auto_web_fallback": auto_web_fallback(),
         "sanitized_query_preview": sanitized["sanitized_query"],
         "stripped_categories": sanitized["stripped_categories"],
         "allowed_domains": web_fallback_domains(),
@@ -1904,9 +2042,44 @@ def _build_meta_event_payload(question: str, saved: dict, *, fallback_eligible: 
     }
 
 
+def _persist_auto_web_fallback(
+    session_id: UUID,
+    assistant_message_id: int | None,
+    question: str,
+    context_state: dict | None,
+    username: str | None,
+    model_cfg: tuple | None,
+) -> dict | None:
+    if assistant_message_id is None:
+        return None
+    result = run_web_fallback(question, context_state=context_state, model_cfg=model_cfg)
+    with db() as conn, conn.transaction():
+        conn.execute(
+            """UPDATE chat_message
+               SET web_fallback=%s, fallback_eligible=true
+               WHERE id=%s AND session_id=%s""",
+            (Jsonb(result), assistant_message_id, session_id),
+        )
+        record_missing_kb_gap(
+            conn,
+            question,
+            context_state,
+            web_fallback_used=True,
+            increment_hit=False,
+        )
+        if username:
+            conn.execute(
+                """INSERT INTO audit_log(username,action,target,status_code)
+                   VALUES (%s,%s,%s,%s)""",
+                (username, "自动触发受控联网补充参考", f"{result['sanitized_query']} ({session_id})"[:500], 200),
+            )
+    return result
+
+
 @app.post("/api/chats/{session_id}/ask")
-async def ask(session_id: UUID, request: Question):
+async def ask(session_id: UUID, request: Question, http_request: Request):
     question = request.question.strip()
+    user_info = getattr(http_request.state, "user", None) or {}
     check_citations = requires_standard_evidence(question)
     multi_standard = len(standard_references(question)) > 1
     measurement_terms = focus_terms(question) if multi_standard else []
@@ -1946,6 +2119,18 @@ async def ask(session_id: UUID, request: Question):
                     yield event("citations", citations)
                 yield event("text", answer)
                 yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="standard_lookup"))
+                if fb_eligible and auto_web_fallback():
+                    auto_result = await asyncio.to_thread(
+                        _persist_auto_web_fallback,
+                        session_id,
+                        saved.get("assistant_message_id"),
+                        question,
+                        saved.get("context_state"),
+                        user_info.get("username"),
+                        (key, base_url, model) if key else None,
+                    )
+                    if auto_result:
+                        yield event("web_fallback", auto_result)
                 yield event("done", True)
                 return
 
@@ -1971,6 +2156,18 @@ async def ask(session_id: UUID, request: Question):
                     yield event("citations", citations)
                 yield event("text", answer)
                 yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="catalog_inventory"))
+                if fb_eligible and auto_web_fallback():
+                    auto_result = await asyncio.to_thread(
+                        _persist_auto_web_fallback,
+                        session_id,
+                        saved.get("assistant_message_id"),
+                        question,
+                        saved.get("context_state"),
+                        user_info.get("username"),
+                        (key, base_url, model) if key else None,
+                    )
+                    if auto_result:
+                        yield event("web_fallback", auto_result)
                 yield event("done", True)
                 return
 
@@ -1989,6 +2186,18 @@ async def ask(session_id: UUID, request: Question):
                 )
                 yield event("text", answer)
                 yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=True, intent=query_plan.get("intent")))
+                if auto_web_fallback():
+                    auto_result = await asyncio.to_thread(
+                        _persist_auto_web_fallback,
+                        session_id,
+                        saved.get("assistant_message_id"),
+                        question,
+                        saved.get("context_state"),
+                        user_info.get("username"),
+                        (key, base_url, model) if key else None,
+                    )
+                    if auto_result:
+                        yield event("web_fallback", auto_result)
                 yield event("done", True)
                 return
 
@@ -2007,29 +2216,43 @@ async def ask(session_id: UUID, request: Question):
             session_ctx = extract_session_context(question, prior, context_state, query_plan)
             prior_questions = [item["content"] for item in prior if item.get("role") == "user"]
             is_overview = query_plan.get("intent") == "hierarchical_overview" or is_hierarchical_overview_question(question)
+            case_lookup = is_case_lookup_question(question)
+            local_warning_alerts = None
+            if case_lookup and user_info.get("id"):
+                case_subjects = list(dict.fromkeys(
+                    (query_plan.get("active_food") or []) + (session_ctx.get("subjects") or [])
+                ))
+                local_warning_alerts = await asyncio.to_thread(
+                    fetch_recent_warning_alerts,
+                    str(user_info["id"]),
+                    str(user_info.get("role") or "user"),
+                    case_subjects,
+                    question=question,
+                )
             max_out_tokens = 2400 if (is_overview or is_penalty_question(question)) else 1800
+            user_prompt_obj = {
+                "question": question,
+                "query_plan": {
+                    "intent": query_plan.get("intent"),
+                    "rewritten_query": query_plan.get("rewritten_query"),
+                    "topic_switched": bool(query_plan.get("topic_switched")),
+                    "colloquial_matches": query_plan.get("colloquial_matches") or {},
+                    "case_lookup": case_lookup,
+                },
+                "prior_question": prior_questions,
+                "conversation_history": sanitize_history_for_prompt(prior),
+                "inherited_context": session_ctx,
+                "case_context_card": context_state,
+                "as_of": str(as_of),
+                "date_source": date_source,
+                "evidence": evidence,
+            }
+            if local_warning_alerts is not None:
+                user_prompt_obj["local_warning_alerts"] = local_warning_alerts
             messages = [
                 {"role": "system", "content": qa_prompt()["content"] + "\n" + EVIDENCE_RULE
                  + ("\n" + MULTI_EVIDENCE_RULE if multi_standard else "")},
-                {"role": "user", "content": json.dumps(
-                    {
-                        "question": question,
-                        "query_plan": {
-                            "intent": query_plan.get("intent"),
-                            "rewritten_query": query_plan.get("rewritten_query"),
-                            "topic_switched": bool(query_plan.get("topic_switched")),
-                            "colloquial_matches": query_plan.get("colloquial_matches") or {},
-                        },
-                        "prior_question": prior_questions,
-                        "conversation_history": sanitize_history_for_prompt(prior),
-                        "inherited_context": session_ctx,
-                        "case_context_card": context_state,
-                        "as_of": str(as_of),
-                        "date_source": date_source,
-                        "evidence": evidence,
-                    },
-                    ensure_ascii=False,
-                )},
+                {"role": "user", "content": json.dumps(user_prompt_obj, ensure_ascii=False)},
             ]
             url = base_url + "/chat/completions"
             payload = build_chat_payload(model, messages, base_url=base_url, max_tokens=max_out_tokens, stream=True)
@@ -2064,7 +2287,14 @@ async def ask(session_id: UUID, request: Question):
                 if citations:
                     yield event("citations", citations)
                 yield event("text", answer)
-            fb_eligible = should_offer_web_fallback(question, answer, citations, check_citations, query_plan)
+            fb_eligible = should_offer_web_fallback(
+                question,
+                answer,
+                citations,
+                check_citations,
+                query_plan,
+                local_warning_alerts=local_warning_alerts,
+            )
             saved = await asyncio.to_thread(
                 save_turn,
                 session_id,
@@ -2077,6 +2307,18 @@ async def ask(session_id: UUID, request: Question):
                 record_gap=fb_eligible,
             )
             yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent=query_plan.get("intent")))
+            if fb_eligible and auto_web_fallback():
+                auto_result = await asyncio.to_thread(
+                    _persist_auto_web_fallback,
+                    session_id,
+                    saved.get("assistant_message_id"),
+                    question,
+                    saved.get("context_state"),
+                    user_info.get("username"),
+                    (key, base_url, model) if key else None,
+                )
+                if auto_result:
+                    yield event("web_fallback", auto_result)
             yield event("done", True)
         except HTTPException as exc:
             yield event("error", exc.detail)

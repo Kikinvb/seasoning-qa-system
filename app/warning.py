@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import os
 import re
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
 
+log = logging.getLogger(__name__)
 router = APIRouter()
 SECRET = Path(os.getenv("WARNING_SECRET_FILE", "/run/secrets/warning_integration"))
 WARNING_URL = os.getenv("WARNING_URL", "http://warning:3000")
@@ -94,3 +96,117 @@ async def warning_ui(asset: str, request: Request):
     elif not re.fullmatch(r"assets/[a-zA-Z0-9_.-]+", asset):
         raise HTTPException(404, "预警资源不存在。")
     return await forward(request, "/" + asset)
+
+
+_CASE_SIGNAL_RE = re.compile(r"处罚|罚款|没收|销毁|停用|查处|典型案例|案例|抽检|不合格|通报|通告|退运|召回|曝光|违规|违法")
+_SEASONING_HINT_RE = re.compile(r"调味|酱油|食醋|醋|盐|酱|辣|耗油|蚝油|料酒|味精|鸡精|花椒|八角|香辛料|胡椒|豆瓣|汤底|腐乳")
+
+
+def _summarize_alert_for_qa(item: dict, match_level: str) -> dict:
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    return {
+        "id": item.get("id"),
+        "title": (item.get("title") or "").strip()[:160],
+        "published_at": item.get("published_at"),
+        "alert_tier": item.get("alert_tier") or payload.get("alertTier") or "formal",
+        "food": (payload.get("food") or "").strip()[:120],
+        "region": (payload.get("region") or "").strip()[:100],
+        "company": (payload.get("company") or "").strip()[:160],
+        "factor": (payload.get("factor") or "").strip()[:260],
+        "impact": (payload.get("impact") or "").strip()[:300],
+        "evidence": (payload.get("evidence") or "").strip()[:320],
+        "seasoning": bool(payload.get("seasoning")),
+        "match_level": match_level,
+    }
+
+
+def fetch_recent_warning_alerts(
+    user_id: str,
+    role: str,
+    subjects: list[str] | None = None,
+    *,
+    question: str = "",
+    limit: int = 5,
+) -> dict:
+    """Reverse-query local warning-system alerts so QA can surface in-system official bulletins/cases first."""
+    try:
+        secret = read_warning_secret()
+    except HTTPException:
+        return {"available": False, "exact_matches": [], "related_matches": [], "total_alerts": 0}
+
+    warning_role = "admin" if role == "admin" else "user"
+    identity = f"{user_id}:{warning_role}:{int(time.time())}"
+    signature = hmac.new(secret, identity.encode(), hashlib.sha256).hexdigest()
+    headers = {"X-Warning-Identity": identity, "X-Warning-Signature": signature}
+
+    try:
+        with httpx.Client(timeout=3.0, trust_env=False) as client:
+            resp = client.get(f"{WARNING_URL.rstrip('/')}/api/alerts", headers=headers)
+            if resp.status_code != 200:
+                return {"available": False, "exact_matches": [], "related_matches": [], "total_alerts": 0}
+            data = resp.json()
+    except Exception:
+        log.warning("Failed to reverse-query warning alerts for QA", exc_info=True)
+        return {"available": False, "exact_matches": [], "related_matches": [], "total_alerts": 0}
+
+    raw_items = data.get("items") if isinstance(data, dict) else []
+    if not isinstance(raw_items, list):
+        raw_items = []
+
+    clean_subjects = [s.strip() for s in (subjects or []) if isinstance(s, str) and s.strip()]
+    specific_subjects = [s for s in clean_subjects if s not in {"调味品", "调味料", "复合调味料"}]
+    wants_penalty_case = bool(re.search(r"处罚|案例|查处|没收|罚款|曝光|违法|违规", question or ""))
+
+    exact_scored: list[tuple[int, dict]] = []
+    related_scored: list[tuple[int, dict]] = []
+
+    for item in raw_items:
+        if not isinstance(item, dict) or item.get("withdrawn"):
+            continue
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        haystack = " ".join(
+            str(part or "")
+            for part in (
+                item.get("title"),
+                payload.get("food"),
+                payload.get("factor"),
+                payload.get("impact"),
+                payload.get("evidence"),
+                payload.get("summary"),
+            )
+        )
+        has_case_signal = bool(_CASE_SIGNAL_RE.search(haystack))
+        is_seasoning = bool(payload.get("seasoning")) or bool(_SEASONING_HINT_RE.search(haystack))
+        is_formal = (item.get("alert_tier") or payload.get("alertTier") or "formal") == "formal"
+        is_domestic_enforcement = bool(re.search(r"市场监管|典型案例|处罚|没收|抽检不合格|专项整治", haystack))
+
+        base_score = (20 if is_formal else 5) + (15 if is_domestic_enforcement else 0) + (8 if has_case_signal else 0) + (6 if is_seasoning else 0)
+
+        if specific_subjects:
+            if any(subj in haystack for subj in specific_subjects):
+                exact_scored.append((base_score + 50, _summarize_alert_for_qa(item, "exact")))
+            elif is_seasoning or (wants_penalty_case and is_domestic_enforcement):
+                related_scored.append((base_score, _summarize_alert_for_qa(item, "related_seasoning" if is_seasoning else "related_enforcement")))
+        elif clean_subjects:
+            # Generic 调味品/调味料 subject
+            if is_seasoning:
+                exact_scored.append((base_score + 30, _summarize_alert_for_qa(item, "exact")))
+            elif has_case_signal:
+                related_scored.append((base_score, _summarize_alert_for_qa(item, "related_enforcement")))
+        else:
+            # General question with no specific food subject: prioritize domestic enforcement/penalty & seasoning cases
+            if is_domestic_enforcement or (has_case_signal and is_seasoning):
+                exact_scored.append((base_score + 20, _summarize_alert_for_qa(item, "exact")))
+            elif has_case_signal:
+                related_scored.append((base_score, _summarize_alert_for_qa(item, "general")))
+
+    exact_scored.sort(key=lambda pair: (-pair[0], -(pair[1].get("id") or 0)))
+    related_scored.sort(key=lambda pair: (-pair[0], -(pair[1].get("id") or 0)))
+
+    return {
+        "available": True,
+        "queried_subjects": clean_subjects,
+        "exact_matches": [item for _, item in exact_scored[:limit]],
+        "related_matches": [item for _, item in related_scored[: min(limit, 3)]],
+        "total_alerts": len(raw_items),
+    }
