@@ -30,7 +30,7 @@ from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAU
                      DOCUMENT_KIND_SQL, FORMATS, PDF_DASHES, SEED_FILE, STANDARD, combine_collection_parts,
                      embedding_text, index_source, keyword_text, knowledge_filename, merge_collection_upload,
                      normalize_archived_standard_text, queue_source, refresh_seed, standard_base_key,
-                     standard_key, vector_literal, vectors)
+                     standard_key, strip_trailing_orphan_headings, vector_literal, vectors)
 from .kb_audit import audit_knowledge_base, classify_document_health
 from .kb_gaps import (GAP_STATUS_LABELS, VALID_GAP_STATUSES, delete_kb_gap, list_kb_gaps,
                       normalize_gap_key, record_kb_gap, update_kb_gap_status)
@@ -603,7 +603,9 @@ def _clean_kb_reference_content(text: str) -> str:
     cleaned = text or ""
     for pattern in KB_REF_WEB_NOISE_PATTERNS:
         cleaned = pattern.sub(" ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = strip_trailing_orphan_headings(cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return strip_trailing_orphan_headings(cleaned)
 
 
 def _truncate_kb_reference_content(text: str, max_chars: int = 1100) -> str:

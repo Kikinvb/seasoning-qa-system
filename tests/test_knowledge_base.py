@@ -1329,5 +1329,83 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(meta["file_uri"], "https://down.foodmate.net/standard/sort/3/53161.html")
         self.assertEqual(len(chunks), 2)
 
+    def test_strip_trailing_orphan_headings_cleans_clauses_without_false_positives(self):
+        from app.ingest import crawl_documents, strip_trailing_orphan_headings, uploaded_csv_documents
+        from app.main import _clean_kb_reference_content, _truncate_kb_reference_content
+
+        # 1) KB00128 / KB00132 exact cases (newline-delimited trailing chapter heading)
+        kb128 = (
+            "第三十条 鼓励网约配送员等加强社会监督，发现入网餐饮服务提供者存在食品安全违法行为的，"
+            "及时向平台提供者反映，并向入网餐饮服务提供者所在地县级以上地方市场监督管理部门举报。\r\n"
+            "第四章 监督管理"
+        )
+        kb132 = (
+            "第三十四条 市场监督管理部门应当加强跨区域监管执法协作，对涉及多地的网络餐饮服务食品安全事件核查、"
+            "案件调查等事项，依照有关规定做好线索通报、调查取证、问题处置等工作。\n"
+            "第五章 法律责任"
+        )
+        self.assertTrue(strip_trailing_orphan_headings(kb128).endswith("市场监督管理部门举报。"))
+        self.assertNotIn("第四章", strip_trailing_orphan_headings(kb128))
+        self.assertTrue(strip_trailing_orphan_headings(kb132).endswith("问题处置等工作。"))
+        self.assertNotIn("第五章", strip_trailing_orphan_headings(kb132))
+
+        # 2) No-space variant (e.g. 国境卫生检疫法) & multi-line consecutive chapter + section headings
+        nospace = "第十五条 国境口岸应当依照规定开展检疫查验工作。\n第二章检疫查验"
+        self.assertEqual(strip_trailing_orphan_headings(nospace), "第十五条 国境口岸应当依照规定开展检疫查验工作。")
+
+        multiline = (
+            "第三十二条 食品生产经营企业应当建立健全食品安全管理制度。\r\n"
+            "第四章 食品生产经营\r\n"
+            "第一节 一般规定"
+        )
+        self.assertEqual(strip_trailing_orphan_headings(multiline), "第三十二条 食品生产经营企业应当建立健全食品安全管理制度。")
+
+        # 3) Flattened inline orphan heading (as in existing warning snapshots) cleaned by _clean_kb_reference_content
+        flattened = "第三十四条 ……做好线索通报、调查取证、问题处置等工作。 第五章 法律责任"
+        self.assertEqual(_clean_kb_reference_content(flattened), "第三十四条 ……做好线索通报、调查取证、问题处置等工作。")
+        self.assertEqual(_truncate_kb_reference_content(kb128), strip_trailing_orphan_headings(kb128))
+
+        flattened_double = "第三十二条 食品生产经营企业应当建立健全食品安全管理制度。 第四章 食品生产经营 第一节 一般规定"
+        self.assertEqual(_clean_kb_reference_content(flattened_double), "第三十二条 食品生产经营企业应当建立健全食品安全管理制度。")
+
+        # 4) Strict anti-false-positive checks: normal sentences citing a chapter MUST remain intact
+        preserve_cases = [
+            "监督抽查的产品有严重质量问题的，依照本法第五章的有关规定处罚。",
+            "第四十一条 平台提供者在其平台上开展网络食品销售自营业务的，应当按照本规定第三章的规定执行。",
+            "有权处理的部门应当及时处理，不得推诿；属于食品安全事故的，依照本法第七章有关规定进行处置。",
+            "生产场所卫生要求应符合GB14881—2013中第10章的相关规定。",
+            "第四章 监督管理",  # standalone heading must not be wiped to empty
+        ]
+        for sample in preserve_cases:
+            self.assertEqual(strip_trailing_orphan_headings(sample), sample, f"False positive on: {sample!r}")
+            self.assertEqual(_clean_kb_reference_content(sample), sample, f"False positive in clean_kb_ref on: {sample!r}")
+
+        # 5) Ingest pipelines (crawl_documents & collection CSV) automatically clean law/regulation rows
+        rows_by_doc = {
+            "LAW-123": [
+                {
+                    "doc_id": "LAW-123", "entry_id": "KB00128",
+                    "doc_title": "网络餐饮服务经营者落实食品安全主体责任监督管理规定",
+                    "doc_type": "规章", "subcategory": "食品安全", "doc_number": "国家市场监督管理总局令第123号",
+                    "version": "2026", "scope": "网络餐饮", "status": "现行有效",
+                    "effective_at": "2026-06-01", "published_at": "2026-02-26",
+                    "source_url": "https://example.org/law123", "scope_status": "explicit",
+                    "section": "第三章 入网餐饮服务提供者", "content": kb128,
+                },
+            ]
+        }
+        docs = list(crawl_documents(rows_by_doc))
+        self.assertEqual(len(docs), 1)
+        self.assertTrue(docs[0][1][0]["content"].endswith("市场监督管理部门举报。"))
+        self.assertNotIn("第四章", docs[0][1][0]["content"])
+
+        csv_law = "\r\n".join([
+            "doc_id,doc_title,content,source_url,doc_number,doc_type,subcategory,section,published_at,effective_at,withdrawn_at,version,status,scope,issuer",
+            '"LAW-DEMO-1","测试规章","第三十四条 依照有关规定做好问题处置等工作。\n第五章 法律责任","https://law.foodmate.net/show-1.html","","规章","食品安全","第四章 监督管理","2026-02-26","2026-06-01","","2026","现行有效","网络餐饮","市场监管总局"',
+        ]).encode("utf-8-sig")
+        col_docs = list(uploaded_csv_documents(csv_law, collection=True))
+        self.assertEqual(col_docs[0][1][0]["content"], "第三十四条 依照有关规定做好问题处置等工作。")
+
+
 
 

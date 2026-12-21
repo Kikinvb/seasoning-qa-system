@@ -28,6 +28,45 @@ STANDARD = re.compile(
     re.I,
 )
 CLAUSE = re.compile(r"第(?:[零一二三四五六七八九十百千]+|\d+(?:\.\d+)*)条")
+LAW_AUTHORITY_LEVELS = {"法律", "行政法规", "规章"}
+_TRAILING_ORPHAN_HEADING_CORE = (
+    r"第[零一二三四五六七八九十百千0-9]+[编章节]"
+    r"(?!(?:的|中|有关|所|规定|第|及|和|与|至|到|或者|或))"
+    r"(?:[ \t\u3000]*[\u4e00-\u9fffA-Za-z0-9、·\-—/《》]{1,36}"
+    r"(?:[ \t\u3000]+[\u4e00-\u9fffA-Za-z0-9、·\-—/《》]{1,20}){0,3})?"
+)
+_TRAILING_NEWLINE_ORPHAN_HEADING = re.compile(
+    rf"(?:\r?\n)+[ \t\u3000]*({_TRAILING_ORPHAN_HEADING_CORE})[ \t\u3000]*$"
+)
+_TRAILING_INLINE_ORPHAN_HEADING = re.compile(
+    rf"(?<=[。；！？!?…」』”’）\)])[ \t\u3000]*({_TRAILING_ORPHAN_HEADING_CORE})[ \t\u3000]*$"
+)
+
+
+def strip_trailing_orphan_headings(text: str) -> str:
+    """Strip isolated next-chapter/section/book headings stuck at the tail of a legal clause.
+
+    Preserves legitimate sentences mentioning a chapter (e.g. '依照本法第五章有关规定处罚。')
+    and avoids wiping standalone heading-only snippets.
+    """
+    if not text:
+        return ""
+    cleaned = text.rstrip()
+    while True:
+        matched = _TRAILING_NEWLINE_ORPHAN_HEADING.search(cleaned)
+        if matched and len(matched.group(1).strip()) <= 64:
+            prefix = cleaned[:matched.start()].rstrip()
+            if len(prefix) >= 6:
+                cleaned = prefix
+                continue
+        matched_inline = _TRAILING_INLINE_ORPHAN_HEADING.search(cleaned)
+        if matched_inline and len(matched_inline.group(1).strip()) <= 64:
+            prefix = cleaned[:matched_inline.start()].rstrip()
+            if len(prefix) >= 6:
+                cleaned = prefix
+                continue
+        break
+    return cleaned
 TABLE_CAPTION = re.compile(r"^(?:续\s*)?表\s*[A-Z]?\s*\d+(?:[.-]\d+)?(?:\s|[\u4e00-\u9fff]|$)")
 SECTION_START = re.compile(r"^\d+(?:\.\d+)+\s+[\u4e00-\u9fff]")
 JOINED_TABLE_VALUE = re.compile(r"(?:[≥≤]|[<>]=)\s*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB\s*[0-9])", re.I)
@@ -508,8 +547,11 @@ def crawl_documents(rows_by_document):
         }
         chunks = []
         seq = 0
+        is_law_doc = document["authority_level"] in LAW_AUTHORITY_LEVELS
         for item in rows:
             content = (item["content"] or "").strip()
+            if is_law_doc:
+                content = strip_trailing_orphan_headings(content)
             if not content:
                 continue
             entry_id = item["entry_id"]
@@ -710,7 +752,12 @@ def uploaded_csv_documents(data, *, collection=False):
             raise ValueError(f"CSV 第 {number} 条记录的文档信息与同一文档的其他记录不一致。")
         position = (row.get("position") or "").strip() or f"CSV 第 {number} 条记录"
         review = (row.get("review_reason") or "").strip() or None
-        chunks.extend(parts(content, position, heading_path=row.get("section"), review_reason=review))
+        chunk_content = (
+            strip_trailing_orphan_headings(content)
+            if metadata.get("authority_level") in LAW_AUTHORITY_LEVELS
+            else content
+        )
+        chunks.extend(parts(chunk_content, position, heading_path=row.get("section"), review_reason=review))
     for document, _ in documents.values():
         if "extra" in document:
             document["extra"] = Jsonb(document["extra"])
