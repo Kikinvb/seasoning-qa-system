@@ -1,0 +1,624 @@
+import os
+import unittest
+from datetime import date
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+import httpx
+
+from app.main import (
+    NO_STANDARD_EVIDENCE,
+    build_gap_payload,
+    execute_chat_web_fallback,
+    should_offer_web_fallback,
+)
+from app.search import (
+    COLLOQUIAL_SYNONYMS,
+    PLANNER_LLM_TIMEOUT_SECONDS,
+    catalog_inventory_scope,
+    expand_colloquial_terms,
+    extract_session_context,
+    format_catalog_inventory_answer,
+    is_catalog_inventory_question,
+    is_hierarchical_overview_question,
+    plan_query,
+    retrieve,
+    retrieve_catalog_inventory,
+    update_context_state,
+)
+from app.web_fallback import (
+    WEB_FALLBACK_DISCLAIMER,
+    is_allowed_web_domain,
+    run_web_fallback,
+    sanitize_web_query,
+)
+
+
+class QAV2Tests(unittest.TestCase):
+    def test_sanitize_web_query_strips_company_brand_batch_spec_measurement_and_value(self):
+        cases = [
+            (
+                "XX公司生产的蚝油（批号202601）苯甲酸限量按 GB 2760-2024 是多少？",
+                ["XX公司", "XX", "202601", "批号"],
+                ["GB 2760-2024", "蚝油", "苯甲酸"],
+            ),
+            (
+                "标称广东味鲜食品有限公司生产的海天牌酱油（批次20260501，规格500mL/瓶），实测苯甲酸 1.2 g/kg，货值金额 2.5 万元，按 GB 2760-2024 是否超标？",
+                ["广东味鲜", "有限公司", "海天牌", "20260501", "500mL", "1.2", "2.5"],
+                ["GB 2760-2024", "酱油", "苯甲酸"],
+            ),
+            (
+                "某某调味品厂（许可证号SC10344060800123）2026-04-12 抽检的蚝油实测山梨酸 0.85 g/kg，货值 18000 元，符合 GB 2760-2024 吗？",
+                ["某某", "SC10344060800123", "2026-04-12", "0.85", "18000"],
+                ["GB 2760-2024", "蚝油", "山梨酸"],
+            ),
+        ]
+        for question, forbidden, expected in cases:
+            res = sanitize_web_query(question)
+            sq = res["sanitized_query"]
+            for bad in forbidden:
+                self.assertNotIn(bad, sq, f"Sensitive token {bad!r} leaked into {sq!r}")
+            for good in expected:
+                self.assertIn(good, sq, f"Expected generic token {good!r} missing from {sq!r}")
+            self.assertTrue(res["stripped_categories"])
+
+        # Follow-up question without food inherits safe food name from context_state only
+        res_ctx = sanitize_web_query("XX公司这批产品（批号998877）防腐剂按 GB 2760-2024 限量多少？", {"food": ["蚝油"]})
+        self.assertNotIn("XX", res_ctx["sanitized_query"])
+        self.assertNotIn("998877", res_ctx["sanitized_query"])
+        self.assertIn("蚝油", res_ctx["sanitized_query"])
+        self.assertIn("GB 2760-2024", res_ctx["sanitized_query"])
+
+    def test_is_allowed_web_domain_enforces_authoritative_whitelist(self):
+        allowed = ["samr.gov.cn", "nhc.gov.cn", "sppt.cfsa.net.cn", "foodmate.net", "gb688.cn", "sac.gov.cn"]
+        for good_url in (
+            "https://www.samr.gov.cn/zw/zfxxgk/",
+            "https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=123",
+            "https://down.foodmate.net/standard/sort/3/151263.html",
+            "https://sppt.cfsa.net.cn:8086/db",
+            "http://www.nhc.gov.cn/sps/",
+            "https://c.gb688.cn/bzgk/gb/",
+            "https://std.sac.gov.cn/",
+        ):
+            self.assertTrue(is_allowed_web_domain(good_url, allowed), good_url)
+
+        for bad_url in (
+            "https://evilfoodmate.net/standard",
+            "https://foodmate.net.evil.com/phish",
+            "https://www.baidu.com/s?wd=gb2760",
+            "http://127.0.0.1:8000/api/status",
+            "http://47.111.231.12/food/",
+            "http://localhost:8000/",
+            "ftp://down.foodmate.net/file.pdf",
+            "https://user:pass@samr.gov.cn/",
+            "javascript:alert(1)",
+            "",
+        ):
+            self.assertFalse(is_allowed_web_domain(bad_url, allowed), bad_url)
+
+    def test_colloquial_synonyms_has_25_plus_entries_and_expands_preservatives(self):
+        self.assertGreaterEqual(len(COLLOQUIAL_SYNONYMS), 25)
+        exp, matches = expand_colloquial_terms("酱油里的防腐剂怎么规定？")
+        self.assertIn("防腐剂", matches)
+        self.assertIn("苯甲酸及其钠盐", exp)
+        self.assertIn("山梨酸及其钾盐", exp)
+        self.assertIn("脱氢乙酸", exp)
+
+        exp2, _ = expand_colloquial_terms("鸡精里的提鲜剂和甜味剂有什么限量要求？")
+        self.assertIn("谷氨酸钠", exp2)
+        self.assertIn("三氯蔗糖", exp2)
+
+        exp3, _ = expand_colloquial_terms("勾兑醋的重金属和霉菌毒素怎么查？")
+        self.assertIn("冰乙酸", exp3)
+        self.assertIn("铅", exp3)
+        self.assertIn("黄曲霉毒素", exp3)
+
+    def test_plan_query_five_intents_jump_completion_and_3s_timeout_fallback(self):
+        # 1) standard_lookup
+        p_std = plan_query("酱油主要涉及哪些理化和食品安全指标？相关国家标准是怎么规定的？")
+        self.assertEqual(p_std["intent"], "standard_lookup")
+        self.assertFalse(p_std["topic_switched"])
+
+        # 2) hierarchical_overview (including natural colloquial phrasings)
+        for q in (
+            "酱油生产要遵守哪些规定？",
+            "管食醋的要求有哪些？",
+            "做酱油要满足哪些法规和标准？",
+            "我国对酱油和食醋生产经营有哪些法律法规、规章、标准及相关技术要求？请按效力层级梳理依据。",
+        ):
+            p_hier = plan_query(q)
+            self.assertEqual(p_hier["intent"], "hierarchical_overview", q)
+            self.assertTrue(is_hierarchical_overview_question(q), q)
+
+        # Ensure narrow single-metric or preservative questions do NOT falsely trigger hierarchical overview
+        self.assertFalse(is_hierarchical_overview_question("酱油里的防腐剂怎么规定？"))
+        self.assertFalse(is_hierarchical_overview_question("酱油主要涉及哪些理化和食品安全指标？相关国家标准是怎么规定的？"))
+
+        # 3) catalog_inventory
+        for q in (
+            "我国的食品的标准有哪些？",
+            "目前库里收录了哪些酱油标准？",
+            "库里有哪些食醋标准？",
+        ):
+            p_cat = plan_query(q)
+            self.assertEqual(p_cat["intent"], "catalog_inventory", q)
+            self.assertTrue(is_catalog_inventory_question(q), q)
+        self.assertFalse(is_catalog_inventory_question("酱油主要涉及哪些理化和食品安全指标？相关国家标准是怎么规定的？"))
+        self.assertEqual(catalog_inventory_scope("我国的食品的标准有哪些？")["groups"], ["国家标准", "行业标准", "地方标准", "企业标准"])
+        self.assertEqual(catalog_inventory_scope("目前库里收录了哪些酱油标准？")["subjects"], ["酱油"])
+
+        # 4) follow_up with jump-topic subject completion
+        soy_history = [
+            {"role": "user", "content": "国内酱油要符合哪些食品安全国家标准？"},
+            {"role": "assistant", "content": "国内酱油应符合 GB 2717-2018 等国家标准。"},
+        ]
+        p_jump = plan_query("那出口欧盟的呢？", soy_history, {"food": ["酱油"]})
+        self.assertEqual(p_jump["intent"], "follow_up")
+        self.assertFalse(p_jump["topic_switched"])
+        self.assertEqual(p_jump["inherited_food"], ["酱油"])
+        self.assertIn("酱油", p_jump["rewritten_query"])
+        self.assertIn("欧盟", p_jump["rewritten_query"])
+
+        # 5) topic_switch (vinegar noncompliance -> soy sauce or food labeling)
+        vinegar_history = [
+            {"role": "user", "content": "我们抽检了一批食醋，菌落总数超标不合格，怎么处理？"},
+            {"role": "assistant", "content": "该批食醋菌落总数超标，不符合 GB 2719-2018，判定不合格。"},
+        ]
+        vinegar_state = {
+            "food": ["食醋"],
+            "measurements": ["菌落总数超标"],
+            "verdict": "不合格（不符合食品安全国家标准）",
+            "standards": ["GB 2719-2018"],
+            "topic_domain": "食醋",
+        }
+        p_sw1 = plan_query("酱油氨基酸态氮国标是多少？", vinegar_history, vinegar_state)
+        self.assertEqual(p_sw1["intent"], "topic_switch")
+        self.assertTrue(p_sw1["topic_switched"])
+        self.assertTrue(p_sw1["reset_context"])
+        self.assertEqual(p_sw1["active_food"], ["酱油"])
+        self.assertEqual(p_sw1["inherited_food"], [])
+
+        p_sw2 = plan_query("预包装食品标签通则对配料表有什么强制要求？", vinegar_history, vinegar_state)
+        self.assertEqual(p_sw2["intent"], "topic_switch")
+        self.assertTrue(p_sw2["topic_switched"])
+        self.assertTrue(p_sw2["reset_context"])
+
+        # Same food family (食醋 -> 山西陈醋) must NOT be misclassified as topic_switch
+        p_same = plan_query("那山西陈醋总酸要求呢？", vinegar_history, vinegar_state)
+        self.assertNotEqual(p_same["intent"], "topic_switch")
+        self.assertFalse(p_same["topic_switched"])
+
+        # 6) Ambiguous short follow-up triggers lightweight LLM with <= 3.0s timeout and gracefully degrades on timeout
+        with patch("app.search.httpx.Client") as mocked_client:
+            mocked_client.return_value.__enter__.return_value.post.side_effect = httpx.ReadTimeout("timed out")
+            p_ambig = plan_query(
+                "还有别的要注意吗？",
+                soy_history,
+                {"food": ["酱油"]},
+                model_cfg=("dummy-key", "https://api.deepseek.com", "deepseek-flash"),
+            )
+            self.assertEqual(p_ambig["intent"], "follow_up")
+            self.assertFalse(p_ambig["used_llm"])
+            self.assertEqual(p_ambig["llm_fallback_reason"], "timeout")
+            self.assertLessEqual(mocked_client.call_args.kwargs["timeout"], PLANNER_LLM_TIMEOUT_SECONDS)
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_context_state_persists_across_12_turns_and_topic_switch_prevents_bleed(self, mocked_vectors):
+        state = {}
+        # Turn 1: declare production date, craft, grade, food
+        state = update_context_state(
+            state,
+            "我们有一批 2020-05-01 生产的高盐稀态二级酱油，想核查标准要求。",
+            "高盐稀态二级酱油参考 GB 2717-2018 与质量通则 [1]。",
+            [{"standard_no": "GB 2717-2018", "authority_level": "标准"}],
+            topic_anchor_message_id=101,
+        )
+        # Turns 2..11: intermediate questions pushing Turn 1 out of LIMIT 10 window
+        recent_history = []
+        for turn in range(2, 12):
+            q = f"第{turn}轮追问：出厂检验和标签标识有什么注意事项？"
+            a = f"第{turn}轮答复：需注意出厂检验记录与标签规范。"
+            state = update_context_state(state, q, a, [])
+            recent_history.append({"role": "user", "content": q})
+            recent_history.append({"role": "assistant", "content": a})
+
+        # Keep only last 10 messages (Turn 1 is completely rolled out!)
+        window_10 = recent_history[-10:]
+        self.assertTrue(all("2020-05-01" not in m["content"] and "高盐稀态" not in m["content"] for m in window_10))
+
+        # Turn 12: context_state still preserves Turn 1 food, date, craft, grade
+        # And standard numbers mentioned in intermediate turns must NOT be parsed as measurements
+        state = update_context_state(state, "菌落总数和大肠菌群在 GB 2717-2018 里怎么采样检验？", "按 GB 2717-2018 执行。", [])
+        self.assertFalse(any("2717" in m for m in (state.get("measurements") or [])))
+        self.assertEqual(state["food"], ["酱油"])
+        self.assertEqual(state["product_date"], "2020-05-01")
+        self.assertIn("高盐稀态", state["process_grade"])
+        self.assertIn("二级", state["process_grade"])
+        self.assertEqual(state["topic_anchor_message_id"], 101)
+        self.assertEqual(state["turn_count"], 12)
+
+        plan_12 = plan_query("那这批产品按质量通则氨基酸态氮最低要达到多少？", window_10, state)
+        self.assertEqual(plan_12["intent"], "follow_up")
+        self.assertEqual(plan_12["inherited_food"], ["酱油"])
+        self.assertIn("高盐稀态", plan_12["rewritten_query"])
+        ctx_12 = extract_session_context("那这批产品按质量通则氨基酸态氮最低要达到多少？", window_10, state, plan_12)
+        self.assertEqual(ctx_12["subjects"], ["酱油"])
+        self.assertEqual(ctx_12["context_card"]["product_date"], "2020-05-01")
+
+        # Turn 13: switch topic from vinegar noncompliance to soy sauce; verify zero bleed into vectors or context
+        vinegar_hist = [
+            {"role": "user", "content": "我们抽检了一批食醋，菌落总数超标不合格。"},
+            {"role": "assistant", "content": "该批食醋不符合 GB 2719-2018，判定不合格。"},
+        ]
+        vinegar_state = {
+            "food": ["食醋"],
+            "verdict": "不合格（不符合食品安全国家标准）",
+            "standards": ["GB 2719-2018"],
+            "topic_anchor_message_id": 201,
+        }
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        conn.execute.return_value.fetchall.return_value = []
+        sw_plan = plan_query("酱油氨基酸态氮国标是多少？", vinegar_hist, vinegar_state)
+        self.assertEqual(sw_plan["intent"], "topic_switch")
+        sw_ctx = extract_session_context("酱油氨基酸态氮国标是多少？", vinegar_hist, vinegar_state, sw_plan)
+        self.assertFalse(sw_ctx["noncompliance"])
+        self.assertEqual(sw_ctx["prior_standards"], [])
+        self.assertEqual(sw_ctx["subjects"], ["酱油"])
+
+        retrieve(conn, "酱油氨基酸态氮国标是多少？", vinegar_hist, date(2026, 12, 21), False, context_state=vinegar_state, plan=sw_plan)
+        vector_input = mocked_vectors.call_args.args[0][0]
+        self.assertIn("酱油", vector_input)
+        self.assertNotIn("食醋", vector_input)
+        self.assertNotIn("菌落总数", vector_input)
+
+        # Updating context_state after topic_switch clears old vinegar fields & resets anchor
+        new_state = update_context_state(
+            vinegar_state,
+            "酱油氨基酸态氮国标是多少？",
+            "按 GB 2717-2018，酱油氨基酸态氮应 ≥ 0.4 g/100mL [1]。",
+            [{"standard_no": "GB 2717-2018", "authority_level": "标准"}],
+            plan=sw_plan,
+            topic_anchor_message_id=225,
+        )
+        self.assertEqual(new_state["food"], ["酱油"])
+        self.assertNotIn("verdict", new_state)
+        self.assertEqual(new_state["standards"], ["GB 2717-2018"])
+        self.assertEqual(new_state["topic_anchor_message_id"], 225)
+        self.assertEqual(new_state["turn_count"], 1)
+
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_colloquial_preservative_query_injects_formal_terms_into_retrieval(self, mocked_vectors):
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        conn.execute.return_value.fetchall.return_value = []
+        retrieve(conn, "酱油里的防腐剂怎么规定？", [], date(2026, 12, 21), False)
+        search_words = conn.execute.call_args_list[1].args[1][0]
+        vector_input = mocked_vectors.call_args.args[0][0]
+        self.assertIn("苯甲酸", search_words)
+        self.assertIn("山梨酸", search_words)
+        self.assertIn("苯甲酸及其钠盐", vector_input)
+        self.assertIn("山梨酸及其钾盐", vector_input)
+
+    def test_catalog_inventory_queries_documents_directly_and_excludes_literature(self):
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = [
+            {
+                "id": "d1", "title": "GB 2717-2018 食品安全国家标准 酱油", "standard_no": "GB 2717-2018",
+                "version_label": "2018", "scope_text": "适用于酱油", "status": "现行有效",
+                "publish_date": date(2018, 6, 21), "effective_date": date(2019, 12, 21), "withdrawn_date": None,
+                "file_uri": "https://down.foodmate.net/1", "authority_level": "标准", "category": "国家标准",
+                "filename": "seed.csv", "source_id": "s1", "source_type": "foodmate",
+                "issuer": "国家卫健委", "document_kind": "国家标准", "data_issue": None,
+                "category_group": "国家标准",
+            },
+            {
+                "id": "d2", "title": "DBS14/ 008-2024 食品安全地方标准 山西陈醋", "standard_no": "DBS14/ 008-2024",
+                "version_label": "2024", "scope_text": "适用于山西陈醋", "status": "现行有效",
+                "publish_date": date(2024, 9, 29), "effective_date": date(2025, 3, 29), "withdrawn_date": None,
+                "file_uri": "https://down.foodmate.net/2", "authority_level": "标准", "category": "地方标准",
+                "filename": "seed.csv", "source_id": "s1", "source_type": "foodmate",
+                "issuer": "山西省卫健委", "document_kind": "地方标准", "data_issue": None,
+                "category_group": "地方标准",
+            },
+        ]
+        inv = retrieve_catalog_inventory(conn, "我国的食品的标准有哪些？", date(2026, 12, 21))
+        sql = conn.execute.call_args.args[0]
+        self.assertIn("文献资料", sql)
+        self.assertIn("参考信息（非规范文件）", sql)
+        self.assertEqual(inv["total"], 2)
+        self.assertEqual(inv["by_status"]["现行有效"], 2)
+
+        answer = format_catalog_inventory_answer(inv, date(2026, 12, 21), "default")
+        self.assertIn("GB 2717-2018", answer)
+        self.assertIn("DBS14/ 008-2024", answer)
+        self.assertIn("知识目录", answer)
+        self.assertIn("[1]", answer)
+        self.assertIn("[2]", answer)
+
+    def test_web_fallback_whitelist_filtering_degradation_and_kb_gap_logging(self):
+        # 1) Whitelist filtering & bracket-citation stripping on HTTP 200
+        list_html = (
+            '<html><body>'
+            '<a href="https://down.foodmate.net/standard/sort/3/151263.html">GB 2760-2024 食品安全国家标准 食品添加剂使用标准</a>'
+            '<a href="https://evil.example.com/standard/sort/3/999.html">Fake Standard</a>'
+            '</body></html>'
+        ).encode("gb18030")
+        detail_html = (
+            '<html><head><meta name="description" content="本标准规定了食品添加剂的使用原则及最大使用量。"></head>'
+            '<body>实施日期<td>2025-02-08</td></body></html>'
+        ).encode("gb18030")
+
+        def fake_get(url, follow_redirects=False):
+            resp = MagicMock()
+            resp.headers = {}
+            if "151263.html" in url:
+                resp.status_code = 200
+                resp.content = detail_html
+                resp.text = detail_html.decode("gb18030")
+            elif "down.foodmate.net" in url:
+                resp.status_code = 200
+                resp.content = list_html
+                resp.text = list_html.decode("gb18030")
+            else:
+                resp.status_code = 200
+                resp.content = b"<html></html>"
+                resp.text = "<html></html>"
+            return resp
+
+        with patch("app.web_fallback.httpx.Client") as mocked_client:
+            mocked_client.return_value.__enter__.return_value.get.side_effect = fake_get
+            res_ok = run_web_fallback(
+                "XX公司生产的蚝油（批号202601）苯甲酸限量按 GB 2760-2024 是多少？",
+                allowed_domains=["foodmate.net", "samr.gov.cn"],
+                model_cfg=None,
+            )
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertEqual(res_ok["disclaimer"], WEB_FALLBACK_DISCLAIMER)
+        self.assertNotIn("XX", res_ok["sanitized_query"])
+        self.assertNotIn("202601", res_ok["sanitized_query"])
+        self.assertEqual(len(res_ok["sources"]), 1)
+        self.assertEqual(res_ok["sources"][0]["domain"], "down.foodmate.net")
+        self.assertNotIn("[1]", res_ok["summary"])
+
+        # 2) CAPTCHA / 403 -> zero bypass, graceful degradation
+        def fake_blocked_get(url, follow_redirects=False):
+            resp = MagicMock()
+            resp.headers = {}
+            resp.status_code = 403
+            resp.content = b"Access Denied - Please complete CAPTCHA"
+            resp.text = "Access Denied - Please complete CAPTCHA"
+            return resp
+
+        with patch("app.web_fallback.httpx.Client") as mocked_client:
+            mocked_client.return_value.__enter__.return_value.get.side_effect = fake_blocked_get
+            res_deg = run_web_fallback(
+                "XX公司生产的蚝油（批号202601）苯甲酸限量按 GB 2760-2024 是多少？",
+                allowed_domains=["foodmate.net", "samr.gov.cn"],
+                model_cfg=None,
+            )
+        self.assertEqual(res_deg["status"], "degraded")
+        self.assertEqual(res_deg["sources"], [])
+        self.assertIn("待补书单", res_deg["summary"])
+        self.assertTrue(res_deg["blocked_reasons"])
+
+        # 3) execute_chat_web_fallback persists web_fallback & marks kb_gap_log.web_fallback_used = True
+        sid = uuid4()
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        conn.execute.return_value.fetchone.side_effect = [
+            {"id": sid, "context_state": {"food": ["蚝油"]}},
+            {"id": 42, "role": "assistant", "content": NO_STANDARD_EVIDENCE},
+            {"id": 41, "content": "XX公司生产的蚝油（批号202601）苯甲酸限量按 GB 2760-2024 是多少？"},
+        ]
+        with patch("app.main.db", return_value=conn), \
+             patch("app.main.run_web_fallback", return_value=res_ok), \
+             patch("app.main.record_kb_gap", return_value={"id": 9, "web_fallback_used": True}) as mocked_gap:
+            out = execute_chat_web_fallback(sid, 42, None)
+        self.assertEqual(out["message_id"], 42)
+        self.assertEqual(out["gap_id"], 9)
+        self.assertNotIn("XX", out["sanitized_query"])
+        mocked_gap.assert_called_once()
+        self.assertTrue(mocked_gap.call_args.kwargs["web_fallback_used"])
+        self.assertEqual(mocked_gap.call_args.kwargs["standard_no"], "GB 2760-2024")
+        self.assertEqual(mocked_gap.call_args.kwargs["product_topic"], "蚝油")
+
+        # 4) should_offer_web_fallback trigger boundary
+        self.assertTrue(should_offer_web_fallback("GB 2760-2024 蚝油苯甲酸限量是多少？", NO_STANDARD_EVIDENCE, [], True))
+        self.assertFalse(
+            should_offer_web_fallback(
+                "我们这款酱油氨基酸态氮测出来是 0.58 g/100mL，按质量通则算合格吗？",
+                "高盐稀态二级要求 ≥ 0.55，低盐固态二级要求 ≥ 0.60，请补充确认发酵工艺类别与质量等级 [1]。",
+                [{"id": "c1", "authority_level": "标准", "standard_no": "GB/T 18186-2025"}],
+                True,
+            )
+        )
+        # Complete hierarchical overview noting an empty sub-tier must NOT be misclassified as a KB gap
+        self.assertFalse(
+            should_offer_web_fallback(
+                "酱油生产要遵守哪些规定？",
+                "一、法律 [1]；二、规章 [2]；三、国家标准 [3]，行业标准本次未检索到现行文件。",
+                [{"id": "c1", "authority_level": "法律"}],
+                True,
+                {"intent": "hierarchical_overview"},
+            )
+        )
+        # Complete penalty answer citing Food Safety Law must NOT be misclassified as a KB gap
+        self.assertFalse(
+            should_offer_web_fallback(
+                "那货值金额 2 万元的话依法怎么处罚？",
+                "依据《食品安全法》第一百二十四条没收并处十倍以上二十倍以下罚款 [1]。",
+                [{"id": "c1", "authority_level": "法律"}],
+                True,
+                {"intent": "follow_up"},
+            )
+        )
+        sample, std, topic = build_gap_payload("XX公司生产的蚝油（批号202601）苯甲酸限量按 GB 2760-2024 是多少？")
+        self.assertNotIn("XX", sample)
+        self.assertNotIn("202601", sample)
+        self.assertEqual(std, "GB 2760-2024")
+        self.assertEqual(topic, "蚝油")
+
+    def test_case_lookup_distinguishes_from_statutory_penalty_and_supports_alert_lookup_and_auto_fallback(self):
+        from app.search import is_case_lookup_question, is_penalty_question, requires_standard_evidence
+        from app.warning import fetch_recent_warning_alerts
+        from app.web_fallback import auto_web_fallback
+
+        # 1) Distinguish real-world penalty/inspection case queries from statutory penalty rule queries
+        for case_q in (
+            "最近有没有被处罚的案例",
+            "近期酱油有没有抽检不合格通报？",
+            "最近有没有调味品违法处罚案例？",
+        ):
+            self.assertTrue(is_case_lookup_question(case_q), case_q)
+            self.assertFalse(requires_standard_evidence(case_q), case_q)
+
+        for rule_q in (
+            "那货值金额 2 万元的话依法怎么处罚？",
+            "违法生产经营不符合食品安全标准的食品怎么处罚？",
+            "抽检了一批食醋，菌落总数超标不合格，怎么处罚？",
+        ):
+            self.assertFalse(is_case_lookup_question(rule_q), rule_q)
+            self.assertTrue(is_penalty_question(rule_q), rule_q)
+
+        # 2) should_offer_web_fallback offers fallback on case lookup when no exact local warning alert exists,
+        #    even when Food Safety Law clauses are present in local citations
+        law_citations = [{"id": "c1", "authority_level": "法律", "title": "中华人民共和国食品安全法"}]
+        self.assertTrue(
+            should_offer_web_fallback(
+                "最近有没有被处罚的案例",
+                "本地标准知识库主要收录现行法规与标准，暂未收录具体企业酱油处罚案例，可参考《食品安全法》第一百二十四条 [1]。",
+                law_citations,
+                False,
+                {"intent": "follow_up", "active_food": ["酱油"]},
+                local_warning_alerts={"available": True, "exact_matches": [], "related_matches": [{"id": 23}]},
+            )
+        )
+        # Statutory penalty rule query still suppresses web fallback when Food Safety Law is cited
+        self.assertFalse(
+            should_offer_web_fallback(
+                "那货值金额 2 万元的话依法怎么处罚？",
+                "依据《食品安全法》第一百二十四条没收并处罚款 [1]。",
+                law_citations,
+                True,
+                {"intent": "follow_up", "active_food": ["酱油"]},
+            )
+        )
+
+        # 3) sanitize_web_query preserves safe case keywords + inherited food without sensitive data
+        sq = sanitize_web_query("XX公司最近有没有被处罚的案例？", {"food": ["酱油"]})
+        self.assertIn("酱油", sq["sanitized_query"])
+        self.assertIn("处罚", sq["sanitized_query"])
+        self.assertIn("案例", sq["sanitized_query"])
+        self.assertNotIn("XX", sq["sanitized_query"])
+
+        # 4) Reverse-query warning alerts prioritizes exact food match and falls back to related seasoning cases
+        mock_alerts = {
+            "items": [
+                {
+                    "id": 23, "title": "甘肃省市场监管局发布2026年网络餐饮食品安全典型案例",
+                    "published_at": "2026-12-21T02:00:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "黑胡椒酱、蜂蜜芥末酱", "region": "庆阳市环县", "company": "",
+                        "factor": "超过保质期", "impact": "已被没收并处罚", "evidence": "黑胡椒酱超过保质期",
+                        "summary": "网络餐饮典型案例", "seasoning": True,
+                    },
+                },
+                {
+                    "id": 1, "title": "俄罗斯通报我国出口辣椒不合格",
+                    "published_at": "2026-12-21T01:28:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "辣椒", "region": "中国", "company": "",
+                        "factor": "番茄褐色皱果病毒", "impact": "重约68公斤出口辣椒不合格", "evidence": "出口辣椒检出病毒",
+                        "summary": "周报通报", "seasoning": False,
+                    },
+                },
+                {
+                    "id": 9, "title": "德国通报韩国出口干海藻碘含量过高",
+                    "published_at": "2026-12-21T01:28:00Z", "alert_tier": "formal", "withdrawn": 0,
+                    "payload": {
+                        "food": "干海藻", "region": "韩国", "company": "",
+                        "factor": "碘含量过高", "impact": "未向其他成员国分销", "evidence": "干海藻碘含量高",
+                        "summary": "RASFF 通报", "seasoning": False,
+                    },
+                },
+            ]
+        }
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = mock_alerts
+        with patch.dict(os.environ, {"WARNING_INTEGRATION_SECRET": "k" * 40}), \
+             patch("app.warning.httpx.Client") as mocked_warn_client:
+            mocked_warn_client.return_value.__enter__.return_value.get.return_value = mock_resp
+            soy_lookup = fetch_recent_warning_alerts("11111111-1111-1111-1111-111111111111", "user", ["酱油"], question="最近有没有被处罚的案例")
+            self.assertTrue(soy_lookup["available"])
+            self.assertEqual(soy_lookup["exact_matches"], [])
+            # Domestic seasoning penalty case (#23) is ranked first; non-seasoning overseas alert (#9) is excluded
+            self.assertEqual(soy_lookup["related_matches"][0]["id"], 23)
+            self.assertNotIn(9, [x["id"] for x in soy_lookup["related_matches"]])
+
+            chili_lookup = fetch_recent_warning_alerts("11111111-1111-1111-1111-111111111111", "user", ["辣椒"], question="最近辣椒有通报吗")
+            self.assertEqual([x["id"] for x in chili_lookup["exact_matches"]], [1])
+
+        # 5) run_web_fallback in case mode queries whitelisted news.foodmate.net & cfsn.cn with zero bypass
+        fm_news_html = (
+            '<html><body>'
+            '<a href="https://news.foodmate.net/2026/12/759711.html">四川曝光6起食品违法处罚典型案例（含酱油标签违规）</a>'
+            '<a href="https://evil.example.com/2026/12/999999.html">站外钓鱼案例</a>'
+            '</body></html>'
+        ).encode("utf-8")
+        cfsn_html = (
+            '<html><body>'
+            '<a href="/news/detail/2430/385368.html">'
+            '<h3>山东省市场监管局公布食品安全专项整治典型案例</h3>'
+            '<p>2026年选取一批处罚案例予以公布。</p>'
+            '</a>'
+            '</body></html>'
+        ).encode("utf-8")
+
+        def fake_case_get(url, follow_redirects=False):
+            resp = MagicMock()
+            resp.headers = {"content-type": "text/html; charset=utf-8"}
+            resp.status_code = 200
+            if "cfsn.cn" in url:
+                resp.content = cfsn_html
+                resp.text = cfsn_html.decode("utf-8")
+            elif "759711.html" in url:
+                detail = '<html><head><meta name="description" content="四川市场监管部门公布6起食品违法处罚典型案例详情。"></head></html>'.encode("utf-8")
+                resp.content = detail
+                resp.text = detail.decode("utf-8")
+            else:
+                resp.content = fm_news_html
+                resp.text = fm_news_html.decode("utf-8")
+            return resp
+
+        with patch("app.web_fallback.httpx.Client") as mocked_client:
+            mocked_client.return_value.__enter__.return_value.get.side_effect = fake_case_get
+            case_res = run_web_fallback(
+                "最近有没有被处罚的案例？",
+                context_state={"food": ["酱油"]},
+                allowed_domains=["foodmate.net", "cfsn.cn"],
+                model_cfg=None,
+            )
+        self.assertEqual(case_res["status"], "ok")
+        self.assertEqual(case_res["mode"], "case")
+        self.assertEqual(case_res["disclaimer"], WEB_FALLBACK_DISCLAIMER)
+        self.assertGreaterEqual(len(case_res["sources"]), 2)
+        self.assertTrue(all(s["domain"] in {"news.foodmate.net", "www.cfsn.cn"} for s in case_res["sources"]))
+        cfsn_sources = [s for s in case_res["sources"] if s["domain"] == "www.cfsn.cn"]
+        self.assertEqual(len(cfsn_sources), 1)
+        self.assertEqual(cfsn_sources[0]["title"], "山东省市场监管局公布食品安全专项整治典型案例")
+        self.assertEqual(cfsn_sources[0]["snippet"], "2026年选取一批处罚案例予以公布。")
+        self.assertNotIn("[1]", case_res["summary"])
+
+        # 6) AUTO_WEB_FALLBACK toggle respects ALLOW_WEB_FALLBACK master switch
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "true", "AUTO_WEB_FALLBACK": "false"}):
+            self.assertFalse(auto_web_fallback())
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "true", "AUTO_WEB_FALLBACK": "true"}):
+            self.assertTrue(auto_web_fallback())
+        with patch.dict(os.environ, {"ALLOW_WEB_FALLBACK": "false", "AUTO_WEB_FALLBACK": "true"}):
+            self.assertFalse(auto_web_fallback())
+
+
+if __name__ == "__main__":
+    unittest.main()

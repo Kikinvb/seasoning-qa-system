@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
-import type {ReactNode} from 'react'
+import type {FormEvent, ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -15,9 +15,125 @@ const logo = new URL('./logo.svg', import.meta.url).href
 type Chat = {id: string; title: string; updated_at?: string}
 type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
 type DocumentOrigin = {source_type?: string; issuer?: string | null; document_kind?: string | null; data_issue?: string | null}
-type LibraryDocument = DocumentOrigin & {id: string; title: string; standard_no: string | null; file_uri: string | null; source_id: string; category: string; category_group: string; filename: string; publication: string; review_chunks: number; review_reasons?: string[]}
+type LibraryDocument = DocumentOrigin & {
+  id: string
+  title: string
+  standard_no: string | null
+  authority_level: string | null
+  version_label: string | null
+  scope_text: string | null
+  status: string
+  publish_date: string | null
+  effective_date: string | null
+  withdrawn_date: string | null
+  file_uri: string | null
+  source_id: string
+  category: string
+  raw_category?: string | null
+  category_group: string
+  filename: string
+  publication: string
+  chunks?: number
+  review_chunks: number
+  review_reasons?: string[]
+  health_grade?: 'A' | 'B' | 'C'
+  health_issues?: string[]
+  health_issue_codes?: string[]
+}
+type KnowledgeChunk = {
+  id: string
+  document_id: string
+  source_id: string
+  document_title: string
+  standard_no: string | null
+  seq: number
+  clause_no: string | null
+  heading_path: string | null
+  page_no: number | null
+  position: string
+  content: string
+  review_reason: string | null
+  reviewed_at: string | null
+  reviewed_by: string | null
+}
+type HealthSummary = {
+  as_of: string
+  total_documents: number
+  total_review_chunks: number
+  by_grade: {A: number; B: number; C: number}
+  by_publication: Record<string, number>
+  attention_count: number
+}
+type DuplicateCandidate = {
+  source_id: string
+  document_id: string | null
+  filename: string
+  title: string
+  standard_no: string | null
+  source_type: string
+  publication: string
+  category: string
+  created_at?: string | null
+  has_newer_version: boolean
+  can_replace: boolean
+  match_reasons: string[]
+}
+type PendingDuplicatePrompt = {
+  file: File
+  remaining: File[]
+  candidates: DuplicateCandidate[]
+  selectedKey: string
+}
+const duplicateCandidateKey = (candidate: DuplicateCandidate) => `${candidate.source_id}:${candidate.document_id ?? ''}`
+type KbGapStatus = 'open' | 'resolved' | 'ignored'
+type KbGapItem = {
+  id: number
+  normalized_key: string
+  sample_question: string
+  standard_no: string | null
+  product_topic: string | null
+  hit_count: number
+  web_fallback_used: boolean
+  status: KbGapStatus
+  first_seen_at: string
+  last_seen_at: string
+}
+type KbGapListResponse = {
+  items: KbGapItem[]
+  counts: {total: number; open: number; resolved: number; ignored: number}
+}
+const gapStatusLabels: Record<KbGapStatus, string> = {open: '待补齐', resolved: '已补齐', ignored: '已忽略'}
+type ChunkReviewTarget = {kind: 'source' | 'document'; id: string; title: string; onlyReview: boolean}
 type UploadAttempt = {id?: number; created_at: string; target: string; status_code: number | null; upload_request_id: string; upload_detail: string | null}
-type Citation = DocumentOrigin & {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; publish_date?: string | null; effective_date: string | null; withdrawn_date?: string | null; heading_path: string | null; scope_text: string | null}
+type Citation = DocumentOrigin & {id: string; document_id?: string | null; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; publish_date?: string | null; effective_date: string | null; withdrawn_date?: string | null; heading_path: string | null; scope_text: string | null}
+type PublishedDocumentClauses = {
+  document: {
+    id: string
+    title: string
+    standard_no: string | null
+    version_label: string | null
+    authority_level: string | null
+    status: string
+    publish_date: string | null
+    effective_date: string | null
+    withdrawn_date: string | null
+    scope_text: string | null
+    file_uri: string | null
+    source_id: string
+    filename: string
+    source_type: string
+  }
+  total: number
+  clauses: {
+    id: string
+    seq: number
+    clause_no: string | null
+    heading_path: string | null
+    page_no: number | null
+    position: string
+    content: string
+  }[]
+}
 
 const sourceChannels: Record<string, string> = {upload: '用户上传', collection: '采集导入', foodmate: '种子资料导入', managed_bundle: '托管资料包'}
 
@@ -52,8 +168,210 @@ function CitationDetails({citation}: {citation: Citation}) {
     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
   )}</dl> : null
 }
-type Message = {role: 'user' | 'assistant'; content: string; citations: Citation[]}
-type StreamEvent = {type: 'text' | 'error'; value: string} | {type: 'citations'; value: Citation[]} | {type: 'done'; value: true}
+type WebFallbackSource = {title: string; url: string; domain: string; snippet: string}
+type WebFallbackResult = {
+  status: 'ok' | 'degraded'
+  mode?: 'standard' | 'case'
+  disclaimer: string
+  sanitized_query: string
+  stripped_categories?: string[]
+  allowed_domains?: string[]
+  summary: string
+  sources: WebFallbackSource[]
+  blocked_reasons?: string[]
+  fetched_at?: string
+}
+type MessageMetaEvent = {
+  message_id?: number | null
+  fallback_eligible?: boolean
+  allow_web_fallback?: boolean
+  auto_web_fallback?: boolean
+  sanitized_query_preview?: string
+  stripped_categories?: string[]
+  allowed_domains?: string[]
+  gap_id?: number | null
+  intent?: string | null
+}
+type Message = {
+  id?: number
+  role: 'user' | 'assistant'
+  content: string
+  citations: Citation[]
+  fallback_eligible?: boolean
+  web_fallback?: WebFallbackResult | null
+  sanitized_query_preview?: string
+  stripped_categories?: string[]
+}
+type StreamEvent =
+  | {type: 'text' | 'error'; value: string}
+  | {type: 'citations'; value: Citation[]}
+  | {type: 'meta'; value: MessageMetaEvent}
+  | {type: 'web_fallback'; value: WebFallbackResult}
+  | {type: 'done'; value: true}
+type WarningKbReference = {
+  title: string
+  standard_no?: string | null
+  clause_no?: string | null
+  status?: string | null
+  authority_level?: string | null
+  content: string
+}
+type WarningRisk = {category: string; subtype: string; note: string}
+type WarningAlertTier = 'formal' | 'advisory'
+type WarningAlertItem = {
+  id: number
+  news_id: number
+  same_news_count?: number
+  published_at: string
+  is_read?: number
+  withdrawn?: number
+  alert_tier?: WarningAlertTier
+  advisory_reason?: string
+  title?: string
+  sources?: {url: string; title: string; source_name?: string}[]
+  payload: {
+    alertTier?: WarningAlertTier
+    advisoryReason?: string
+    food: string
+    region: string
+    company: string
+    batch: string
+    factor: string
+    impact: string
+    advice: string
+    evidence: string
+    summary: string
+    seasoning: boolean
+    kbBasis?: string
+    kbReferences?: WarningKbReference[]
+    risks?: WarningRisk[]
+  }
+}
+type AskAlertEventPayload = {
+  id?: number
+  title?: string
+  alertTier?: WarningAlertTier
+  advisoryReason?: string
+  food: string
+  region?: string
+  company?: string
+  batch?: string
+  factor: string
+  summary?: string
+  evidence: string
+  seasoning?: boolean
+  kbBasis?: string
+  kbReferences?: WarningKbReference[]
+}
+
+function CollapsibleKbRefText({content}: {content: string}) {
+  const [expanded, setExpanded] = useState(false)
+  const [overflows, setOverflows] = useState(false)
+  const textRef = useRef<HTMLParagraphElement>(null)
+
+  useEffect(() => {
+    setExpanded(false)
+  }, [content])
+
+  useEffect(() => {
+    const el = textRef.current
+    if (!el || expanded) return
+    const measure = () => {
+      setOverflows(el.scrollHeight > el.clientHeight + 2 || content.length > 180)
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [content, expanded])
+
+  return (
+    <div className="warning-kb-ref-body">
+      <p ref={textRef} className={expanded ? 'warning-kb-ref-text expanded' : 'warning-kb-ref-text collapsed'}>
+        {content}
+      </p>
+      {(overflows || expanded) && (
+        <div className="warning-kb-ref-toggle-row">
+          <button
+            type="button"
+            className="warning-kb-ref-toggle-btn"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(v => !v)}
+          >
+            {expanded ? '收起' : '展开全文'}
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function resolveWarningTier(item: {alert_tier?: WarningAlertTier; payload?: {alertTier?: WarningAlertTier}}): WarningAlertTier {
+  return item.alert_tier === 'advisory' || item.payload?.alertTier === 'advisory' ? 'advisory' : 'formal'
+}
+
+function resolveAdvisoryReason(item: {advisory_reason?: string; payload?: {advisoryReason?: string}}): string {
+  return String(item.advisory_reason || item.payload?.advisoryReason || '').trim()
+}
+
+function sortWarningItemsByTier(items: WarningAlertItem[]): WarningAlertItem[] {
+  return [...items].sort((a, b) => {
+    const diff = (resolveWarningTier(a) === 'advisory' ? 1 : 0) - (resolveWarningTier(b) === 'advisory' ? 1 : 0)
+    return diff !== 0 ? diff : b.id - a.id
+  })
+}
+
+const warningRiskLabels: Record<string, string> = {
+  biological: '生物性风险',
+  chemical: '化学性风险',
+  physical: '物理性风险',
+  other: '其他风险',
+}
+
+function formatWarningTime(value?: string | null) {
+  if (!value) return '近期'
+  return new Date(value).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function buildAlertFollowupQuestion(info: AskAlertEventPayload): string {
+  const tier: WarningAlertTier = info.alertTier === 'advisory' ? 'advisory' : 'formal'
+  if (tier === 'advisory') {
+    const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}风险参考线索`
+    const lines = [
+      '以下为黄色参考提醒（尚未获官方抽检实锤），请重点分析可能涉及的原料风险因素、对应国标控制指标与企业预防排查建议：',
+      `- 线索标题：${headline}`,
+      `- 涉及原料/品类：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
+      info.region ? `- 涉及地区/产区：${info.region}` : '',
+      info.company ? `- 提及主体：${info.company}` : '',
+      info.batch ? `- 提及范围：${info.batch}` : '',
+      `- 风险线索：${info.factor}`,
+      info.advisoryReason ? `- 风险影响提示：${info.advisoryReason}` : '',
+      info.summary ? `- 事件摘要：${info.summary}` : '',
+      `- 原文证据摘录：「${info.evidence}」`,
+      '请结合我国现行食品安全国家标准与规范，重点说明：1）该线索可能涉及的原料安全风险因素（如霉菌毒素、农残、重金属、微生物或理化变质等）；2）对应的现行国标标准号及关键控制指标；3）生产企业在原料采购验收、贮存与过程管控方面的具体预防排查建议。',
+    ].filter(Boolean)
+    return lines.join('\n')
+  }
+  const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}食品安全风险事件`
+  const lines = [
+    '请结合我国现行食品安全法律法规、部门规章与食品安全标准，针对以下风险预警事件进行分析：',
+    `- 事件标题：${headline}`,
+    `- 涉事食品：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
+    info.region ? `- 涉及地区：${info.region}` : '',
+    info.company ? `- 涉及企业：${info.company}` : '',
+    info.batch ? `- 涉及批次/范围：${info.batch}` : '',
+    `- 风险因素：${info.factor}`,
+    info.summary ? `- 事件摘要：${info.summary}` : '',
+    `- 原文证据摘录：「${info.evidence}」`,
+    '请问：1）该涉事食品及风险指标在我国现行食品安全国家标准或相关规范中有哪些限量指标与合规判定要求？2）依据《中华人民共和国食品安全法》及相关规章，出现此类不合格或风险情形应如何依法处置及承担何种法律责任？',
+  ].filter(Boolean)
+  return lines.join('\n')
+}
 
 function remarkCitations(count: number) {
   return (tree: Root) => {
@@ -137,17 +455,82 @@ function json(method: string, value: unknown): RequestInit {
 
 type User = {id: string; username: string; role: string; active?: boolean}
 const categories = ['未分类','法律法规','部门规章','国家标准','行业标准','地方标准','企业标准','标准资料包','文献资料','业务资料']
-const standardCategories = ['国家标准', '行业标准', '地方标准', '企业标准']
-const roles: Record<string, string> = {user: '员工', admin: '管理员'}
+const catalogCategories = ['法律法规', '部门规章', '国家标准', '行业标准', '地方标准', '企业标准', '文献资料', '其他业务资料']
+const authorityLevels = ['法律', '行政法规', '规章', '标准', '文献资料', '用户上传']
+const documentStatuses = ['现行有效', '即将实施', '已废止/失效', '页面未明示', '参考信息（非规范文件）']
+const roles: Record<string, string> = {user: '员工', maintainer: '资料维护员', admin: '管理员'}
 
 const collectionChoices = [
   {key: 'foodmate-seasoning', name: '调味品专项限量', category: '专项限量'},
   {key: 'foodmate-product-standards', name: '调味品产品标准', category: '产品标准'},
   {key: 'foodmate-regulations', name: '调味品法规', category: '政策法规'},
+  {key: 'foodmate-literature', name: '调味品文献资料', category: '文献资料'},
 ]
 
 type CollectionManifest = {mode: 'full' | 'delta'; generated_at: string; documents: number; rows: number; collection_key?: string; files: {name: string; bytes: number}[]}
 type CollectionImportResult = {duplicate: boolean; summary: {added: number; changed: number; removed: number; documents: number; rows: number}}
+
+const COLLECTION_CSV_TEMPLATE = [
+  'doc_id,doc_title,content,source_url,doc_number,doc_type,subcategory,section,published_at,effective_at,withdrawn_at,version,status,scope,issuer',
+  '"DEMO-STD-001","GB 2717-2018 食品安全国家标准 酱油","本标准适用于酱油的生产、加工和检验。","https://down.foodmate.net/standard/sort/3/53161.html","GB 2717-2018","标准","国家标准","1 范围","2018-06-21","2019-12-21","","2018","现行有效","适用于酱油","国家卫生健康委员会、国家市场监督管理总局"',
+  '"DEMO-STD-001","GB 2717-2018 食品安全国家标准 酱油","酿造酱油氨基酸态氮（以氮计）应 ≥ 0.4 g/100mL。","https://down.foodmate.net/standard/sort/3/53161.html","GB 2717-2018","标准","国家标准","3.3 理化指标","2018-06-21","2019-12-21","","2018","现行有效","适用于酱油","国家卫生健康委员会、国家市场监督管理总局"',
+  '"DEMO-REG-001","示例：食品生产许可管理办法（节选）","第一条 为了规范食品生产许可活动，加强食品生产监督管理，保障食品安全，制定本办法。","https://www.samr.gov.cn/","国家市场监督管理总局令第24号","规章","部门规章","第一章 总则","2020-01-02","2020-03-01","","2020","现行有效","在中华人民共和国境内从事食品生产活动应当依法取得食品生产许可","国家市场监督管理总局"',
+].join('\r\n') + '\r\n'
+
+function downloadCollectionCsvTemplate() {
+  const blob = new Blob(['\uFEFF' + COLLECTION_CSV_TEMPLATE], {type: 'text/csv;charset=utf-8'})
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = '采集快照导入标准模板.csv'
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function CollectionSpecModal({onClose}: {onClose: () => void}) {
+  return <section className="resource-panel chunk-review-panel" aria-label="批量采集快照导入规范">
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">离线采集数据包接口规范</span>
+        <h2>批量采集快照导入规范</h2>
+        <p>遵循以下 UTF-8 CSV 字段与清单规范后，即可将外部采集脚本产出的法规、标准或文献快照安全导入为待审草稿。</p>
+      </div>
+      <button type="button" className="quiet-button" onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body spec-modal-body">
+      <h3>一、4 个必填列（UTF-8 编码 CSV，建议带 BOM）</h3>
+      <ul className="spec-list">
+        <li><code>doc_id</code>（或 <code>record_id</code>）：文档唯一标识。同一文档拆成多条切片记录时须使用相同的 <code>doc_id</code>。</li>
+        <li><code>doc_title</code>：文档完整标题（如 <code>GB 2717-2018 食品安全国家标准 酱油</code>）。</li>
+        <li><code>content</code>：条款或章节正文内容，不能为空。</li>
+        <li><code>source_url</code>：公开来源网址，须为有效的 <code>http://</code> 或 <code>https://</code> 地址，且禁止包含账号密码。</li>
+      </ul>
+      <h3>二、常用可选元数据列</h3>
+      <p className="spec-note">
+        支持补充：<code>doc_number</code>（标准号/文号）、<code>doc_type</code>（填 <code>标准</code> / <code>法律</code> / <code>行政法规</code> / <code>规章</code> / <code>文献资料</code>）、<code>subcategory</code>（业务分类）、<code>section</code>（章节标题）、<code>published_at</code>（发布日期）、<code>effective_at</code>（实施日期）、<code>withdrawn_at</code>（废止日期）、<code>version</code>（版本标识）、<code>status</code>（效力状态）、<code>scope</code>（适用范围）、<code>position</code>（条目定位）、<code>issuer</code>（发布机关）、<code>document_kind</code>（文件性质）、<code>review_reason</code>（人工复核标记）。
+      </p>
+      <h3>三、日期、效力状态与一致性校验规则</h3>
+      <ul className="spec-list">
+        <li><strong>日期格式</strong>：<code>published_at</code>、<code>effective_at</code>、<code>withdrawn_at</code> 须严格使用 <code>YYYY-MM-DD</code>（可留空）。</li>
+        <li><strong><code>status</code> 合法枚举（共 5 项）</strong>：<code>现行有效</code>、<code>即将实施</code>、<code>已废止/失效</code>、<code>页面未明示</code>、<code>参考信息（非规范文件）</code>（留空默认按 <code>页面未明示</code> 处理；非规范类 <code>doc_type</code> 自动归为 <code>参考信息（非规范文件）</code>）。</li>
+        <li><strong>同 <code>doc_id</code> 元数据一致性</strong>：同一 <code>doc_id</code> 的多行切片中，标题、文号、日期、状态、来源链接等文档级元数据必须完全一致，否则导入时会逐行报错拦截。</li>
+      </ul>
+      <h3>四、大小限制与多卷清单（manifest.json）</h3>
+      <ul className="spec-list">
+        <li><strong>体积上限</strong>：单卷 CSV 文件须为 1 字节至 25 MB，整批合计不超过 256 MiB。</li>
+        <li><strong>单文件完整快照</strong>：单个符合规范的 CSV 可直接上传，无需 <code>manifest.json</code>。</li>
+        <li><strong>多卷快照或增量更新（<code>delta</code>）</strong>：须同时选中本批全部 CSV 分卷与采集脚本生成的 <code>manifest.json</code>（<code>version: 1</code>、<code>mode: "full" | "delta"</code>），系统将自动核对分卷数量、字节数、SHA-256、文档/记录数及增量批次连续性（<code>previous_batch</code> / <code>batch_id</code>）。</li>
+      </ul>
+    </div>
+    <div className="resource-panel-footer">
+      <span>提交后先生成草稿，请在「原始文件包」核对解析结果后再发布生效</span>
+      <div className="actions">
+        <button type="button" onClick={downloadCollectionCsvTemplate}>下载标准 CSV 模板（含示例行）</button>
+        <button type="button" className="primary" onClick={onClose}>我知道了</button>
+      </div>
+    </div>
+  </section>
+}
 
 function CollectionImport({onImported}: {onImported: () => Promise<void>}) {
   const [key, setKey] = useState(collectionChoices[0].key)
@@ -156,6 +539,7 @@ function CollectionImport({onImported}: {onImported: () => Promise<void>}) {
   const [error, setError] = useState('')
   const [result, setResult] = useState<CollectionImportResult>()
   const [loading, setLoading] = useState(false)
+  const [specOpen, setSpecOpen] = useState(false)
 
   async function select(files: File[]) {
     setSelection([]); setManifest(undefined); setError(''); setResult(undefined)
@@ -199,21 +583,30 @@ function CollectionImport({onImported}: {onImported: () => Promise<void>}) {
     finally {setLoading(false)}
   }
 
-  return <div className="upload-box">
-    <h2>导入采集快照</h2>
-    <p>选择一个 CSV，或同时选择导入清单和它列出的全部分卷。</p>
+  return <div className="collection-import-body">
+    <div className="collection-spec-actions">
+      <button type="button" onClick={() => setSpecOpen(true)}>查看导入规范</button>
+      <button type="button" onClick={downloadCollectionCsvTemplate}>下载标准 CSV 模板（含示例行）</button>
+      <small>单份完整 CSV 可直接导入；多卷或增量更新请同时选择 <code>manifest.json</code> 和全部分卷 CSV。</small>
+    </div>
     <div className="actions">
-      <select aria-label="采集资料集" value={key} disabled={loading} onChange={event => {setKey(event.target.value); setResult(undefined)}}>
+      <select aria-label="目标资料集" value={key} disabled={loading} onChange={event => {setKey(event.target.value); setResult(undefined)}}>
         {collectionChoices.map(choice => <option key={choice.key} value={choice.key}>{choice.name}</option>)}
       </select>
-      <label className="file-button">选择快照文件<input type="file" multiple accept=".csv,.json" disabled={loading}
+      <label className="file-button">选择 CSV / 清单文件<input type="file" multiple accept=".csv,.json" disabled={loading}
         onChange={event => {void select(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
-      <button type="button" className="primary" disabled={loading || !selection.length} onClick={() => void submit()}>{loading ? '正在校验并提交…' : '提交草稿'}</button>
+      <button type="button" className="primary" disabled={loading || !selection.length} onClick={() => void submit()}>{loading ? '正在校验并提交…' : '提交为待审草稿'}</button>
     </div>
     {manifest && <p>{manifest.mode === 'delta' ? '增量更新' : '完整快照'} · {manifest.generated_at} · {manifest.files.length} 卷 · {manifest.documents} 份文档 · {manifest.rows} 条记录</p>}
     {!manifest && selection.length === 1 && <p>完整快照 · {selection[0].name}</p>}
-    {error && <p role="alert">{error}</p>}
-    {result && <p role="status">{result.duplicate ? '相同快照已提交。' : `已提交草稿。新增 ${result.summary.added} 份，更新 ${result.summary.changed} 份，移除 ${result.summary.removed} 份，共 ${result.summary.documents} 份。请在文件列表核对解析结果并发布。`}</p>}
+    {error && <div className="collection-error-box" role="alert">
+      <p>{error}</p>
+      <small>请对照导入规范检查必填列、日期（YYYY-MM-DD）与效力状态枚举，或下载标准 CSV 模板修正后重新导入。</small>
+    </div>}
+    {result && <p role="status">{result.duplicate ? '相同快照已提交。' : `已提交草稿。新增 ${result.summary.added} 份，更新 ${result.summary.changed} 份，移除 ${result.summary.removed} 份，共 ${result.summary.documents} 份。请切换至「原始文件包」核对解析结果并发布。`}</p>}
+    {specOpen && <ResourceModal label="批量采集快照导入规范" onClose={() => setSpecOpen(false)}>
+      <CollectionSpecModal onClose={() => setSpecOpen(false)} />
+    </ResourceModal>}
   </div>
 }
 
@@ -262,24 +655,34 @@ const pageTitles = {
 }
 type Page = keyof typeof pageTitles
 const adminPages = new Set<Page>(adminGroups.flatMap(group => [...group.pages]))
+const maintainerPages = new Set<Page>(['maintenance', 'tasks'])
 const warningTabs = new Set<Page>(adminGroups[0].pages)
+function canAccessAdminPage(user: User, value: Page) {
+  if (user.role === 'admin') return true
+  if (user.role === 'maintainer') return maintainerPages.has(value)
+  return false
+}
+function defaultAdminPage(user: User): Page {
+  return user.role === 'admin' ? 'overview' : 'maintenance'
+}
 function pageHash(page: Page) {
   return '#/' + (adminPages.has(page) ? 'admin/' : '') + page
 }
 function allowedPage(user: User): Page {
   const route = location.hash.replace(/^#\/?/, '')
-  const value = (route === 'admin' ? 'overview' : route.replace(/^admin\//, '')) as Page
-  if (!Object.prototype.hasOwnProperty.call(pageTitles, value) || (adminPages.has(value) && user.role !== 'admin')) return 'chat'
+  const value = (route === 'admin' ? defaultAdminPage(user) : route.replace(/^admin\//, '')) as Page
+  if (!Object.prototype.hasOwnProperty.call(pageTitles, value) || (adminPages.has(value) && !canAccessAdminPage(user, value))) return 'chat'
   return value
 }
 
 function App({user}: {user: User}) {
   const [page, updatePage] = useState<Page>(() => allowedPage(user))
   const setPage = (value: Page) => {location.hash = pageHash(value)}
-  const canMaintain = user.role === 'admin'
+  const canMaintain = user.role === 'admin' || user.role === 'maintainer'
   const managing = page === 'maintenance' && canMaintain
   const [historyOpen, setHistoryOpen] = useState(false)
-  const [adminExpanded, setAdminExpanded] = useState<Record<string, boolean>>({})
+  const adminGroupForPage = (target: Page) => adminGroups.find(group => (group.pages as readonly Page[]).includes(target))?.label ?? ''
+  const [expandedAdminGroup, setExpandedAdminGroup] = useState<string>(() => adminGroupForPage(allowedPage(user)))
   const [chatSidebarOpen, setChatSidebarOpen] = useState(true)
   const [mainSidebarOpen, setMainSidebarOpen] = useState(true)
   const [chatSidebarWidth, setChatSidebarWidth] = useState(280)
@@ -287,7 +690,22 @@ function App({user}: {user: User}) {
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [taskStatus, setTaskStatus] = useState('')
   useEffect(() => {
-    const sync = () => {const next = allowedPage(user); updatePage(next); setDetailId(undefined); setEditing(undefined); setCitation(undefined); setError(''); setNotice(''); if (location.hash !== pageHash(next)) location.replace(pageHash(next))}
+    const sync = () => {
+      const next = allowedPage(user)
+      updatePage(next)
+      if (adminPages.has(next)) {
+        setExpandedAdminGroup(adminGroupForPage(next))
+      }
+      setDetailId(undefined)
+      setEditing(undefined)
+      setEditingDoc(undefined)
+      setReviewTarget(undefined)
+      setCitation(undefined)
+      setClausesDocId(undefined)
+      setError('')
+      setNotice('')
+      if (location.hash !== pageHash(next)) location.replace(pageHash(next))
+    }
     sync(); window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
   }, [user])
@@ -295,31 +713,104 @@ function App({user}: {user: User}) {
   const [session, setSession] = useState<string>()
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
+  const [queryDate, setQueryDate] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [filter, setFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [gradeFilter, setGradeFilter] = useState<'' | 'A' | 'B' | 'C'>('')
+  const [onlyReviewFilter, setOnlyReviewFilter] = useState(false)
+  const [batchImportOpen, setBatchImportOpen] = useState(false)
+  const [healthHelpOpen, setHealthHelpOpen] = useState(false)
   const [detailId, setDetailId] = useState<string>()
   const [editing, setEditing] = useState<Source>()
+  const [editingDoc, setEditingDoc] = useState<LibraryDocument>()
+  const [reviewTarget, setReviewTarget] = useState<ChunkReviewTarget>()
+  const [health, setHealth] = useState<HealthSummary>()
   const [sources, setSources] = useState<Source[]>([])
-  const [libraryView, setLibraryView] = useState<'files' | 'documents'>('files')
+  const [libraryView, setLibraryView] = useState<'files' | 'documents' | 'gaps'>('documents')
   const [documents, setDocuments] = useState<LibraryDocument[]>([])
+  const [gapsData, setGapsData] = useState<KbGapListResponse>({items: [], counts: {total: 0, open: 0, resolved: 0, ignored: 0}})
+  const [gapStatusFilter, setGapStatusFilter] = useState<'' | KbGapStatus>('')
+  const [gapFilter, setGapFilter] = useState('')
+  const [gapBusyId, setGapBusyId] = useState<number>()
+  const [duplicatePrompt, setDuplicatePrompt] = useState<PendingDuplicatePrompt>()
   const [attempts, setAttempts] = useState<UploadAttempt[]>([])
   const uploadHistoryKey = 'qa-upload-failures:' + user.id
   const [localAttempts, setLocalAttempts] = useState(() => readLocalUploads(uploadHistoryKey))
-  const filteredSources = sources.filter(source => source.filename.toLowerCase().includes(filter.trim().toLowerCase()) && (!categoryFilter || source.category === categoryFilter))
+  const filteredSources = sources.filter(source =>
+    source.filename.toLowerCase().includes(filter.trim().toLowerCase())
+    && (!categoryFilter || source.category === categoryFilter)
+    && (!onlyReviewFilter || source.review_chunks > 0)
+  )
   const documentFilter = librarySearchKey(filter)
-  const filteredDocuments = documents.filter(item => (!categoryFilter || item.category_group === categoryFilter) &&
-    librarySearchKey([item.standard_no, item.title, item.category].filter(Boolean).join(' ')).includes(documentFilter))
+  const filteredDocuments = documents.filter(item =>
+    (!categoryFilter || item.category_group === categoryFilter)
+    && (!statusFilter || item.status === statusFilter)
+    && (!gradeFilter || item.health_grade === gradeFilter)
+    && (!onlyReviewFilter || item.review_chunks > 0)
+    && librarySearchKey([item.standard_no, item.title, item.category, item.category_group, item.authority_level, item.scope_text, ...(item.health_issues ?? [])].filter(Boolean).join(' ')).includes(documentFilter)
+  )
+  const switchLibraryView = (next: 'files' | 'documents' | 'gaps') => {
+    setLibraryView(next)
+    setOnlyReviewFilter(false)
+    setGradeFilter('')
+    setStatusFilter('')
+    if (next === 'files' && !categories.includes(categoryFilter)) setCategoryFilter('')
+    if (next === 'documents' && !catalogCategories.includes(categoryFilter)) setCategoryFilter('')
+    if (next === 'gaps') void refreshGaps().catch(showError)
+    if (next === 'documents' && canMaintain) void refreshDocuments().catch(showError)
+  }
+  const toggleHealthGradeFilter = (grade: 'A' | 'B' | 'C') => {
+    if (libraryView === 'documents' && gradeFilter === grade) {
+      setGradeFilter('')
+      return
+    }
+    setLibraryView('documents')
+    setCategoryFilter('')
+    setStatusFilter('')
+    setOnlyReviewFilter(false)
+    setGradeFilter(grade)
+    if (canMaintain) void refreshDocuments().catch(showError)
+  }
+  const gradeLabels: Record<'A' | 'B' | 'C', string> = {
+    A: 'A级 · 信息完整',
+    B: 'B级 · 元数据待补',
+    C: 'C级 · 片段待核',
+  }
+  const gapSearchKey = librarySearchKey(gapFilter)
+  const filteredGaps = gapsData.items.filter(item =>
+    (!gapStatusFilter || item.status === gapStatusFilter)
+    && (!gapSearchKey || librarySearchKey([item.standard_no, item.product_topic, item.sample_question, item.normalized_key].filter(Boolean).join(' ')).includes(gapSearchKey))
+  )
+  const totalReviewDocs = documents.filter(item => item.review_chunks > 0).length
   const confirmedAttempts = new Set(attempts.map(attempt => attempt.upload_request_id))
   const failedUploads = [
     ...attempts.filter(attempt => (attempt.status_code ?? 0) >= 400),
     ...localAttempts.filter(attempt => !confirmedAttempts.has(attempt.upload_request_id)),
   ].sort((left, right) => right.created_at.localeCompare(left.created_at))
   const detail = sources.find(s => s.id === detailId)
-  const [model, setModel] = useState<{model: string; configured: boolean}>()
+  const [model, setModel] = useState<{model: string; configured: boolean; allow_web_fallback?: boolean; auto_web_fallback?: boolean; web_fallback_domains?: string[]}>()
+  const [webFallbackBusyIndex, setWebFallbackBusyIndex] = useState<number>()
   const [citation, setCitation] = useState<Citation>()
+  const [clausesDocId, setClausesDocId] = useState<string>()
+  const [warningFeed, setWarningFeed] = useState<{
+    items: WarningAlertItem[]
+    unread: number
+    formalCount: number
+    advisoryCount: number
+    formalUnread: number
+    advisoryUnread: number
+    loaded: boolean
+  }>({items: [], unread: 0, formalCount: 0, advisoryCount: 0, formalUnread: 0, advisoryUnread: 0, loaded: false})
+  const [warningTierFilter, setWarningTierFilter] = useState<'all' | WarningAlertTier>('all')
+  const [warningDetail, setWarningDetail] = useState<WarningAlertItem>()
+  const [warningAutoScroll, setWarningAutoScroll] = useState(true)
+  const warningTrackRef = useRef<HTMLDivElement>(null)
+  const warningPausedRef = useRef(false)
+  const askAlertHandlerRef = useRef<(payload: AskAlertEventPayload) => void>(() => undefined)
   const [uploading, setUploading] = useState(false)
   const end = useRef<HTMLDivElement>(null)
   const selection = useRef(0)
@@ -328,17 +819,32 @@ function App({user}: {user: User}) {
   const showError = (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause))
   const refreshChats = async () => setChats(await api<Chat[]>('/chats'))
   const refreshSources = async () => setSources(await api<Source[]>('/sources'))
+  const refreshDocuments = async () => setDocuments(await api<LibraryDocument[]>('/sources/documents'))
+  const refreshHealth = async () => setHealth(await api<HealthSummary>('/sources/health'))
+  const refreshGaps = async () => setGapsData(await api<KbGapListResponse>('/kb/gaps'))
+  const refreshAllLibrary = async () => {
+    await Promise.all([
+      refreshSources(),
+      canMaintain ? refreshDocuments() : Promise.resolve(),
+      canMaintain ? refreshHealth() : Promise.resolve(),
+      canMaintain ? refreshGaps() : Promise.resolve(),
+    ])
+  }
 
   useEffect(() => {
     void refreshChats().catch(showError)
-    void api<{model: string; configured: boolean}>('/status').then(setModel).catch(showError)
+    void api<{model: string; configured: boolean; allow_web_fallback?: boolean; auto_web_fallback?: boolean; web_fallback_domains?: string[]}>('/status').then(setModel).catch(showError)
   }, [])
   useEffect(() => {
     if (page !== 'maintenance' && page !== 'tasks') return
     const refreshLibrary = () => {
       void refreshSources().catch(showError)
-      if (page === 'maintenance' && libraryView === 'documents') {
-        void api<LibraryDocument[]>('/sources/documents').then(setDocuments).catch(showError)
+      if (page === 'maintenance' && canMaintain) {
+        void refreshHealth().catch(showError)
+        void refreshGaps().catch(showError)
+        if (libraryView === 'documents') {
+          void refreshDocuments().catch(showError)
+        }
       }
       if (page === 'tasks') {
         void api<UploadAttempt[]>('/sources/upload-attempts').then(value => {
@@ -353,7 +859,7 @@ function App({user}: {user: User}) {
     refreshLibrary()
     const timer = window.setInterval(refreshLibrary, 2000)
     return () => window.clearInterval(timer)
-  }, [page, libraryView])
+  }, [page, libraryView, canMaintain])
 
   useEffect(() => {
     try {localStorage.setItem(uploadHistoryKey, JSON.stringify(localAttempts))} catch {}
@@ -379,20 +885,32 @@ function App({user}: {user: User}) {
     }
   }
 
-  async function ask(text: string) {
+  async function ask(text: string, options?: {forceNewSession?: boolean}) {
     const question = text.trim()
     if (busy || !question) return
+    const forceNew = Boolean(options?.forceNewSession)
+    if (forceNew) {
+      selection.current += 1
+      setPage('chat')
+      setCitation(undefined)
+      setNotice('')
+    }
     setError('')
     setBusy(true)
     setDraft('')
-    const previous = messages
+    const previous = forceNew ? [] : messages
+    if (forceNew) {
+      setSession(undefined)
+      setMessages([])
+    }
     try {
-      const id = session ?? (await api<Chat>('/chats', {method: 'POST'})).id
+      const id = (!forceNew && session) ? session : (await api<Chat>('/chats', {method: 'POST'})).id
       setSession(id)
       const answer: Message = {role: 'assistant', content: '', citations: []}
       const display = () => setMessages([...previous, {role: 'user', content: question, citations: []}, {...answer}])
       display()
-      const response = await request('/chats/' + id + '/ask', json('POST', {question}))
+      const payload = queryDate ? {question, as_of: queryDate} : {question}
+      const response = await request('/chats/' + id + '/ask', json('POST', payload))
       const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader()
       if (!reader) throw new Error('浏览器无法读取流式回答。')
       let buffer = ''
@@ -410,6 +928,13 @@ function App({user}: {user: User}) {
             if (event.type === 'error') throw new Error(event.value)
             if (event.type === 'text') answer.content += event.value
             if (event.type === 'citations') answer.citations = event.value
+            if (event.type === 'meta') {
+              if (typeof event.value.message_id === 'number') answer.id = event.value.message_id
+              answer.fallback_eligible = Boolean(event.value.fallback_eligible)
+              answer.sanitized_query_preview = event.value.sanitized_query_preview
+              answer.stripped_categories = event.value.stripped_categories
+            }
+            if (event.type === 'web_fallback') answer.web_fallback = event.value
             if (event.type === 'done') complete = true
           }
           display()
@@ -423,6 +948,127 @@ function App({user}: {user: User}) {
       showError(cause)
     } finally {setBusy(false)}
   }
+
+  async function triggerWebFallback(messageIndex: number, targetMessage: Message) {
+    if (!session || busy || webFallbackBusyIndex !== undefined) return
+    setError('')
+    setNotice('')
+    setWebFallbackBusyIndex(messageIndex)
+    try {
+      const payload = typeof targetMessage.id === 'number' ? {message_id: targetMessage.id} : {}
+      const result = await api<{message_id: number; web_fallback: WebFallbackResult; gap_id?: number | null}>(
+        `/chats/${session}/web-fallback`,
+        json('POST', payload),
+      )
+      setMessages(previous => previous.map((item, idx) => idx === messageIndex
+        ? {...item, id: result.message_id, fallback_eligible: true, web_fallback: result.web_fallback}
+        : item))
+    } catch (cause) {
+      showError(cause)
+    } finally {
+      setWebFallbackBusyIndex(undefined)
+    }
+  }
+
+  const refreshWarningBanner = async () => {
+    try {
+      const feed = await api<{
+        items: WarningAlertItem[]
+        unread?: number
+        counts?: {total?: number; formal?: number; advisory?: number}
+        tierCounts?: {total?: number; formal?: number; advisory?: number}
+        tierUnread?: {total?: number; formal?: number; advisory?: number}
+      }>('/warning/alerts')
+      const sorted = sortWarningItemsByTier(Array.isArray(feed.items) ? feed.items : [])
+      const formalCount = feed.tierCounts?.formal ?? feed.counts?.formal ?? sorted.filter(i => resolveWarningTier(i) === 'formal').length
+      const advisoryCount = feed.tierCounts?.advisory ?? feed.counts?.advisory ?? sorted.filter(i => resolveWarningTier(i) === 'advisory').length
+      const formalUnread = feed.tierUnread?.formal ?? sorted.filter(i => resolveWarningTier(i) === 'formal' && !i.is_read).length
+      const advisoryUnread = feed.tierUnread?.advisory ?? sorted.filter(i => resolveWarningTier(i) === 'advisory' && !i.is_read).length
+      setWarningFeed({
+        items: sorted.slice(0, 30),
+        unread: feed.unread ?? formalUnread + advisoryUnread,
+        formalCount,
+        advisoryCount,
+        formalUnread,
+        advisoryUnread,
+        loaded: true,
+      })
+    } catch {
+      setWarningFeed(prev => ({...prev, loaded: true}))
+    }
+  }
+
+  async function openWarningAlertDetail(item: WarningAlertItem) {
+    try {
+      const detailData = await api<WarningAlertItem>('/warning/alerts/' + item.id)
+      void api('/warning/alerts/' + item.id + '/read', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => undefined)
+      const tier = resolveWarningTier(item)
+      const dec = item.is_read ? 0 : 1
+      setWarningDetail(detailData)
+      setWarningFeed(prev => ({
+        ...prev,
+        unread: Math.max(0, prev.unread - dec),
+        formalUnread: Math.max(0, prev.formalUnread - (tier === 'formal' ? dec : 0)),
+        advisoryUnread: Math.max(0, prev.advisoryUnread - (tier === 'advisory' ? dec : 0)),
+        items: prev.items.map(entry => entry.id === item.id ? {...entry, is_read: 1} : entry),
+      }))
+    } catch {
+      setWarningDetail(item)
+    }
+  }
+
+  function askFromWarningAlert(alertPayload: AskAlertEventPayload) {
+    setWarningDetail(undefined)
+    const structuredQuestion = buildAlertFollowupQuestion(alertPayload)
+    if (busy) {
+      setPage('chat')
+      setDraft(structuredQuestion)
+      setNotice('当前会话正在生成回答，已将所选预警事件问题填入输入框。')
+      return
+    }
+    void ask(structuredQuestion, {forceNewSession: true})
+  }
+
+  askAlertHandlerRef.current = askFromWarningAlert
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return
+      const data = event.data
+      if (!data || typeof data !== 'object' || data.type !== 'seasoning-qa:ask-alert' || !data.alert) return
+      askAlertHandlerRef.current(data.alert as AskAlertEventPayload)
+    }
+    window.addEventListener('message', handleMessage)
+    return () => window.removeEventListener('message', handleMessage)
+  }, [])
+
+  useEffect(() => {
+    if (page !== 'chat') return
+    void refreshWarningBanner()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshWarningBanner()
+    }, 30000)
+    return () => window.clearInterval(timer)
+  }, [page])
+
+  const visibleWarningItems = warningTierFilter === 'all'
+    ? warningFeed.items
+    : warningFeed.items.filter(item => resolveWarningTier(item) === warningTierFilter)
+
+  useEffect(() => {
+    if (page !== 'chat' || !warningAutoScroll || visibleWarningItems.length <= 1) return
+    const timer = window.setInterval(() => {
+      const track = warningTrackRef.current
+      if (!track || warningPausedRef.current || document.hidden || warningDetail) return
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+      const atEnd = track.scrollLeft + track.clientWidth >= track.scrollWidth - 8
+      track.scrollTo({
+        left: atEnd ? 0 : track.scrollLeft + Math.max(240, track.clientWidth * 0.75),
+        behavior: 'smooth',
+      })
+    }, 6500)
+    return () => window.clearInterval(timer)
+  }, [page, warningAutoScroll, visibleWarningItems.length, warningDetail])
 
   async function deleteChat(chat: Chat) {
     if (busy || !window.confirm('删除这段会话及其全部消息？')) return
@@ -453,25 +1099,108 @@ function App({user}: {user: User}) {
     } catch (cause) {showError(cause); return false}
   }
 
+  async function uploadSingleFile(file: File, path = '/sources') {
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    const form = new FormData()
+    form.append('file', file)
+    const headers = {'X-Upload-Request-Id': requestId, 'X-Upload-Filename': encodeURIComponent(file.name)}
+    return await changeSource(path, {method: 'POST', body: form, headers}, (detail, status) => {
+      const record: UploadAttempt = {
+        created_at: new Date().toISOString(), target: file.name, upload_request_id: requestId,
+        status_code: status, upload_detail: detail,
+      }
+      try {localStorage.setItem(uploadHistoryKey, JSON.stringify([record, ...readLocalUploads(uploadHistoryKey)].slice(0, 20)))} catch {}
+      setLocalAttempts(previous => [record, ...previous].slice(0, 20))
+    })
+  }
+
   async function upload(files: File[], path = '/sources') {
     if (!files.length || uploading) return
     setUploading(true)
     try {
       for (const file of files) {
-        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
-        const form = new FormData()
-        form.append('file', file)
-        const headers = {'X-Upload-Request-Id': requestId, 'X-Upload-Filename': encodeURIComponent(file.name)}
-        await changeSource(path, {method: 'POST', body: form, headers}, (detail, status) => {
-          const record: UploadAttempt = {
-            created_at: new Date().toISOString(), target: file.name, upload_request_id: requestId,
-            status_code: status, upload_detail: detail,
-          }
-          try {localStorage.setItem(uploadHistoryKey, JSON.stringify([record, ...readLocalUploads(uploadHistoryKey)].slice(0, 20)))} catch {}
-          setLocalAttempts(previous => [record, ...previous].slice(0, 20))
-        })
+        await uploadSingleFile(file, path)
       }
     } finally {setUploading(false)}
+  }
+
+  async function processGenericUploadQueue(queue: File[]) {
+    if (!queue.length) return
+    setUploading(true)
+    try {
+      for (let i = 0; i < queue.length; i += 1) {
+        const file = queue[i]
+        let candidates: DuplicateCandidate[] = []
+        try {
+          const check = await api<{candidates: DuplicateCandidate[]}>('/sources/check-duplicate', json('POST', {filename: file.name}))
+          candidates = Array.isArray(check.candidates) ? check.candidates : []
+        } catch {
+          candidates = []
+        }
+        if (candidates.length > 0) {
+          const firstReplaceable = candidates.find(item => item.can_replace) ?? candidates[0]
+          setDuplicatePrompt({
+            file,
+            remaining: queue.slice(i + 1),
+            candidates,
+            selectedKey: duplicateCandidateKey(firstReplaceable),
+          })
+          return
+        }
+        await uploadSingleFile(file, '/sources')
+      }
+    } finally {setUploading(false)}
+  }
+
+  async function resolveDuplicatePrompt(mode: 'replace' | 'independent' | 'cancel') {
+    const prompt = duplicatePrompt
+    if (!prompt || uploading) return
+    setDuplicatePrompt(undefined)
+    if (mode !== 'cancel') {
+      setUploading(true)
+      try {
+        if (mode === 'replace') {
+          const target = prompt.candidates.find(item => duplicateCandidateKey(item) === prompt.selectedKey && item.can_replace)
+          if (target) {
+            const ok = await uploadSingleFile(prompt.file, `/sources/${target.source_id}/replacement`)
+            if (ok) {
+              setNotice(`已将「${prompt.file.name}」作为《${target.title}》的新版本上传，解析后发布将自动停用旧版。`)
+            }
+          }
+        } else {
+          await uploadSingleFile(prompt.file, '/sources')
+        }
+      } finally {setUploading(false)}
+    }
+    if (prompt.remaining.length > 0) {
+      await processGenericUploadQueue(prompt.remaining)
+    }
+  }
+
+  async function updateGapStatus(item: KbGapItem, status: KbGapStatus) {
+    if (gapBusyId !== undefined) return
+    setGapBusyId(item.id)
+    setError('')
+    setNotice('')
+    try {
+      await api<KbGapItem>(`/kb/gaps/${item.id}`, json('PATCH', {status}))
+      setNotice(`已将待补书单「${item.standard_no || item.product_topic || item.sample_question.slice(0, 20)}」标记为${gapStatusLabels[status]}。`)
+      await refreshGaps()
+    } catch (cause) {showError(cause)}
+    finally {setGapBusyId(undefined)}
+  }
+
+  async function deleteGapItem(item: KbGapItem) {
+    if (gapBusyId !== undefined || !window.confirm('删除这条待补书单记录？')) return
+    setGapBusyId(item.id)
+    setError('')
+    setNotice('')
+    try {
+      await api(`/kb/gaps/${item.id}`, {method: 'DELETE'})
+      setNotice('已删除该条待补书单记录。')
+      await refreshGaps()
+    } catch (cause) {showError(cause)}
+    finally {setGapBusyId(undefined)}
   }
 
   return <div className="layout">
@@ -490,7 +1219,7 @@ function App({user}: {user: User}) {
             : <path d="M12 3 4 6v5c0 4.5 3.2 8 8 10 4.8-2 8-5.5 8-10V6l-8-3Zm0 5v4m0 3h.01"/>}</svg>
           <span>{pageTitles[item]}</span>
         </button>)}
-        {canMaintain && <button aria-label="开发者工作台" title={mainSidebarOpen ? undefined : '开发者工作台'} aria-current={adminPages.has(page) ? 'page' : undefined} disabled={busy} onClick={() => setPage('overview')}>
+        {canMaintain && <button aria-label="开发者工作台" title={mainSidebarOpen ? undefined : '开发者工作台'} aria-current={adminPages.has(page) ? 'page' : undefined} disabled={busy} onClick={() => setPage(defaultAdminPage(user))}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 10h16m-10 0v10"/></svg>
           <span>开发者工作台</span>
         </button>}
@@ -502,17 +1231,18 @@ function App({user}: {user: User}) {
       {error && <div className="alert" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
       {adminPages.has(page) && <nav className="unified-admin-tabs" aria-label="后台导航">
-        {adminGroups.map((group, index) => {
-          const active = group.pages.some(item => item === page)
-          const expanded = adminExpanded[group.label] ?? active
+        {adminGroups.filter(group => group.pages.some(item => canAccessAdminPage(user, item))).map((group, index) => {
+          const accessiblePages = group.pages.filter(item => canAccessAdminPage(user, item))
+          const active = accessiblePages.some(item => item === page)
+          const expanded = expandedAdminGroup === group.label
           const id = `admin-group-${index}`
-          return <div key={group.label} className="unified-admin-group">
-            <button className="admin-group-toggle" aria-expanded={expanded} aria-controls={id}
-              onClick={() => setAdminExpanded(previous => ({...previous, [group.label]: !expanded}))}>
+          return <div key={group.label} className={'unified-admin-group' + (expanded ? ' is-expanded' : '') + (active ? ' is-active-group' : '')}>
+            <button type="button" className="admin-group-toggle" aria-expanded={expanded} aria-controls={id}
+              onClick={() => setExpandedAdminGroup(prev => prev === group.label ? '' : group.label)}>
               {group.label}<span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
             </button>
             <div id={id} className="admin-group-links" hidden={!expanded}>
-              {group.pages.map(item => <button key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
+              {accessiblePages.map(item => <button type="button" key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
             </div>
           </div>
         })}
@@ -550,6 +1280,188 @@ function App({user}: {user: User}) {
           }}/>}
         <div className="chat-content">
         <section className="conversation" aria-label="对话">
+          <section
+            className="mini-warning-strip"
+            aria-label="近期食品安全风险预警"
+            onPointerEnter={() => {warningPausedRef.current = true}}
+            onPointerLeave={() => {warningPausedRef.current = false}}
+            onFocusCapture={() => {warningPausedRef.current = true}}
+            onBlurCapture={e => {if (!e.currentTarget.contains(e.relatedTarget as Node)) warningPausedRef.current = false}}
+          >
+            <div className="mini-warning-header">
+              <div className="mini-warning-title">
+                <span className="mini-warning-pulse" aria-hidden="true" />
+                <strong>近期食品安全风险预警</strong>
+                <span className="mini-warning-tier-stat formal">
+                  红色正式 {warningFeed.formalCount}
+                  {warningFeed.formalUnread > 0 ? ` · ${warningFeed.formalUnread}未读` : ''}
+                </span>
+                <span className="mini-warning-tier-stat advisory">
+                  黄色提醒 {warningFeed.advisoryCount}
+                  {warningFeed.advisoryUnread > 0 ? ` · ${warningFeed.advisoryUnread}未读` : ''}
+                </span>
+              </div>
+              <div className="mini-warning-controls">
+                <div className="mini-warning-tier-tabs" role="group" aria-label="切换风险预警档位">
+                  <button
+                    type="button"
+                    className={warningTierFilter === 'all' ? 'active' : ''}
+                    aria-pressed={warningTierFilter === 'all'}
+                    onClick={() => {
+                      setWarningTierFilter('all')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    全部
+                  </button>
+                  <button
+                    type="button"
+                    className={'formal' + (warningTierFilter === 'formal' ? ' active' : '')}
+                    aria-pressed={warningTierFilter === 'formal'}
+                    onClick={() => {
+                      setWarningTierFilter('formal')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    红色正式预警
+                  </button>
+                  <button
+                    type="button"
+                    className={'advisory' + (warningTierFilter === 'advisory' ? ' active' : '')}
+                    aria-pressed={warningTierFilter === 'advisory'}
+                    onClick={() => {
+                      setWarningTierFilter('advisory')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    黄色参考提醒
+                  </button>
+                </div>
+                {visibleWarningItems.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="mini-warning-ctrl"
+                      aria-pressed={warningAutoScroll}
+                      onClick={() => setWarningAutoScroll(v => !v)}
+                    >
+                      {warningAutoScroll ? '暂停滚动' : '自动滚动'}
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-warning-arrow"
+                      aria-label="向左滚动预警"
+                      onClick={() => warningTrackRef.current?.scrollBy({left: -300, behavior: 'smooth'})}
+                    >
+                      ‹
+                    </button>
+                    <button
+                      type="button"
+                      className="mini-warning-arrow"
+                      aria-label="向右滚动预警"
+                      onClick={() => warningTrackRef.current?.scrollBy({left: 300, behavior: 'smooth'})}
+                    >
+                      ›
+                    </button>
+                  </>
+                )}
+                <button type="button" className="mini-warning-more" disabled={busy} onClick={() => setPage('warning')}>
+                  全部预警 →
+                </button>
+              </div>
+            </div>
+            {visibleWarningItems.length > 0 ? (
+              <div className="mini-warning-track" ref={warningTrackRef}>
+                {visibleWarningItems.map(item => {
+                  const tier = resolveWarningTier(item)
+                  const isAdvisory = tier === 'advisory'
+                  const advisoryReason = resolveAdvisoryReason(item)
+                  const sameNewsCount = item.same_news_count ?? warningFeed.items.filter(x => x.news_id === item.news_id).length
+                  const formalDesc = (item.payload.impact || item.payload.factor || '').trim()
+                  return (
+                    <article
+                      key={item.id}
+                      className={'mini-warning-card ' + (isAdvisory ? 'is-advisory' : 'is-formal') + (!item.is_read ? ' is-unread' : '')}
+                      onClick={() => void openWarningAlertDetail(item)}
+                    >
+                      <div className="mini-warning-card-top">
+                        <div className="mini-warning-badges">
+                          <span className={'mini-warning-tier-badge ' + tier}>
+                            {isAdvisory ? '黄色参考提醒' : '红色正式预警'}
+                          </span>
+                          {isAdvisory ? (
+                            <span className="mini-warning-unverified">待核实</span>
+                          ) : (
+                            item.payload.seasoning && <span className="mini-warning-tag seasoning">调味品</span>
+                          )}
+                          {sameNewsCount > 1 && (
+                            <span className="mini-warning-same-source" title={item.title ? `同属汇总通报《${item.title}》，共拆出 ${sameNewsCount} 项` : `同源通报拆出 ${sameNewsCount} 项`}>
+                              同源 {sameNewsCount} 项
+                            </span>
+                          )}
+                        </div>
+                        <time className="mini-warning-time">{formatWarningTime(item.published_at)}</time>
+                      </div>
+                      <h3 className="mini-warning-food">
+                        {item.payload.region ? `${item.payload.region} · ` : ''}{item.payload.food}
+                      </h3>
+                      <p className="mini-warning-factor">
+                        {isAdvisory && advisoryReason ? advisoryReason : formalDesc}
+                      </p>
+                      <div className="mini-warning-card-actions">
+                        <button
+                          type="button"
+                          className="mini-warning-detail-btn"
+                          onClick={e => {
+                            e.stopPropagation()
+                            void openWarningAlertDetail(item)
+                          }}
+                        >
+                          查看详情
+                        </button>
+                        <button
+                          type="button"
+                          className={'mini-warning-ask-btn' + (isAdvisory ? ' advisory' : '')}
+                          disabled={busy}
+                          onClick={e => {
+                            e.stopPropagation()
+                            askFromWarningAlert({
+                              id: item.id,
+                              title: item.title,
+                              alertTier: tier,
+                              advisoryReason,
+                              food: item.payload.food,
+                              region: item.payload.region,
+                              company: item.payload.company,
+                              batch: item.payload.batch,
+                              factor: item.payload.factor,
+                              summary: item.payload.summary,
+                              evidence: item.payload.evidence,
+                              seasoning: item.payload.seasoning,
+                              kbBasis: item.payload.kbBasis,
+                              kbReferences: item.payload.kbReferences,
+                            })
+                          }}
+                        >
+                          {isAdvisory ? '围绕此线索提问' : '围绕此事件提问'}
+                        </button>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            ) : (
+              <p className="mini-warning-empty">
+                {warningFeed.loaded
+                  ? warningTierFilter === 'advisory'
+                    ? '当前暂无黄色参考提醒线索，可切换查看红色正式预警或全部动态。'
+                    : warningTierFilter === 'formal'
+                    ? '当前暂无红色正式预警，可切换查看黄色参考提醒或全部动态。'
+                    : '暂无已发布的近期食品安全风险预警，后台采集分析后将在此滚动展示。'
+                  : '正在同步近期食品安全风险预警…'}
+              </p>
+            )}
+          </section>
           {messages.length === 0 && <div className="welcome">
             <img className="welcome-logo" src={logo} alt="" /><h1>调味品安全问答</h1>
             <p>可查询调味品标准、检测指标与安全要求，并通过回答中的引用核对原文。</p>
@@ -557,6 +1469,7 @@ function App({user}: {user: User}) {
           {messages.map((message, index) => <article key={index} className={'message ' + message.role}>
             <div className="speaker">{message.role === 'user' ? '你' : '知识库助手'}</div>
             {message.role === 'user' ? <div className="message-text">{message.content}</div> : (
+              <>
               <div className="answer-text">
                 {message.content ? <Markdown skipHtml remarkPlugins={[remarkGfm, [remarkCitations, message.citations.length]]} components={{
                   a: ({href, children}) => {
@@ -590,20 +1503,102 @@ function App({user}: {user: User}) {
                   },
                 }}>{message.content}</Markdown> : busy && '正在准备回答…'}
               </div>
+              {!busy && message.fallback_eligible && !message.web_fallback && (model?.allow_web_fallback ?? true) && (
+                <div className="web-fallback-trigger" role="region" aria-label="受控联网补充参考">
+                  <div className="web-fallback-trigger-copy">
+                    <strong>本地核准知识库暂缺直接依据或对应个案</strong>
+                    <span>已自动登记至后台待补书单。如需补充查阅权威公开标准目录或公开监管通报，可点击右侧按钮（仅发送脱敏后的通用关键词）。</span>
+                    {message.sanitized_query_preview && (
+                      <small className="web-fallback-preview">预计外发脱敏词：<code>{message.sanitized_query_preview}</code></small>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="web-fallback-btn"
+                    disabled={webFallbackBusyIndex !== undefined}
+                    onClick={() => void triggerWebFallback(index, message)}
+                  >
+                    {webFallbackBusyIndex === index ? '正在检索权威白名单…' : '联网补充参考（仅搜脱敏关键词 · 权威白名单）'}
+                  </button>
+                </div>
+              )}
+              {message.web_fallback && (
+                <section className="web-fallback-card" aria-label="外部公开网页参考">
+                  <div className="web-fallback-banner" role="note">
+                    {message.web_fallback.disclaimer || '外部公开网页参考 · 未经内部审核 · 不作为法定强制性限量或行政处罚依据'}
+                  </div>
+                  <div className="web-fallback-meta">
+                    <span className="web-fallback-query">
+                      实际外发脱敏词：<code>{message.web_fallback.sanitized_query}</code>
+                    </span>
+                    {message.web_fallback.stripped_categories && message.web_fallback.stripped_categories.length > 0 && (
+                      <span className="web-fallback-badge stripped">
+                        已剥离：{message.web_fallback.stripped_categories.join('、')}
+                      </span>
+                    )}
+                    {message.web_fallback.status === 'degraded' && (
+                      <span className="web-fallback-badge degraded">站点受限 · 平稳降级</span>
+                    )}
+                  </div>
+                  <div className="web-fallback-body">
+                    <Markdown skipHtml remarkPlugins={[remarkGfm]}>{message.web_fallback.summary}</Markdown>
+                  </div>
+                  {message.web_fallback.sources && message.web_fallback.sources.length > 0 && (
+                    <div className="web-fallback-sources">
+                      <h4>白名单公开参考来源（非本地核准编号）</h4>
+                      <ul>
+                        {message.web_fallback.sources.map((src, sIdx) => (
+                          <li key={src.url}>
+                            <a href={src.url} target="_blank" rel="noreferrer">
+                              <span className="web-source-tag">外部参考 {String.fromCharCode(65 + sIdx)}</span>
+                              <span className="web-source-info">
+                                <strong>{src.title}</strong>
+                                <small>{src.domain}{src.snippet ? ` · ${src.snippet}` : ''}</small>
+                              </span>
+                              <span className="web-source-link-hint">打开外链 ↗</span>
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="web-fallback-foot">
+                    <span>仅限权威白名单域名：{(message.web_fallback.allowed_domains ?? model?.web_fallback_domains ?? []).join('、') || '官方标准白名单'}</span>
+                    <span>本缺口已同步记入后台「知识库维护 → 待补书单」</span>
+                  </div>
+                </section>
+              )}
+              </>
             )}
           </article>)}
           <div ref={end} />
         </section>
-        <form className="composer" onSubmit={event => {event.preventDefault(); void ask(draft)}}>
-          <textarea rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder="输入调味品名称、指标或想核查的问题…" onKeyDown={event => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {event.preventDefault(); void ask(draft)}
-          }} />
-          <button className="send-button" type="submit" aria-label={busy ? '回答中' : '发送问题'} title={busy ? '回答中' : '发送问题'} disabled={busy || !draft.trim()}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              {busy ? <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /> : <path d="M12 19V5m-6 6 6-6 6 6" />}
-            </svg>
-          </button>
-        </form>
+        <div className="composer-shell">
+          <div className="composer-toolbar" aria-label="提问工具栏">
+            <label className="query-date-picker">
+              <span>查阅日期</span>
+              <input type="date" aria-label="查阅日期" value={queryDate} disabled={busy} onChange={event => setQueryDate(event.target.value)} />
+            </label>
+            {queryDate ? (
+              <div className="query-date-active" role="status">
+                <span>当前查阅日期：{queryDate}</span>
+                <button type="button" className="query-date-reset" disabled={busy} onClick={() => setQueryDate('')}>恢复今日</button>
+              </div>
+            ) : (
+              <span className="query-date-hint">默认按今日（北京时间）核验法规标准效力</span>
+            )}
+          </div>
+          <form className="composer" onSubmit={event => {event.preventDefault(); void ask(draft)}}>
+            <textarea rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder="输入调味品名称、指标或想核查的问题…" onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {event.preventDefault(); void ask(draft)}
+            }} />
+            <button className="send-button" type="submit" aria-label={busy ? '回答中' : '发送问题'} title={busy ? '回答中' : '发送问题'} disabled={busy || !draft.trim()}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                {busy ? <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /> : <path d="M12 19V5m-6 6 6-6 6 6" />}
+              </svg>
+            </button>
+          </form>
+        </div>
         </div>
       </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement self={user.id}/> : page === 'tasks' ? <section className="library">
         <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
@@ -616,7 +1611,9 @@ function App({user}: {user: User}) {
             <OriginDetails source_type={source.source_type} />
             {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
           </div>
-          <div className="actions"><a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
+          <div className="actions">
+            {canMaintain && source.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'source', id: source.id, title: source.filename, onlyReview: true})}>核对片段（{source.review_chunks}）</button>}
+            <a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
             {(source.parse_status === 'failed' || canReparse(source)) && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>
               {source.parse_status === 'failed' ? '重试导入' : '重新解析'}
             </button>}
@@ -632,28 +1629,141 @@ function App({user}: {user: User}) {
           </article>)}
         </>}
       </section> : <section className="library">
-        <h1>知识库维护</h1><p>上传、更新和发布资料，维护知识库的有效版本。</p>
-        {managing && <div className="upload-box">
-          <h2>导入资料</h2><p>支持 XLSX、DOCX、文字版 PDF 和 UTF-8 CSV，每份最多 25 MB。</p>
-          <div className="actions">
-            <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
-            {!seed && <button onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
+        <h1>知识库维护</h1><p>日常单篇上传补库、按篇核对元数据与效力状态，并管理原始文件包版本与高频待补书单。</p>
+        {managing && <div className="upload-box primary-upload-box">
+          <div className="upload-box-head">
+            <div>
+              <h2>上传法规 / 标准文件</h2>
+              <p>日常单篇或少量补库使用。支持文字版 PDF、Word（DOCX）、Excel（XLSX）和 UTF-8 CSV（单份 ≤ 25 MB）；上传新版时会自动检测库内旧版并提醒替换。</p>
+            </div>
+            <div className="actions">
+              <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件上传'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void processGenericUploadQueue(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
+              {!seed && <button type="button" onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
+            </div>
           </div>
+        </div>}
+        {managing && <section className={'advanced-import-panel' + (batchImportOpen ? ' is-open' : '')} aria-label="高级批量采集导入">
+          <div className="advanced-import-head">
+            <div>
+              <strong>高级：导入批量采集数据包（离线采集脚本专用）</strong>
+              <p>仅用于导入外部采集脚本生成的 UTF-8 CSV 分卷与 manifest.json 清单；日常单篇补库请直接使用上方「上传法规 / 标准文件」。</p>
+            </div>
+            <button type="button" className="advanced-toggle-btn" aria-expanded={batchImportOpen} onClick={() => setBatchImportOpen(v => !v)}>
+              {batchImportOpen ? '收起面板 ▴' : '展开导入与规范 ▾'}
+            </button>
+          </div>
+          {batchImportOpen && <CollectionImport onImported={refreshAllLibrary} />}
+        </section>}
+        {managing && health && <div className="kb-health-bar" aria-label="知识库健康体检摘要">
+          <div className="kb-health-top">
+            <div className="kb-health-metrics">
+              <span><strong>{health.total_documents}</strong> 份入库文档</span>
+              <button
+                type="button"
+                className={'health-pill grade-a actionable' + (libraryView === 'documents' && gradeFilter === 'A' ? ' selected' : '')}
+                aria-pressed={libraryView === 'documents' && gradeFilter === 'A'}
+                title="A级：元数据完整且无待核对切片，可直接参与问答。点击筛选或再次点击取消。"
+                onClick={() => toggleHealthGradeFilter('A')}
+              >
+                {libraryView === 'documents' && gradeFilter === 'A' ? '✓ ' : ''}A级 · 信息完整 {health.by_grade.A}
+              </button>
+              <button
+                type="button"
+                className={'health-pill grade-b actionable' + (libraryView === 'documents' && gradeFilter === 'B' ? ' selected' : '')}
+                aria-pressed={libraryView === 'documents' && gradeFilter === 'B'}
+                title="B级：缺少发布/实施/废止日期、日期倒挂或效力状态未明示。点击筛选并逐条在线编辑补全。"
+                onClick={() => toggleHealthGradeFilter('B')}
+              >
+                {libraryView === 'documents' && gradeFilter === 'B' ? '✓ ' : ''}B级 · 元数据待补 {health.by_grade.B}
+              </button>
+              <button
+                type="button"
+                className={'health-pill grade-c actionable' + (libraryView === 'documents' && gradeFilter === 'C' ? ' selected' : '')}
+                aria-pressed={libraryView === 'documents' && gradeFilter === 'C'}
+                title="C级：含解析异常待核对切片或数据异常标记。点击筛选查看。"
+                onClick={() => toggleHealthGradeFilter('C')}
+              >
+                {libraryView === 'documents' && gradeFilter === 'C' ? '✓ ' : ''}C级 · 片段待核 {health.by_grade.C}（{health.total_review_chunks} 条待核对切片）
+              </button>
+            </div>
+            <div className="kb-health-right">
+              <button type="button" className="health-help-btn" aria-expanded={healthHelpOpen} onClick={() => setHealthHelpOpen(v => !v)}>
+                {healthHelpOpen ? '收起分级说明' : '? 分级说明'}
+              </button>
+              <small>基准日期 {health.as_of}</small>
+            </div>
+          </div>
+          {healthHelpOpen && <div className="kb-health-legend" role="note">
+            <span><strong>A级（信息完整）</strong>：发布/实施日期与效力状态完整、无异常切片，可直接作为问答依据。</span>
+            <span><strong>B级（元数据待补）</strong>：缺少日期、日期顺序异常或状态为“页面未明示”，点击胶囊即可筛出并在卡片上查看缺失项、点击「编辑元数据」在线补全。</span>
+            <span><strong>C级（片段待核）</strong>：包含表格或扫描解析异常的隔离切片，核对放行前不会参与问答检索。</span>
+          </div>}
+        </div>}
+        <div className="actions library-view-tabs" aria-label="知识库视图">
+          <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => switchLibraryView('documents')}>
+            知识目录（按文档查看）
+          </button>
+          <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => switchLibraryView('files')}>
+            原始文件包（上传/发布/版本）
+          </button>
+          <button type="button" className={libraryView === 'gaps' ? 'primary' : undefined} aria-pressed={libraryView === 'gaps'} onClick={() => switchLibraryView('gaps')}>
+            待补书单（高频缺口）{gapsData.counts.open > 0 ? ` · ${gapsData.counts.open}` : ''}
+          </button>
         </div>
-        }
-        {managing && <CollectionImport onImported={refreshSources} />}
-        <div className="actions" aria-label="知识库视图">
-          <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => setLibraryView('files')}>文件列表</button>
-          <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!standardCategories.includes(categoryFilter)) setCategoryFilter('')}}>标准目录</button>
-        </div>
-        <div className="library-toolbar">
-          <div className="library-list-heading"><h2>{libraryView === 'files' ? '文件列表' : '标准目录'}</h2><span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件` : `${filteredDocuments.length} 份资料`}</span></div>
-          <div className="library-filters"><select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : standardCategories).map(c => <option key={c} value={c}>{c}</option>)}</select><div className="library-search">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-            <input aria-label={libraryView === 'files' ? '按文件名搜索资料' : '按标准编号、名称或分类搜索'} placeholder={libraryView === 'files' ? '搜索文件名' : '搜索标准编号、名称或分类'} value={filter} onChange={e => setFilter(e.target.value)}/>
-            {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
-          </div></div>
-        </div>
+        {libraryView !== 'gaps' ? <>
+          <div className="library-toolbar">
+            <div className="library-list-heading">
+              <h2>{libraryView === 'files' ? '原始文件包' : '知识目录'}</h2>
+              <span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件包` : `${filteredDocuments.length} 份文档`}</span>
+            </div>
+            <div className="library-filters">
+              <select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : catalogCategories).map(c => <option key={c} value={c}>{c}</option>)}</select>
+              {libraryView === 'documents' && <select className="library-category" aria-label="按效力状态筛选" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">全部状态</option>{documentStatuses.map(s => <option key={s} value={s}>{s}</option>)}</select>}
+              <button type="button" className={onlyReviewFilter ? 'review-filter-toggle selected' : 'review-filter-toggle'} aria-pressed={onlyReviewFilter} onClick={() => setOnlyReviewFilter(v => !v)}>
+                {onlyReviewFilter ? '✓ ' : ''}仅看待核对{libraryView === 'documents' && totalReviewDocs > 0 ? `（${totalReviewDocs}）` : ''}
+              </button>
+              <div className="library-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+                <input aria-label={libraryView === 'files' ? '按文件名搜索原始文件包' : '按文号、名称、分类或缺失元数据搜索'} placeholder={libraryView === 'files' ? '搜索文件包名' : '搜索文号、名称、分类或适用范围'} value={filter} onChange={e => setFilter(e.target.value)}/>
+                {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
+              </div>
+            </div>
+          </div>
+          {libraryView === 'files' && (
+            <p className="view-helper-note">说明：1 个原始文件包（如种子资料包或批量 CSV）可能包含多篇独立标准文档；按单篇文档检索或编辑元数据请切换至「知识目录」。</p>
+          )}
+          {(gradeFilter || onlyReviewFilter) && (
+            <div className="active-filter-banner" role="status">
+              <span>
+                当前已启用筛选：
+                {gradeFilter && <strong>{gradeLabels[gradeFilter]}</strong>}
+                {gradeFilter && onlyReviewFilter && ' + '}
+                {onlyReviewFilter && <strong>仅看待核对项</strong>}
+                （匹配 {libraryView === 'files' ? `${filteredSources.length} 个文件包` : `${filteredDocuments.length} 份文档`}）
+              </span>
+              <button type="button" className="quiet-button" onClick={() => {setGradeFilter(''); setOnlyReviewFilter(false)}}>清除筛选</button>
+            </div>
+          )}
+        </> : <div className="library-toolbar">
+          <div className="library-list-heading">
+            <h2>待补书单（高频缺口）</h2>
+            <span aria-live="polite">{filteredGaps.length} 条记录</span>
+          </div>
+          <div className="library-filters">
+            <select className="library-category" aria-label="按缺口状态筛选" value={gapStatusFilter} onChange={e => setGapStatusFilter(e.target.value as '' | KbGapStatus)}>
+              <option value="">全部状态（{gapsData.counts.total}）</option>
+              <option value="open">待补齐（{gapsData.counts.open}）</option>
+              <option value="resolved">已补齐（{gapsData.counts.resolved}）</option>
+              <option value="ignored">已忽略（{gapsData.counts.ignored}）</option>
+            </select>
+            <div className="library-search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+              <input aria-label="搜索待补书单" placeholder="搜索标准号、食品主题或典型提问" value={gapFilter} onChange={e => setGapFilter(e.target.value)} />
+              {gapFilter && <button type="button" aria-label="清空待补书单筛选" title="清空筛选" onClick={() => setGapFilter('')}>×</button>}
+            </div>
+            <button type="button" onClick={() => void refreshGaps().catch(showError)}>刷新</button>
+          </div>
+        </div>}
         {detail && <ResourceModal label="资料详情与版本" onClose={() => setDetailId(undefined)}><section className="resource-panel" aria-label="资料详情">
           <div className="resource-panel-head"><div><span className="eyebrow">资料详情 / 版本记录</span><h2>{detail.filename}</h2></div><button className="quiet-button" onClick={() => setDetailId(undefined)}>关闭详情</button></div>
           <div className="resource-panel-body">
@@ -677,25 +1787,113 @@ function App({user}: {user: User}) {
           </div><div className="resource-panel-footer"><span>保存后立即生效</span><div className="actions"><button type="button" onClick={() => setEditing(undefined)}>取消</button><button className="primary">保存修改</button></div></div>
         </form></ResourceModal>}
         {libraryView === 'documents' && <>
-          {filteredDocuments.length === 0 && <p className="library-empty">未找到匹配的资料。</p>}
-          {filteredDocuments.map(item => <article className="source" key={item.id}>
-            <div><strong>{item.title}</strong><p>{[item.standard_no, item.category, publicationLabels[item.publication]].filter(Boolean).join(' · ')}</p>
-              <small>所属资料包 {item.filename}</small>
+          {filteredDocuments.length === 0 && <div className="library-empty">
+            <strong>{gradeFilter === 'C' && health?.by_grade.C === 0 ? '当前没有 C 级待核对文档' : '未找到匹配的文档'}</strong>
+            <p>{gradeFilter === 'C' && health?.by_grade.C === 0 ? '全部已入库文档均无待核对切片。可点击下方按钮查看全部文档或切换至 B 级查看待补元数据文档。' : '可调整健康分级、分类、状态或清空筛选条件后重试。'}</p>
+            {(filter || categoryFilter || statusFilter || gradeFilter || onlyReviewFilter) && <button type="button" onClick={() => {setFilter(''); setCategoryFilter(''); setStatusFilter(''); setGradeFilter(''); setOnlyReviewFilter(false)}}>清空全部筛选</button>}
+          </div>}
+          {filteredDocuments.map(item => <article className={'source doc-card' + (item.health_grade === 'B' ? ' doc-grade-b' : item.health_grade === 'C' ? ' doc-grade-c' : '')} key={item.id}>
+            <div className="doc-card-main">
+              <div className="doc-card-heading">
+                <strong>{item.title}</strong>
+                <div className="resource-badges">
+                  {item.health_grade && (
+                    <span className={'doc-grade-badge grade-' + item.health_grade.toLowerCase()}>
+                      {item.health_grade === 'A' ? 'A级完整' : item.health_grade === 'B' ? 'B级元数据待补' : 'C级片段待核'}
+                    </span>
+                  )}
+                  <span>{item.category_group}</span>
+                  {item.authority_level && <span>{item.authority_level}</span>}
+                  <span data-doc-status={item.status}>{item.status}</span>
+                  <span data-state={item.publication}>{publicationLabels[item.publication] ?? item.publication}</span>
+                </div>
+              </div>
+              {item.health_issues && item.health_issues.length > 0 && (
+                <p className={'doc-health-issue grade-' + (item.health_grade || 'B').toLowerCase()}>
+                  <strong>{item.health_grade === 'C' ? '待核对问题：' : '缺失/待补元数据：'}</strong>
+                  {item.health_issues.join('；')}
+                </p>
+              )}
+              <p className="doc-meta-line">
+                {[
+                  item.standard_no && `文号：${item.standard_no}`,
+                  item.version_label && item.version_label !== item.standard_no && `版本：${item.version_label}`,
+                  item.category && item.category !== item.category_group && `细分类：${item.category}`,
+                  item.publish_date && `发布：${item.publish_date}`,
+                  item.effective_date && `实施：${item.effective_date}`,
+                  item.withdrawn_date && `废止：${item.withdrawn_date}`,
+                ].filter(Boolean).join(' · ') || '暂无编号与日期明细'}
+              </p>
+              {item.scope_text && <p className="doc-scope-line">适用范围：{item.scope_text}</p>}
+              <small>所属资料包 {item.filename}{typeof item.chunks === 'number' ? ` · ${item.chunks} 条切片` : ''}</small>
               <OriginDetails {...item} />
               {item.data_issue && <p className="task-error">{item.data_issue}</p>}
               {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 个片段待核对{item.review_reasons?.length ? ` · ${item.review_reasons.join('；')}` : ''}</p>}
             </div>
             <div className="actions">
+              {managing && item.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: true})}>核对片段（{item.review_chunks}）</button>}
+              {managing && <button type="button" className={item.health_grade === 'B' ? 'metadata-fix-button' : undefined} onClick={() => setEditingDoc(item)}>{item.health_grade === 'B' ? '补全元数据' : '编辑元数据'}</button>}
+              {managing && item.review_chunks === 0 && <button type="button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: false})}>查看切片</button>}
               {item.file_uri && /^https?:\/\//i.test(item.file_uri) && <a href={item.file_uri} target="_blank" rel="noreferrer">查看来源</a>}
-              <button onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
+              <button type="button" onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
             </div>
           </article>)}
         </>}
+        {libraryView === 'gaps' && <>
+          <div className="gap-summary-bar" aria-label="待补书单汇总">
+            <span className="health-pill grade-c">待补齐 {gapsData.counts.open}</span>
+            <span className="health-pill grade-a">已补齐 {gapsData.counts.resolved}</span>
+            <span className="health-pill grade-b">已忽略 {gapsData.counts.ignored}</span>
+            <small>问答遇到本地未收录标准或依据不足时自动登记，方便按高频缺口定向补库。</small>
+          </div>
+          {filteredGaps.length === 0 ? (
+            <div className="library-empty">
+              <strong>{gapsData.counts.total === 0 ? '当前暂无待补书单记录' : '未找到匹配的缺口记录'}</strong>
+              <p>{gapsData.counts.total === 0 ? '当用户提问命中本地未收录标准或缺乏可靠条款依据时，系统会自动将缺口沉淀至此。' : '可调整状态或关键词筛选后重试。'}</p>
+              {(gapStatusFilter || gapFilter) && <button type="button" onClick={() => {setGapStatusFilter(''); setGapFilter('')}}>清空筛选</button>}
+            </div>
+          ) : (
+            filteredGaps.map(item => {
+              const rowBusy = gapBusyId === item.id
+              return <article className="source doc-card gap-card" key={item.id}>
+                <div className="doc-card-main">
+                  <div className="doc-card-heading">
+                    <strong>{item.standard_no ? `${item.standard_no}${item.product_topic ? ` · ${item.product_topic}` : ''}` : (item.product_topic || '未标注标准号缺口')}</strong>
+                    <div className="resource-badges">
+                      <span className={`gap-status-badge status-${item.status}`}>{gapStatusLabels[item.status]}</span>
+                      <span className="gap-hit-badge">命中 {item.hit_count} 次</span>
+                      {item.web_fallback_used && <span className="gap-fallback-badge">已触发联网参考</span>}
+                    </div>
+                  </div>
+                  <p className="doc-meta-line">典型提问：{item.sample_question}</p>
+                  <small>首次登记 {new Date(item.first_seen_at).toLocaleString()} · 最近命中 {new Date(item.last_seen_at).toLocaleString()} · 归并键 {item.normalized_key}</small>
+                </div>
+                <div className="actions">
+                  {item.status === 'open' ? <>
+                    <button type="button" className="primary" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'resolved')}>标记已补齐</button>
+                    <button type="button" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'ignored')}>忽略</button>
+                  </> : (
+                    <button type="button" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'open')}>重新打开</button>
+                  )}
+                  {user.role === 'admin' && <button type="button" disabled={rowBusy} onClick={() => void deleteGapItem(item)}>删除</button>}
+                </div>
+              </article>
+            })
+          )}
+        </>}
         {libraryView === 'files' && sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
-        {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter('')}}>清空筛选</button></div>}
+        {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter(''); setOnlyReviewFilter(false)}}>清空筛选</button></div>}
         {libraryView === 'files' && filteredSources.map(source => <article className="source" key={source.id}>
-          <div><strong>{source.filename}</strong><p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p><p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>{source.collection_key && <small>采集资料集 {source.collection_key}</small>}{source.parse_error && <p>{source.parse_error}</p>}</div>
+          <div>
+            <strong>{source.filename}</strong>
+            <p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p>
+            <p>{statuses[source.parse_status] ?? source.parse_status} · {source.documents} 份文档 · {source.chunks} 条切片</p>
+            {source.collection_key && <small>采集资料集 {source.collection_key}</small>}
+            {source.parse_error && <p className="task-error">{source.parse_error}</p>}
+            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
+          </div>
           <div className="actions">
+            {managing && source.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'source', id: source.id, title: source.filename, onlyReview: true})}>核对片段（{source.review_chunks}）</button>}
             <button onClick={() => {setDetailId(source.id); setEditing(undefined)}}>详情与版本</button>
             <a href={apiUrl('/sources/') + source.id + '/file'}>原文件</a>
             {managing && !['foodmate', 'managed_bundle', 'collection'].includes(source.source_type) && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? []), '/sources/'+source.id+'/replacement'); event.target.value = ''}}/></label>}
@@ -709,6 +1907,204 @@ function App({user}: {user: User}) {
       </section>}
       </div>
     </main>
+    {duplicatePrompt && <ResourceModal label="检测到疑似已有旧版资料" onClose={() => void resolveDuplicatePrompt('cancel')}>
+      {(() => {
+        const selectedCandidate = duplicatePrompt.candidates.find(item => duplicateCandidateKey(item) === duplicatePrompt.selectedKey) ?? duplicatePrompt.candidates[0]
+        const canReplaceSelected = Boolean(selectedCandidate?.can_replace)
+        return <section className="resource-panel duplicate-modal" aria-label="上传新版防呆提醒">
+          <div className="resource-panel-head">
+            <div>
+              <span className="eyebrow">防呆版本提醒 · 避免新旧并存</span>
+              <h2>检测到库中可能已存在旧版资料</h2>
+              <p>待上传文件：{duplicatePrompt.file.name}</p>
+            </div>
+            <button type="button" className="quiet-button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('cancel')}>取消 ×</button>
+          </div>
+          <div className="resource-panel-body">
+            <div className="duplicate-warning-banner" role="alert">
+              库中已存在《{selectedCandidate.title}》，直接上传会与旧版并存；是否改为上传为该资料的新版本（发布后自动停用旧版）？
+            </div>
+            <div className="duplicate-candidate-list" role="radiogroup" aria-label="匹配到的已有资料">
+              {duplicatePrompt.candidates.map(candidate => {
+                const candidateKey = duplicateCandidateKey(candidate)
+                const checked = candidateKey === duplicateCandidateKey(selectedCandidate)
+                return <label key={candidateKey} className={'duplicate-candidate-card' + (checked ? ' selected' : '')}>
+                  <input
+                    type="radio"
+                    name="duplicate-target"
+                    checked={checked}
+                    onChange={() => setDuplicatePrompt(prev => prev ? {...prev, selectedKey: candidateKey} : prev)}
+                  />
+                  <div className="duplicate-candidate-info">
+                    <strong>{candidate.title}</strong>
+                    <small>
+                      {[
+                        candidate.standard_no && `标准号：${candidate.standard_no}`,
+                        `原文件：${candidate.filename}`,
+                        sourceChannels[candidate.source_type] ? `来源：${sourceChannels[candidate.source_type]}` : '',
+                      ].filter(Boolean).join(' · ')}
+                    </small>
+                    <div className="resource-badges">
+                      {candidate.match_reasons.map(reason => <span key={reason} className="duplicate-reason-tag">{reason}</span>)}
+                      {candidate.can_replace
+                        ? <span data-state="published">支持作为新版本替换</span>
+                        : <span data-state="draft">{candidate.has_newer_version ? '已有更新版本，请在最新版本上替换' : '属于多文档资料包，不支持单文件替换'}</span>}
+                    </div>
+                  </div>
+                </label>
+              })}
+            </div>
+          </div>
+          <div className="resource-panel-footer">
+            <span>{canReplaceSelected ? '选择「作为新版本上传」将在新版发布后自动停用旧版' : '当前命中项属于资料包或已有后续版本，仅可独立上传或取消'}</span>
+            <div className="actions">
+              <button type="button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('cancel')}>取消上传</button>
+              <button type="button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('independent')}>仍作为独立新文件上传</button>
+              <button type="button" className="primary" disabled={uploading || !canReplaceSelected} onClick={() => void resolveDuplicatePrompt('replace')}>作为新版本上传</button>
+            </div>
+          </div>
+        </section>
+      })()}
+    </ResourceModal>}
+    {editingDoc && <ResourceModal label="编辑文档元数据" onClose={() => setEditingDoc(undefined)}>
+      <DocumentMetadataModal
+        doc={editingDoc}
+        onClose={() => setEditingDoc(undefined)}
+        onSaved={async updated => {
+          setDocuments(prev => prev.map(item => item.id === updated.id ? updated : item))
+          setEditingDoc(undefined)
+          setNotice(`已保存《${updated.title}》的文档元数据。`)
+          await refreshAllLibrary().catch(() => undefined)
+        }}
+      />
+    </ResourceModal>}
+    {reviewTarget && <ResourceModal label="核对与编辑知识切片" onClose={() => setReviewTarget(undefined)}>
+      <ChunkReviewModal
+        target={reviewTarget}
+        onClose={() => setReviewTarget(undefined)}
+        onChanged={async () => {
+          await refreshAllLibrary().catch(() => undefined)
+        }}
+      />
+    </ResourceModal>}
+    {warningDetail && (() => {
+      const detailTier = resolveWarningTier(warningDetail)
+      const detailIsAdvisory = detailTier === 'advisory'
+      const detailAdvisoryReason = resolveAdvisoryReason(warningDetail)
+      return <ResourceModal label={detailIsAdvisory ? '黄色参考提醒详情' : '食品安全风险预警详情'} onClose={() => setWarningDetail(undefined)}>
+      <section className="resource-panel warning-detail-modal">
+        <div className="resource-panel-head">
+          <div>
+            <div className="resource-badges">
+              {detailIsAdvisory ? (
+                <>
+                  <span className="warning-tier-badge advisory">黄色参考提醒</span>
+                  <span className="warning-tier-unverified">参考提醒·待核实</span>
+                </>
+              ) : (
+                <span className="warning-tier-badge formal">红色正式预警</span>
+              )}
+              {warningDetail.payload.seasoning && <span data-state="published">调味品相关</span>}
+              <span>发布于 {formatWarningTime(warningDetail.published_at)}</span>
+            </div>
+            <h2>{[warningDetail.payload.region, warningDetail.payload.food].filter(Boolean).join(' · ')}</h2>
+            {warningDetail.title && <p>相关新闻：{warningDetail.title}</p>}
+          </div>
+          <button type="button" className="quiet-button" onClick={() => setWarningDetail(undefined)}>关闭 ×</button>
+        </div>
+        <div className="resource-panel-body">
+          {detailIsAdvisory && detailAdvisoryReason && (
+            <div className="warning-advisory-banner" role="note" aria-label="黄色参考提醒风险影响提示">
+              <strong>参考提醒·待核实 · 风险影响提示</strong>
+              <p>{detailAdvisoryReason}</p>
+            </div>
+          )}
+          <dl className="citation-details">
+            <div><dt>事件摘要</dt><dd>{warningDetail.payload.summary}</dd></div>
+            <div><dt>涉及企业</dt><dd>{warningDetail.payload.company || (detailIsAdvisory ? '早期线索暂未明确（待核实）' : '原文未明确')}</dd></div>
+            <div><dt>涉及批次 / 范围</dt><dd>{warningDetail.payload.batch || (detailIsAdvisory ? '尚无官方抽检批次（以原文线索范围为准）' : '以新闻描述的涉事产品为限')}</dd></div>
+            <div><dt>风险因素</dt><dd>{warningDetail.payload.factor}</dd></div>
+            {warningDetail.payload.risks && warningDetail.payload.risks.length > 0 && (
+              <div>
+                <dt>风险分类</dt>
+                <dd>
+                  {warningDetail.payload.risks.map((r, i) => (
+                    <div key={i}><strong>{warningRiskLabels[r.category] || r.category}（{r.subtype}）</strong>：{r.note}</div>
+                  ))}
+                </dd>
+              </div>
+            )}
+            <div><dt>可能影响</dt><dd>{warningDetail.payload.impact || '原文未明确'}</dd></div>
+            <div><dt>关注事项</dt><dd>{warningDetail.payload.advice || (detailIsAdvisory ? '建议结合对应国标控制指标提前开展原料预防排查，并关注后续官方通报' : '关注后续监管通报及涉事产品信息')}</dd></div>
+          </dl>
+          <h3>原文证据摘录</h3>
+          <div className="excerpt">{warningDetail.payload.evidence}</div>
+          <h3>关联知识库法规与标准依据</h3>
+          {warningDetail.payload.kbBasis && <p className="warning-kb-basis">{warningDetail.payload.kbBasis}</p>}
+          {warningDetail.payload.kbReferences && warningDetail.payload.kbReferences.length > 0 ? (
+            <div className="warning-kb-refs">
+              {warningDetail.payload.kbReferences.map((ref, idx) => (
+                <div className="warning-kb-ref-card" key={idx}>
+                  <div className="warning-kb-ref-head">
+                    <strong>{ref.standard_no && !ref.title.includes(ref.standard_no) ? `${ref.standard_no} ${ref.title}` : ref.title}</strong>
+                    <span>{[ref.clause_no, ref.status].filter(Boolean).join(' · ')}</span>
+                  </div>
+                  <CollapsibleKbRefText content={ref.content} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            !warningDetail.payload.kbBasis && <p>未匹配到专项入库法规标准条款，当前仅依据新闻正文分析。</p>
+          )}
+          {warningDetail.sources && warningDetail.sources.length > 0 && (
+            <>
+              <h3>原文来源链接</h3>
+              <div className="warning-modal-sources">
+                {warningDetail.sources.map(src => (
+                  <a key={src.url} href={src.url} target="_blank" rel="noreferrer">{src.title || src.url} ↗</a>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+        <div className="resource-panel-footer">
+          <span>
+            {detailIsAdvisory
+              ? '尚未实锤 · 带入线索分析原料风险、对应国标与预防排查建议'
+              : '一键带入事件背景查核标准限量与《食品安全法》处置依据'}
+          </span>
+          <div className="actions">
+            <button type="button" onClick={() => setWarningDetail(undefined)}>关闭</button>
+            <button
+              type="button"
+              className={'primary' + (detailIsAdvisory ? ' advisory-ask-primary' : '')}
+              disabled={busy}
+              onClick={() =>
+                askFromWarningAlert({
+                  id: warningDetail.id,
+                  title: warningDetail.title,
+                  alertTier: detailTier,
+                  advisoryReason: detailAdvisoryReason,
+                  food: warningDetail.payload.food,
+                  region: warningDetail.payload.region,
+                  company: warningDetail.payload.company,
+                  batch: warningDetail.payload.batch,
+                  factor: warningDetail.payload.factor,
+                  summary: warningDetail.payload.summary,
+                  evidence: warningDetail.payload.evidence,
+                  seasoning: warningDetail.payload.seasoning,
+                  kbBasis: warningDetail.payload.kbBasis,
+                  kbReferences: warningDetail.payload.kbReferences,
+                })
+              }
+            >
+              {detailIsAdvisory ? '围绕此线索向问答系统提问' : '围绕此事件向问答系统提问'}
+            </button>
+          </div>
+        </div>
+      </section>
+    </ResourceModal>
+    })()}
     {historyOpen && <ResourceModal label="搜索会话历史" onClose={() => setHistoryOpen(false)}><ChatHistory onClose={() => setHistoryOpen(false)} onOpen={id => {setHistoryOpen(false); void openChat(id)}}/></ResourceModal>}
     {recoveryOpen && <ResourceModal label="账号恢复码" onClose={()=>setRecoveryOpen(false)}><RecoveryForm close={()=>setRecoveryOpen(false)}/></ResourceModal>}
     {passwordOpen && <ResourceModal label="修改密码" onClose={() => setPasswordOpen(false)}><PasswordForm /></ResourceModal>}
@@ -718,11 +2114,386 @@ function App({user}: {user: User}) {
       <CitationDetails citation={citation} />
       {citation.data_issue && <p className="task-error">{citation.data_issue}</p>}
       <div className="excerpt">{citation.content}</div>
-      {citation.file_uri && /^https?:\/\//i.test(citation.file_uri)
-        ? <a href={citation.file_uri} target="_blank" rel="noreferrer">打开来源网页 ↗</a>
-        : <a href={apiUrl('/sources/') + citation.source_id + '/file'}>下载原文件 ↓</a>}
+      <div className="evidence-actions">
+        {citation.file_uri && /^https?:\/\//i.test(citation.file_uri)
+          ? <a className="evidence-action-link" href={citation.file_uri} target="_blank" rel="noreferrer">打开来源网页（外部链接）↗</a>
+          : <a className="evidence-action-link" href={apiUrl('/sources/') + citation.source_id + '/file'}>下载原文件 ↓</a>}
+        {citation.document_id && (
+          <button type="button" className="evidence-clauses-btn" onClick={() => setClausesDocId(citation.document_id!)}>
+            查看本文件全部入库条款
+          </button>
+        )}
+      </div>
     </aside>}
+    {clausesDocId && <ResourceModal label="本文件全部入库条款" onClose={() => setClausesDocId(undefined)}>
+      <DocumentClausesModal docId={clausesDocId} onClose={() => setClausesDocId(undefined)} />
+    </ResourceModal>}
   </div>
+}
+
+function DocumentClausesModal({docId, onClose}: {docId: string; onClose: () => void}) {
+  const [data, setData] = useState<PublishedDocumentClauses>()
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [keyword, setKeyword] = useState('')
+
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError('')
+    void api<PublishedDocumentClauses>(`/kb/documents/${docId}/clauses`)
+      .then(value => {if (active) setData(value)})
+      .catch(cause => {if (active) setError(cause instanceof Error ? cause.message : '加载入库条款失败。')})
+      .finally(() => {if (active) setLoading(false)})
+    return () => {active = false}
+  }, [docId])
+
+  const needle = keyword.trim().toLowerCase()
+  const filteredClauses = (data?.clauses ?? []).filter(item =>
+    !needle || [item.clause_no, item.heading_path, item.position, item.content].filter(Boolean).join(' ').toLowerCase().includes(needle)
+  )
+
+  return <section className="resource-panel chunk-review-panel" aria-label="站内查阅全部入库条款">
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">站内原文兜底查阅 · 已发布核准条款</span>
+        <h2>{data?.document.title || '正在加载文档…'}</h2>
+        {data?.document && (
+          <p>
+            {[
+              data.document.standard_no && `文号：${data.document.standard_no}`,
+              data.document.status && `状态：${data.document.status}`,
+              data.document.publish_date && `发布：${data.document.publish_date}`,
+              data.document.effective_date && `实施：${data.document.effective_date}`,
+            ].filter(Boolean).join(' · ')}
+          </p>
+        )}
+      </div>
+      <button type="button" className="quiet-button" onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body">
+      {error && <div className="alert" role="alert">{error}</div>}
+      {loading ? <p role="status">正在加载本文件全部入库条款…</p> : data ? (
+        <>
+          <div className="chunk-review-toolbar">
+            <div className="library-search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+              <input aria-label="在本文件条款中检索" placeholder="在本文件条款中搜索关键词或条款号…" value={keyword} onChange={e => setKeyword(e.target.value)} />
+              {keyword && <button type="button" aria-label="清空条款搜索" onClick={() => setKeyword('')}>×</button>}
+            </div>
+            <small>显示 {filteredClauses.length} / 共 {data.total} 条已发布切片</small>
+          </div>
+          {filteredClauses.length === 0 ? (
+            <div className="library-empty"><strong>未找到匹配的条款</strong><p>可清空搜索词查看本文件全部入库内容。</p></div>
+          ) : (
+            <div className="clauses-reader-list">
+              {filteredClauses.map(clause => (
+                <article className="clause-reader-card" key={clause.id}>
+                  <div className="clause-reader-head">
+                    <strong>{[clause.heading_path, clause.clause_no, clause.position].filter(Boolean).join(' · ') || `片段 #${clause.seq}`}</strong>
+                    <small>#{clause.seq}{clause.page_no ? ` · 第 ${clause.page_no} 页` : ''}</small>
+                  </div>
+                  <div className="clause-reader-content">{clause.content}</div>
+                </article>
+              ))}
+            </div>
+          )}
+        </>
+      ) : null}
+    </div>
+    <div className="resource-panel-footer">
+      <span>
+        {data?.document.file_uri && /^https?:\/\//i.test(data.document.file_uri)
+          ? <a href={data.document.file_uri} target="_blank" rel="noreferrer">打开外部来源网页 ↗</a>
+          : data?.document.source_id
+          ? <a href={apiUrl('/sources/') + data.document.source_id + '/file'}>下载原文件 ↓</a>
+          : '站内已发布条款只读预览'}
+      </span>
+      <button type="button" className="primary" onClick={onClose}>关闭</button>
+    </div>
+  </section>
+}
+
+function DocumentMetadataModal({doc, onClose, onSaved}: {doc: LibraryDocument; onClose: () => void; onSaved: (updated: LibraryDocument) => Promise<void> | void}) {
+  const [title, setTitle] = useState(doc.title)
+  const [standardNo, setStandardNo] = useState(doc.standard_no ?? '')
+  const [authorityLevel, setAuthorityLevel] = useState(doc.authority_level ?? '')
+  const [category, setCategory] = useState(doc.raw_category ?? doc.category ?? '')
+  const [versionLabel, setVersionLabel] = useState(doc.version_label ?? '')
+  const [status, setStatus] = useState(documentStatuses.includes(doc.status) ? doc.status : '页面未明示')
+  const [publishDate, setPublishDate] = useState(doc.publish_date ?? '')
+  const [effectiveDate, setEffectiveDate] = useState(doc.effective_date ?? '')
+  const [withdrawnDate, setWithdrawnDate] = useState(doc.withdrawn_date ?? '')
+  const [scopeText, setScopeText] = useState(doc.scope_text ?? '')
+  const [fileUri, setFileUri] = useState(doc.file_uri ?? '')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (saving) return
+    if (!title.trim()) {
+      setError('文档标题不能为空。')
+      return
+    }
+    if (publishDate && effectiveDate && publishDate > effectiveDate) {
+      setError('发布日期不能晚于实施日期。')
+      return
+    }
+    if (publishDate && withdrawnDate && publishDate > withdrawnDate) {
+      setError('废止日期不能早于发布日期。')
+      return
+    }
+    if (effectiveDate && withdrawnDate && effectiveDate > withdrawnDate) {
+      setError('废止日期不能早于实施日期。')
+      return
+    }
+    const cleanedFileUri = fileUri.trim()
+    if (cleanedFileUri) {
+      try {
+        const parsed = new URL(cleanedFileUri)
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+          setError('来源网页链接须为有效的 http:// 或 https:// 地址，且不能包含账号密码。')
+          return
+        }
+      } catch {
+        setError('来源网页链接格式无效，请输入完整的 http:// 或 https:// 网址。')
+        return
+      }
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const updated = await api<LibraryDocument>('/documents/' + doc.id, json('PATCH', {
+        title: title.trim(),
+        standard_no: standardNo.trim() || null,
+        authority_level: authorityLevel || null,
+        category: category.trim() || null,
+        version_label: versionLabel.trim() || null,
+        status,
+        publish_date: publishDate || null,
+        effective_date: effectiveDate || null,
+        withdrawn_date: withdrawnDate || null,
+        scope_text: scopeText.trim() || null,
+        file_uri: cleanedFileUri || null,
+      }))
+      await onSaved(updated)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '保存元数据失败。')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <form className="resource-panel" onSubmit={e => void submit(e)}>
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">单篇知识文档维护</span>
+        <h2>编辑文档元数据</h2>
+        <p>所属资料包：{doc.filename}</p>
+      </div>
+      <button type="button" className="quiet-button" disabled={saving} onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body resource-form">
+      {error && <div className="alert full-width" role="alert">{error}</div>}
+      <label className="full-width">文档标题
+        <input aria-label="文档标题" required maxLength={500} value={title} disabled={saving} onChange={e => setTitle(e.target.value)} />
+      </label>
+      <label>文号 / 标准编号
+        <input aria-label="文号或标准编号" maxLength={200} placeholder="如 GB 2719-2018、主席令第二十一号" value={standardNo} disabled={saving} onChange={e => setStandardNo(e.target.value)} />
+      </label>
+      <label>版本标识
+        <input aria-label="版本标识" maxLength={200} placeholder="如 2025年修订版" value={versionLabel} disabled={saving} onChange={e => setVersionLabel(e.target.value)} />
+      </label>
+      <label>效力层级
+        <select aria-label="效力层级" value={authorityLevel} disabled={saving} onChange={e => setAuthorityLevel(e.target.value)}>
+          <option value="">未指定</option>
+          {authorityLevels.map(level => <option key={level} value={level}>{level}</option>)}
+        </select>
+      </label>
+      <label>业务分类
+        <input aria-label="业务分类" list="kb-doc-categories" maxLength={200} placeholder="如 国家标准/酱油、通用基础、调味品技术文章" value={category} disabled={saving} onChange={e => setCategory(e.target.value)} />
+        <datalist id="kb-doc-categories">
+          {catalogCategories.map(item => <option key={item} value={item} />)}
+        </datalist>
+      </label>
+      <label>效力状态
+        <select aria-label="效力状态" value={status} disabled={saving} onChange={e => setStatus(e.target.value)}>
+          {documentStatuses.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+      </label>
+      <label>发布日期
+        <input aria-label="发布日期" type="date" value={publishDate} disabled={saving} onChange={e => setPublishDate(e.target.value)} />
+      </label>
+      <label>实施日期
+        <input aria-label="实施日期" type="date" value={effectiveDate} disabled={saving} onChange={e => setEffectiveDate(e.target.value)} />
+      </label>
+      <label>废止日期
+        <input aria-label="废止日期" type="date" value={withdrawnDate} disabled={saving} onChange={e => setWithdrawnDate(e.target.value)} />
+      </label>
+      <label className="full-width">来源网页链接（可选，留空清除外链）
+        <input aria-label="来源网页链接" type="url" maxLength={2000} placeholder="https://down.foodmate.net/standard/sort/3/53161.html" value={fileUri} disabled={saving} onChange={e => setFileUri(e.target.value)} />
+        <small>仅支持 http:// 或 https:// 公开链接，禁止包含账号密码；若原外部网站失效可在此在线修正。</small>
+      </label>
+      <label className="full-width">适用范围 / 内容摘要
+        <textarea aria-label="适用范围" rows={4} maxLength={5000} placeholder="填写法规或标准的适用产品类别、地域范围或文献核心摘要…" value={scopeText} disabled={saving} onChange={e => setScopeText(e.target.value)} />
+      </label>
+    </div>
+    <div className="resource-panel-footer">
+      <span>保存后将写入审计日志，问答时效判断立即按新元数据生效</span>
+      <div className="actions">
+        <button type="button" disabled={saving} onClick={onClose}>取消</button>
+        <button className="primary" disabled={saving}>{saving ? '正在保存…' : '保存元数据'}</button>
+      </div>
+    </div>
+  </form>
+}
+
+function ChunkReviewModal({target, onClose, onChanged}: {target: ChunkReviewTarget; onClose: () => void; onChanged: () => Promise<void>}) {
+  const [onlyReview, setOnlyReview] = useState(target.onlyReview)
+  const [chunks, setChunks] = useState<KnowledgeChunk[]>([])
+  const [drafts, setDrafts] = useState<Record<string, {content: string; heading_path: string; clause_no: string}>>({})
+  const [loading, setLoading] = useState(true)
+  const [savingId, setSavingId] = useState<string>()
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  async function load(only: boolean, clearedId?: string) {
+    setLoading(true)
+    setError('')
+    try {
+      const url = target.kind === 'source'
+        ? `/sources/${target.id}/review-chunks?include_all=${!only}`
+        : `/documents/${target.id}/chunks?only_review=${only}`
+      const rows = await api<KnowledgeChunk[]>(url)
+      setChunks(rows)
+      setDrafts(previous => {
+        const next = {...previous}
+        if (clearedId) delete next[clearedId]
+        for (const row of rows) {
+          if (!next[row.id]) {
+            next[row.id] = {
+              content: row.content,
+              heading_path: row.heading_path ?? '',
+              clause_no: row.clause_no ?? '',
+            }
+          }
+        }
+        return next
+      })
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '加载知识切片失败。')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void load(onlyReview)
+  }, [target.kind, target.id, onlyReview])
+
+  function updateDraft(id: string, patch: Partial<{content: string; heading_path: string; clause_no: string}>) {
+    setDrafts(prev => ({
+      ...prev,
+      [id]: {...(prev[id] ?? {content: '', heading_path: '', clause_no: ''}), ...patch},
+    }))
+  }
+
+  async function saveChunk(chunk: KnowledgeChunk, approve: boolean) {
+    const draft = drafts[chunk.id]
+    if (!draft || !draft.content.trim()) {
+      setError('片段正文不能为空。')
+      return
+    }
+    setSavingId(chunk.id)
+    setError('')
+    setNotice('')
+    try {
+      await api('/chunks/' + chunk.id, json('PATCH', {
+        content: draft.content,
+        heading_path: draft.heading_path,
+        clause_no: draft.clause_no,
+        approve,
+      }))
+      setNotice(approve ? `已确认修正并放行「${chunk.position}」，关键词索引与语义向量已实时更新。` : `已保存「${chunk.position}」的修改草稿。`)
+      await load(onlyReview, chunk.id)
+      await onChanged()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '保存切片失败。')
+    } finally {
+      setSavingId(undefined)
+    }
+  }
+
+  return <section className="resource-panel chunk-review-panel" aria-label="知识切片核对与编辑">
+    <div className="resource-panel-head">
+      <div>
+        <span className="eyebrow">{target.kind === 'source' ? '按资料包核对切片' : '按单篇文档核对切片'}</span>
+        <h2>{target.title}</h2>
+        <p>{onlyReview ? '当前展示待核对的隔离片段，确认修正并放行后将立即加入问答检索。' : '当前展示全部知识切片，可在线校对正文与章节位置。'}</p>
+      </div>
+      <button type="button" className="quiet-button" disabled={!!savingId} onClick={onClose}>关闭 ×</button>
+    </div>
+    <div className="resource-panel-body">
+      <div className="chunk-review-toolbar">
+        <div className="actions">
+          <button type="button" className={onlyReview ? 'primary' : undefined} aria-pressed={onlyReview} disabled={loading || !!savingId} onClick={() => setOnlyReview(true)}>仅看待核对</button>
+          <button type="button" className={!onlyReview ? 'primary' : undefined} aria-pressed={!onlyReview} disabled={loading || !!savingId} onClick={() => setOnlyReview(false)}>查看全部切片</button>
+        </div>
+        <small>共 {chunks.length} 条{onlyReview ? '待核对' : ''}切片</small>
+      </div>
+      {error && <div className="alert" role="alert">{error}</div>}
+      {notice && <div className="notice" role="status">{notice}</div>}
+      {loading ? <p role="status">正在加载切片…</p> : chunks.length === 0 ? (
+        <div className="library-empty">
+          <strong>{onlyReview ? '当前已无待核对片段' : '暂无切片记录'}</strong>
+          <p>{onlyReview ? '全部异常片段均已确认放行并参与问答检索，可切换「查看全部切片」核查正文。' : '该文档尚未生成可用切片。'}</p>
+        </div>
+      ) : (
+        <div className="chunk-review-list">
+          {chunks.map(chunk => {
+            const draft = drafts[chunk.id] ?? {content: chunk.content, heading_path: chunk.heading_path ?? '', clause_no: chunk.clause_no ?? ''}
+            const busy = savingId === chunk.id
+            return <article className={'chunk-card' + (chunk.review_reason ? ' needs-review' : '')} key={chunk.id}>
+              <div className="chunk-card-head">
+                <div>
+                  <strong>{[chunk.standard_no, chunk.document_title].filter(Boolean).join(' · ')}</strong>
+                  <small>序号 #{chunk.seq} · 位置：{chunk.position}{chunk.page_no ? ` · 第 ${chunk.page_no} 页` : ''}</small>
+                </div>
+                <div className="resource-badges">
+                  {chunk.review_reason
+                    ? <span data-chunk-state="review">待核对隔离中</span>
+                    : <span data-state="published">{chunk.reviewed_by ? `已核对放行（${chunk.reviewed_by}）` : '正常参与检索'}</span>}
+                </div>
+              </div>
+              {chunk.review_reason && <div className="chunk-review-alert">原待核对原因：{chunk.review_reason}</div>}
+              <div className="resource-form chunk-edit-grid">
+                <label>章节路径
+                  <input aria-label={`章节路径 ${chunk.position}`} value={draft.heading_path} disabled={busy} onChange={e => updateDraft(chunk.id, {heading_path: e.target.value})} placeholder="如 3.3 理化指标 / 表2" />
+                </label>
+                <label>条款号
+                  <input aria-label={`条款号 ${chunk.position}`} value={draft.clause_no} disabled={busy} onChange={e => updateDraft(chunk.id, {clause_no: e.target.value})} placeholder="如 第三条（可选）" />
+                </label>
+                <label className="full-width">切片正文
+                  <textarea aria-label={`切片正文 ${chunk.position}`} rows={5} value={draft.content} disabled={busy} onChange={e => updateDraft(chunk.id, {content: e.target.value})} />
+                </label>
+              </div>
+              <div className="chunk-card-actions">
+                {chunk.review_reason && <button type="button" disabled={busy || !draft.content.trim()} onClick={() => void saveChunk(chunk, false)}>仅保存草稿</button>}
+                <button type="button" className="primary" disabled={busy || !draft.content.trim()} onClick={() => void saveChunk(chunk, true)}>
+                  {busy ? '正在重算索引…' : chunk.review_reason ? '确认修正并放行' : '保存切片修改'}
+                </button>
+              </div>
+            </article>
+          })}
+        </div>
+      )}
+    </div>
+    <div className="resource-panel-footer">
+      <span>放行后自动重算 BGE 语义向量与全文关键词索引</span>
+      <button type="button" onClick={onClose}>完成关闭</button>
+    </div>
+  </section>
 }
 
 function ChatHistory({onOpen,onClose}: {onOpen:(id:string)=>void;onClose:()=>void}) {
@@ -886,7 +2657,7 @@ function UserManagement({self}:{self:string}) {
     <form className="account-form" onSubmit={async e => {
       e.preventDefault(); const form = e.currentTarget; const data = new FormData(form)
       try {await api('/users', json('POST', Object.fromEntries(data))); form.reset(); setError(''); await refresh()} catch(e) {setError((e as Error).message)}
-    }}><input name="username" placeholder="账号" required maxLength={64}/><input name="password" type="password" placeholder="初始密码（至少10位）" required minLength={10} maxLength={128}/><select name="role">{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><button className="primary">创建账号</button></form>
+    }}><input name="username" placeholder="账号" required maxLength={64}/><input name="password" type="password" placeholder="初始密码（至少10位）" required minLength={10} maxLength={128}/><select name="role" aria-label="角色">{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select><button className="primary">创建账号</button></form>
     {notice && <p role="status">{notice}</p>}
     {account && <ResourceModal label={resetMode?'重置密码':'调整角色'} onClose={() => !saving && setAccount(undefined)}>
       <form className="resource-panel" onSubmit={async e=>{
@@ -905,7 +2676,7 @@ function UserManagement({self}:{self:string}) {
           {resetMode ? <>
             <label className="full-width">新密码<input required name="password" type="password" placeholder="至少 10 个字符" minLength={10} maxLength={128} autoComplete="new-password"/></label>
             <label className="full-width">确认新密码<input required name="confirm" type="password" maxLength={128} autoComplete="new-password"/></label>
-          </> : <label className="full-width">角色<select name="role" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label>}
+          </> : <label className="full-width">角色<select name="role" aria-label="调整角色选项" defaultValue={account.role}>{Object.entries(roles).map(([key,value]) => <option key={key} value={key}>{value}</option>)}</select></label>}
           <small className="full-width">保存后，该账号的所有设备将退出登录，原恢复码将失效。</small>
           {error && <p role="alert" className="full-width">{error}</p>}
         </div>
@@ -929,11 +2700,12 @@ function Entry() {
   const [registering, setRegistering] = useState(false)
   const [user, setUser] = useState<User>()
   const [setup, setSetup] = useState(false)
+  const [allowSelfRegister, setAllowSelfRegister] = useState(true)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => {void (async () => {
-    try {const state = await api<{setup_required:boolean}>('/auth/state'); setSetup(state.setup_required)
+    try {const state = await api<{setup_required:boolean; allow_self_register?:boolean}>('/auth/state'); setSetup(state.setup_required); setAllowSelfRegister(state.allow_self_register !== false)
       if (!state.setup_required) {const response = await fetch(apiUrl('/auth/me')); if (response.ok) setUser(await response.json()); else if (response.status !== 401) throw new Error('无法获取登录状态')}
     } catch(e) {setError((e as Error).message)} finally {setLoading(false)}
   })()}, [])
@@ -965,8 +2737,8 @@ function Entry() {
       setUser(await api<User>('/auth/me'))
     } catch (e) {
       setError((e as Error).message)
-      const state = await api<{setup_required: boolean}>('/auth/state').catch(() => undefined)
-      if (state) setSetup(state.setup_required)
+      const state = await api<{setup_required: boolean; allow_self_register?: boolean}>('/auth/state').catch(() => undefined)
+      if (state) {setSetup(state.setup_required); setAllowSelfRegister(state.allow_self_register !== false)}
     } finally {
       setSubmitting(false)
     }
@@ -982,8 +2754,8 @@ function Entry() {
     <button className="primary" disabled={submitting}>{submitting ? '正在处理…' : resetting ? '重置密码并登录' : setup ? '创建管理员并登录' : registering ? '注册并登录' : '登录'}</button>
     {!setup && <div className="login-switch">
       {creating ? <button type="button" disabled={submitting} onClick={() => {setError('');setResetting(false);setRegistering(false)}}>返回登录</button> :
-        <><button type="button" disabled={submitting} onClick={() => {setError('');setRegistering(true)}}>创建员工账号</button>
-        <span aria-hidden="true"> · </span><button type="button" disabled={submitting} onClick={() => {setError('');setResetting(true)}}>忘记密码？</button></>}
+        <>{allowSelfRegister && <><button type="button" disabled={submitting} onClick={() => {setError('');setRegistering(true)}}>创建员工账号</button>
+        <span aria-hidden="true"> · </span></>}<button type="button" disabled={submitting} onClick={() => {setError('');setResetting(true)}}>忘记密码？</button></>}
     </div>}
   </form></div>
 }

@@ -20,13 +20,22 @@ import requests
 AGENT = "SeasoningResearchCollector/0.1"
 BEIJING = timezone(timedelta(hours=8))
 PART_LIMIT = 24 * 1024 * 1024
-COLLECTION_KEYS = {"foodmate": "foodmate-seasoning", "foodmate-product-standards": "foodmate-product-standards",
-                   "foodmate-laws-seasoning": "foodmate-regulations"}
+COLLECTION_KEYS = {
+    "foodmate": "foodmate-seasoning",
+    "foodmate-product-standards": "foodmate-product-standards",
+    "foodmate-laws-seasoning": "foodmate-regulations",
+    "foodmate-literature": "foodmate-literature",
+}
 LIMITS_REVIEW_NOTE = "来自食品伙伴网整理页，待对照标准原文核实适用范围、条款及效力。"
 STANDARDS_REVIEW_NOTE = "待审核人员对照正式标准原文和发布公告核实。"
 LAWS_REVIEW_NOTE = "待对照官方原文核对调味品适用范围和生效日期"
-COLLECTION_REVIEW_NOTES = {"foodmate": LIMITS_REVIEW_NOTE, "foodmate-product-standards": STANDARDS_REVIEW_NOTE,
-                           "foodmate-laws-seasoning": LAWS_REVIEW_NOTE}
+LITERATURE_REVIEW_NOTE = "来自公开食品科技与行业文献栏目，作为调味品技术参考信息，不作为强制执法依据。"
+COLLECTION_REVIEW_NOTES = {
+    "foodmate": LIMITS_REVIEW_NOTE,
+    "foodmate-product-standards": STANDARDS_REVIEW_NOTE,
+    "foodmate-laws-seasoning": LAWS_REVIEW_NOTE,
+    "foodmate-literature": LITERATURE_REVIEW_NOTE,
+}
 
 
 def write_report(output, report):
@@ -308,7 +317,7 @@ if __name__ == "__main__":
     if args.refresh_review:
         path = args.refresh_review
         if path.name != "records.csv" or path.parent.name not in COLLECTION_REVIEW_NOTES:
-            parser.error("仅支持三个正式采集目录中的 records.csv。")
+            parser.error("仅支持四个正式采集目录中的 records.csv。")
         with path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
             fields = reader.fieldnames or ()

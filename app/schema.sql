@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS app_user (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     username text UNIQUE NOT NULL,
     password_hash text NOT NULL,
-    role text NOT NULL CHECK (role IN ('user','admin')),
+    role text NOT NULL CHECK (role IN ('user','maintainer','admin')),
     active boolean NOT NULL DEFAULT true
 );
 ALTER TABLE app_user ADD COLUMN IF NOT EXISTS recovery_digest text;
@@ -17,12 +17,10 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'app_user'::regclass AND conname = 'app_user_role_check'
-          AND pg_get_constraintdef(oid) LIKE '%maintainer%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%maintainer%'
     ) THEN
-        DELETE FROM login_session WHERE user_id IN (SELECT id FROM app_user WHERE role = 'maintainer');
-        UPDATE app_user SET role = 'user' WHERE role = 'maintainer';
         ALTER TABLE app_user DROP CONSTRAINT app_user_role_check;
-        ALTER TABLE app_user ADD CONSTRAINT app_user_role_check CHECK (role IN ('user','admin'));
+        ALTER TABLE app_user ADD CONSTRAINT app_user_role_check CHECK (role IN ('user','maintainer','admin'));
     END IF;
 END $$;
 
@@ -73,9 +71,11 @@ CREATE INDEX IF NOT EXISTS kb_document_source_idx ON kb_document(source_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_document_idx ON kb_chunk(document_id);
 CREATE INDEX IF NOT EXISTS kb_chunk_keywords_idx ON kb_chunk USING gin(keywords);
 ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS review_reason text;
+ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS reviewed_at timestamptz;
+ALTER TABLE kb_chunk ADD COLUMN IF NOT EXISTS reviewed_by text;
 ALTER TABLE kb_document ADD COLUMN IF NOT EXISTS withdrawn_date date;
 UPDATE kb_chunk SET review_reason='表格单元格无法可靠分离，需对照原表核对。'
-WHERE review_reason IS NULL
+WHERE review_reason IS NULL AND reviewed_at IS NULL
   AND content ~* '(?:[≥≤]|[<>]=)[[:space:]]*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB[[:space:]]*[0-9])';
 
 CREATE TABLE IF NOT EXISTS chat_session (
@@ -130,3 +130,21 @@ CREATE TABLE IF NOT EXISTS qa_model_prompt (
 ALTER TABLE chat_session ADD COLUMN IF NOT EXISTS updated_at timestamptz;
 UPDATE chat_session SET updated_at=created_at WHERE updated_at IS NULL;
 ALTER TABLE chat_session ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE chat_session ADD COLUMN IF NOT EXISTS context_state jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS fallback_eligible boolean NOT NULL DEFAULT false;
+ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS web_fallback jsonb;
+
+CREATE TABLE IF NOT EXISTS kb_gap_log (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    normalized_key text UNIQUE NOT NULL,
+    sample_question text NOT NULL,
+    standard_no text,
+    product_topic text,
+    hit_count integer NOT NULL DEFAULT 1 CHECK (hit_count >= 1),
+    web_fallback_used boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'ignored')),
+    first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS kb_gap_log_status_hits_idx
+    ON kb_gap_log(status, hit_count DESC, last_seen_at DESC);

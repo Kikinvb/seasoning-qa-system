@@ -3,6 +3,8 @@ services:
     env_file:
       - path: ./.model.env
         required: false
+    environment:
+      INTERNAL_ALLOWED_HOSTS: app
     secrets:
       - warning_integration
   warning:
@@ -45,6 +47,7 @@ services:
       HOST: 0.0.0.0
       PORT: "3000"
       DATABASE_PATH: /app/data/food-safety.sqlite
+      KB_INTERNAL_URL: http://app:8000/api/internal/kb-references
     secrets:
       - warning_integration
     volumes:

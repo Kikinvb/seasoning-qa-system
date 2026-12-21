@@ -42,13 +42,14 @@
 | --- | --- |
 | `app/` | FastAPI 后端，负责账号与会话、资料导入、标准检索、问答和预警转发。数据库结构在 `app/schema.sql`。 |
 | `frontend/` | React 和 Vite 主界面，包含标准问答和开发者工作台。 |
-| `warning-integration/` | 将上游预警服务接入主系统的身份认证、界面和附件处理。 |
+| `warning-system/` | 风险预警独立子系统（Node.js / Express / React / SQLite），已直接纳入本仓库统一维护。 |
+| `warning-integration/` | 将预警服务接入主系统的身份认证、界面和附件处理。 |
 | `data/processed/` | 新部署可选的种子 CSV。当前四个分类资料包由部署数据库管理。 |
 | `data_collection/` | 独立采集食品伙伴网的调味品标准数据，保存原始网页、待核对 CSV 和运行报告。 |
 | `deploy/native/` | Ubuntu 部署所需的 systemd、Nginx 和环境配置模板。 |
 | `tests/` | 问答后端、知识库导入和部署配置的自动化测试。 |
 
-`compose.yaml` 启动问答服务和 PostgreSQL，`compose.warning.yaml` 加入风险预警服务。完整部署需要另行获取固定版本的上游预警源码，放在仓库根目录的 `warning-system/`。
+`compose.yaml` 启动问答服务和 PostgreSQL，`compose.warning.yaml` 加入风险预警服务。预警源码已直接包含在仓库根目录的 `warning-system/`，无需另行克隆外部仓库。
 
 ## 本地启动
 
@@ -59,15 +60,6 @@
 ```powershell
 git clone https://github.com/Kikinvb/seasoning-qa-system.git
 cd seasoning-qa-system
-```
-
-首次获取预警源码时切到下方固定提交。已有预警目录时先核对 `git -C warning-system rev-parse HEAD`。
-
-```powershell
-if (-not (Test-Path warning-system)) {
-  git clone https://github.com/xiaotianxucode/food-safety-warning-system.git warning-system
-  git -C warning-system checkout --detach 8fd7242599c870d1fea0c19baa334549e7e2f49a
-}
 ```
 
 准备本地环境文件和两服务共用的签名密钥。预警首次启动时关闭自动采集，便于先做人工试采。

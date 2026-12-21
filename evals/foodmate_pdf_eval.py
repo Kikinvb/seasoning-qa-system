@@ -38,20 +38,29 @@ def db_worker(payload):
                 WHERE s.collection_key = target.collection_key
                   AND d.extra->>'collection_document_id' = target.doc_id
             ))
+            OR (s.source_type = 'foodmate' AND d.external_doc_id = ANY(%s))
         )"""
-        target_values = (payload["hashes"], payload["collection_keys"], payload["doc_ids"])
+        target_values = (
+            payload["hashes"],
+            payload["collection_keys"],
+            payload["doc_ids"],
+            payload.get("seed_doc_ids", []),
+        )
         sources = conn.execute(
             f"""SELECT s.id AS source_id, s.filename, s.source_type, s.content_hash, s.collection_key,
                       s.publication, s.parse_status, s.archived_at,
                       d.extra->>'collection_document_id' AS collection_doc_id,
-                      d.id AS document_id, d.standard_no, d.title, d.publish_date, d.effective_date
+                      d.external_doc_id,
+                      d.id AS document_id, d.standard_no, d.title,
+                      d.publish_date, d.effective_date, d.withdrawn_date
                FROM kb_source s LEFT JOIN kb_document d ON d.source_id = s.id
                WHERE {target_filter}
                ORDER BY s.id, d.id""",
             target_values,
         ).fetchall()
         chunks = conn.execute(
-            f"""SELECT c.id, d.source_id, d.standard_no, d.title, s.filename, c.content, d.file_uri,
+            f"""SELECT c.id, d.id AS document_id, d.external_doc_id, d.source_id, d.standard_no,
+                      d.title, s.filename, c.content, d.file_uri,
                       c.page_no, c.position, c.heading_path, c.clause_no, c.seq, c.review_reason
                FROM kb_chunk c JOIN kb_document d ON d.id = c.document_id
                JOIN kb_source s ON s.id = d.source_id
@@ -70,9 +79,9 @@ def db_worker(payload):
             result = {"route": route}
             pipelines[case["id"]] = result
             conversation = case.get("conversation")
-            prior = [previous[conversation]] if conversation in previous else []
+            prior = list(previous.get(conversation, [])) if conversation else []
             if conversation:
-                previous[conversation] = question
+                previous.setdefault(conversation, []).append(question)
             if not payload["retrieve"]:
                 continue
             try:
@@ -91,18 +100,40 @@ def db_worker(payload):
     ))
 
 
+def collect_seed_doc_ids(targets):
+    seed_ids = []
+    for item in targets:
+        if "seed_doc_id" in item:
+            seed_ids.append(item["seed_doc_id"])
+        if "seed_doc_ids" in item:
+            seed_ids.extend(item["seed_doc_ids"])
+    return list(dict.fromkeys(seed_ids))
+
+
 def inspect_db(container, config, retrieval_only, timeout):
-    targets = config["targets"].values()
+    targets = list(config["targets"].values())
     collections = [item for item in targets if "collection_key" in item]
     payload = json.dumps({
         "hashes": [item["sha256"] for item in targets if "sha256" in item],
         "collection_keys": [item["collection_key"] for item in collections],
         "doc_ids": [item["doc_id"] for item in collections],
+        "seed_doc_ids": collect_seed_doc_ids(targets),
         "cases": config["cases"], "retrieve": retrieval_only,
     }, ensure_ascii=True)
+    bootstrap = (
+        "import json,sys; n=int(sys.stdin.buffer.readline()); "
+        "code=sys.stdin.buffer.read(n).decode('utf-8'); "
+        "payload=json.loads(sys.stdin.buffer.read().decode('utf-8')); "
+        "ns={'__name__':'__db_worker__','__file__':'/app/evals/foodmate_pdf_eval.py'}; "
+        "exec(compile(code,'foodmate_pdf_eval.py','exec'),ns); "
+        "ns['db_worker'](payload)"
+    )
+    code_bytes = Path(__file__).read_bytes()
+    payload_bytes = payload.encode("utf-8")
+    stdin_bytes = f"{len(code_bytes)}\n".encode("ascii") + code_bytes + payload_bytes
     command = ["docker", "exec", "-e", "PYTHONIOENCODING=utf-8", "-i", container,
-               "python", "-", "--db-worker", payload]
-    response = subprocess.run(command, input=Path(__file__).read_bytes(), capture_output=True, timeout=timeout)
+               "python", "-c", bootstrap]
+    response = subprocess.run(command, input=stdin_bytes, capture_output=True, timeout=timeout)
     output = response.stdout.decode("utf-8", errors="replace")
     for line in reversed(output.splitlines()):
         if line.startswith("KB_EVAL_JSON=") and response.returncode == 0:
@@ -174,12 +205,18 @@ def describe_evidence(items, index, actual_prompt):
     for rank, item in enumerate(items, 1):
         row = index.get(item.get("id"), {})
         if not row and item.get("position") == "标准发布日期与实施日期":
-            # The endpoint reports structured metadata; the PDF cover page is the expected source.
+            # The endpoint reports structured metadata; the PDF cover page or document metadata is the expected source.
             page_no = None
         else:
             position = PAGE.search(item.get("position") or "")
             page_no = row.get("page_no") or (int(position[1]) if position else None)
-        evidence = {**item, "rank": rank, "page_no": page_no}
+        evidence = {
+            **item,
+            "rank": rank,
+            "page_no": page_no,
+            "document_id": item.get("document_id") or row.get("document_id"),
+            "external_doc_id": item.get("external_doc_id") or row.get("external_doc_id"),
+        }
         if actual_prompt:
             evidence["model_content"] = item["content"][:2400]
         result.append(evidence)
@@ -190,22 +227,51 @@ def check(status, reason):
     return {"status": status, "reason": reason}
 
 
-def bound_match(evidence, item, source_ids, content_field="content"):
-    return (item.get("source_id") in source_ids[evidence["target"]]
+def is_external_optional_target(target_spec):
+    return "seed_doc_id" not in target_spec and "seed_doc_ids" not in target_spec
+
+
+def matches_target(source, target):
+    if "sha256" in target:
+        return source.get("content_hash") == target["sha256"]
+    if "seed_doc_id" in target:
+        return source.get("source_type") == "foodmate" and source.get("external_doc_id") == target["seed_doc_id"]
+    if "seed_doc_ids" in target:
+        return source.get("source_type") == "foodmate" and source.get("external_doc_id") in set(target["seed_doc_ids"])
+    return (source.get("collection_key") == target["collection_key"]
+            and source.get("collection_doc_id") == target["doc_id"])
+
+
+def bound_match(evidence, item, source_ids, doc_ids, index, content_field="content"):
+    target = evidence["target"]
+    item_doc_id = item.get("document_id") or index.get(item.get("id"), {}).get("document_id")
+    if doc_ids.get(target):
+        identity_ok = (item_doc_id in doc_ids[target]) if item_doc_id else (item.get("source_id") in source_ids[target])
+    else:
+        identity_ok = item.get("source_id") in source_ids[target]
+    return (identity_ok
             and ("pdf_page" not in evidence or item.get("page_no") == evidence["pdf_page"])
             and ("source_url" not in evidence or item.get("file_uri") == evidence["source_url"])
             and ("position" not in evidence or item.get("position") == evidence["position"])
             and matches(evidence["patterns"], item.get(content_field, "")))
 
 
-def matches_target(source, target):
-    if "sha256" in target:
-        return source.get("content_hash") == target["sha256"]
-    return (source.get("collection_key") == target["collection_key"]
-            and source.get("collection_doc_id") == target["doc_id"])
+def case_missing_external_sample(case, config, database):
+    if database.get("error"):
+        return False
+    published = [s for s in database.get("sources", []) if s["publication"] == "published"
+                 and s["parse_status"] == "ok" and s["archived_at"] is None]
+    for probe in case["evidence"]:
+        if not probe.get("required", True):
+            continue
+        spec = config["targets"][probe["target"]]
+        present = any(matches_target(s, spec) for s in published)
+        if not present and is_external_optional_target(spec):
+            return True
+    return False
 
 
-def evaluate_case(case, config, database, run, retrieval_only):
+def evaluate_case(case, config, database, run, retrieval_only, strict_targets=False):
     probes = case["evidence"]
     kind = case["kind"]
     published = [s for s in database.get("sources", []) if s["publication"] == "published"
@@ -214,26 +280,57 @@ def evaluate_case(case, config, database, run, retrieval_only):
         key: {s["source_id"] for s in published if matches_target(s, info)}
         for key, info in config["targets"].items()
     }
+    doc_ids = {
+        key: {s["document_id"] for s in published if s.get("document_id") and matches_target(s, info)}
+        for key, info in config["targets"].items()
+    }
     chunks = database.get("chunks", [])
     index = {item["id"]: item for item in chunks}
     matches_by_probe = [
-        [item for item in chunks if bound_match(probe, item, source_ids)] for probe in probes
+        [item for item in chunks if bound_match(probe, item, source_ids, doc_ids, index)] for probe in probes
     ]
-    all_targets_present = all(source_ids[p["target"]] for p in probes)
+    required_probes = [p for p in probes if p.get("required", True)]
+    all_targets_present = all(source_ids[p["target"]] for p in required_probes)
+    missing_only_external = (
+        not all_targets_present
+        and all(
+            source_ids[p["target"]] or is_external_optional_target(config["targets"][p["target"]])
+            for p in required_probes
+        )
+    )
     result = {
-        "case": case, "target_source_ids": {k: sorted(v) for k, v in source_ids.items() if k in {p["target"] for p in probes}},
+        "case": case,
+        "target_source_ids": {k: sorted(v) for k, v in source_ids.items() if k in {p["target"] for p in probes}},
         "index_matches": matches_by_probe,
     }
+
+    if not database.get("error") and missing_only_external and not strict_targets:
+        na_reason = "不适用（本地未安装该外部样本）"
+        result["index"] = check(NA, na_reason)
+        result["retrieval"] = check(NA, na_reason)
+        result["citation_support"] = check(NA, na_reason)
+        result["answer_quality"] = check(NA, na_reason)
+        result["faithfulness"] = check(NA, na_reason)
+        result["expected_route"] = None
+        result["observed_route"] = None
+        result["model_called"] = False
+        result["evidence_origin"] = na_reason
+        result["evidence"] = []
+        result["supporting_evidence_ranks"] = []
+        result["answer"] = ""
+        result["answer_citations"] = []
+        return result
 
     def supports_route(item):
         if kind == "implementation":
             target = probes[0]["target"]
             spec = config["targets"][target]
-            return (item.get("source_id") in source_ids[target]
+            id_ok = (item.get("id") in doc_ids[target]) if doc_ids.get(target) else (item.get("source_id") in source_ids[target])
+            return (id_ok
                     and normalized(item.get("standard_no")) == normalized(spec["standard_no"])
-                    and item.get("effective_date") == spec["expected_effective_at"]
+                    and str(item.get("effective_date")) == spec["expected_effective_at"]
                     and item.get("position") == "标准发布日期与实施日期")
-        return any(bound_match(probe, item, source_ids, "model_content" if "model_content" in item else "content")
+        return any(bound_match(probe, item, source_ids, doc_ids, index, "model_content" if "model_content" in item else "content")
                    for probe in probes)
 
     if database.get("error"):
@@ -243,13 +340,17 @@ def evaluate_case(case, config, database, run, retrieval_only):
     elif kind == "implementation":
         target = probes[0]["target"]
         expected = config["targets"][target]
-        metadata = [s for s in published if s["source_id"] in source_ids[target]]
+        metadata = [s for s in published if matches_target(s, expected)]
         result["implementation_metadata"] = metadata
-        metadata_ok = any(normalized(s["standard_no"]) == normalized(expected["standard_no"])
-                          and s["publish_date"] == expected["expected_published_at"]
-                          and s["effective_date"] == expected["expected_effective_at"] for s in metadata)
+        metadata_ok = any(
+            normalized(s["standard_no"]) == normalized(expected["standard_no"])
+            and str(s["publish_date"]) == expected["expected_published_at"]
+            and str(s["effective_date"]) == expected["expected_effective_at"]
+            and ("expected_withdrawn_at" not in expected or str(s.get("withdrawn_date")) == expected["expected_withdrawn_at"])
+            for s in metadata
+        )
         result["index"] = check(PASS if metadata_ok else FAIL,
-                                "编号及日期元数据与封面一致" if metadata_ok else "日期直查所需的封面元数据缺失或不符")
+                                "编号及日期元数据与预期一致" if metadata_ok else "日期直查所需的元数据缺失或不符")
     elif any(not found for probe, found in zip(probes, matches_by_probe) if probe.get("required", True)):
         result["index"] = check(FAIL, "目标资料指定位置缺少满足用例的索引片段")
     else:
@@ -288,10 +389,20 @@ def evaluate_case(case, config, database, run, retrieval_only):
     elif database.get("error"):
         result["retrieval"] = check(UNKNOWN, "证据已记录，文件身份未能核验")
     elif kind == "unsupported":
-        covered = all(any(bound_match(probe, item, source_ids, "model_content" if "model_content" in item else "content")
+        covered = all(any(bound_match(probe, item, source_ids, doc_ids, index, "model_content" if "model_content" in item else "content")
                           for item in evidence) for probe in probes if probe.get("required", True))
         result["retrieval"] = check(PASS if covered else FAIL, "所需的证据边界片段已返回"
                                     if covered else "缺少用于说明证据边界的目标片段")
+    elif case.get("require_all_probes_in_retrieval"):
+        all_covered = all(
+            any(bound_match(probe, item, source_ids, doc_ids, index, "model_content" if "model_content" in item else "content")
+                for item in evidence)
+            for probe in probes if probe.get("required", True)
+        )
+        result["retrieval"] = check(
+            PASS if all_covered else FAIL,
+            "全部必需目标片段均已进入检索证据池" if all_covered else "部分必需层级或同表对照片段未进入检索证据池",
+        )
     elif supporting_ranks:
         result["retrieval"] = check(PASS, "目标资料的证据进入实际问答" if not retrieval_only else
                                     "目标资料的证据进入独立检索结果")
@@ -305,7 +416,7 @@ def evaluate_case(case, config, database, run, retrieval_only):
         for item in evidence:
             target = config["targets"][probes[0]["target"]]
             effective = target.get("expected_effective_at")
-            if (not effective or item.get("effective_date") != effective
+            if (not effective or str(item.get("effective_date")) != effective
                     or item.get("source_id") not in source_ids[probes[0]["target"]]):
                 continue
             mark = f"[{item['rank']}]"
@@ -417,21 +528,34 @@ def scenario_controls(cases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--retrieval-only", action="store_true", help="仅运行只读索引核查和独立检索")
+    parser.add_argument("--strict-targets", action="store_true", help="对本地未安装的外部独立测试样本严格判失败")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="应用地址，含部署路径前缀")
     parser.add_argument("--app-container", default="seasoning-qa-system-app-1")
     parser.add_argument("--username", default=os.getenv("KB_EVAL_USERNAME"))
     parser.add_argument("--timeout", type=int, default=120, help="每个 HTTP 请求的超时秒数")
-    parser.add_argument("--suite", choices=("control", "scenarios", "all"), default="control")
+    parser.add_argument("--suite", choices=("control", "scenarios", "closed-loop", "all"), default="control")
     parser.add_argument("--cases", type=Path, help="使用自定义用例文件")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     control_path = Path(__file__).with_name("foodmate_pdf_cases.json")
-    config = json.loads((args.cases or control_path).read_text(encoding="utf-8-sig"))
-    if not args.cases and args.suite != "control":
-        scenarios = json.loads(control_path.with_name("foodmate_scenario_cases.json").read_text(encoding="utf-8-sig"))
-        config["targets"].update(scenarios["targets"])
-        controls = config["cases"] + scenario_controls(scenarios["cases"]) if args.suite == "all" else []
-        config["cases"] = controls + scenarios["cases"]
+    closed_loop_path = control_path.with_name("foodmate_seed_closed_loop_cases.json")
+    if args.cases:
+        config = json.loads(args.cases.read_text(encoding="utf-8-sig"))
+    elif args.suite == "closed-loop":
+        config = json.loads(closed_loop_path.read_text(encoding="utf-8-sig"))
+    else:
+        config = json.loads(control_path.read_text(encoding="utf-8-sig"))
+        if args.suite in {"scenarios", "all"}:
+            scenarios = json.loads(control_path.with_name("foodmate_scenario_cases.json").read_text(encoding="utf-8-sig"))
+            config["targets"].update(scenarios["targets"])
+            controls = config["cases"] + scenario_controls(scenarios["cases"]) if args.suite == "all" else []
+            config["cases"] = controls + scenarios["cases"]
+        if args.suite == "all" and closed_loop_path.is_file():
+            closed_loop = json.loads(closed_loop_path.read_text(encoding="utf-8-sig"))
+            config["targets"].update(closed_loop["targets"])
+            config["cases"].extend(closed_loop["cases"])
+
+    strict_targets = args.strict_targets or (args.suite not in {"all"} and not args.cases)
     now = datetime.now().astimezone()
     output = args.output or ROOT / "data_collection" / "output" / "kb-eval" / now.strftime("%Y%m%d-%H%M%S-%f")
     mode = "仅测检索" if args.retrieval_only else "真实问答接口"
@@ -459,9 +583,10 @@ def main():
     sessions = {}
     for case in config["cases"]:
         run = {}
-        if auth_error:
+        skip_external = not strict_targets and case_missing_external_sample(case, config, database)
+        if auth_error and not skip_external:
             run = {"error": auth_error}
-        if client:
+        if client and not skip_external:
             print(f"正在请求问答 · {case['id']}", flush=True)
             conversation = case.get("conversation")
             try:
@@ -472,7 +597,7 @@ def main():
                 run = {"error": str(exc)}
             if conversation:
                 sessions[conversation] = run.get("chat_id") if run.get("done") else None
-        result = evaluate_case(case, config, database, run, args.retrieval_only)
+        result = evaluate_case(case, config, database, run, args.retrieval_only, strict_targets=strict_targets)
         result["chat_id"] = run.get("chat_id")
         result["api_error"] = run.get("error")
         result["api_done"] = run.get("done")
@@ -491,7 +616,10 @@ def main():
     print(output.resolve())
     stages = ("index", "retrieval") if args.retrieval_only else ("index", "retrieval", "faithfulness")
     statuses = {r[k]["status"] for r in results for k in stages}
-    return 1 if FAIL in statuses else 2 if UNKNOWN in statuses else 0
+    has_active_pass = any(r["index"]["status"] == PASS for r in results)
+    if FAIL in statuses or not has_active_pass:
+        return 1
+    return 2 if UNKNOWN in statuses else 0
 
 
 if __name__ == "__main__":
