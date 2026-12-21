@@ -379,3 +379,25 @@ button.health-pill.grade-c.actionable:hover {background:#ffe3da}
 .warning-kb-ref-card p {margin:0;font-size:.81rem;line-height:1.6}
 .warning-modal-sources {display:grid;gap:6px;font-size:.84rem}
 .warning-modal-sources a {overflow-wrap:anywhere}
+
+/* Duplicate upload pre-check modal & KB gap log view */
+.resource-modal:has(.duplicate-modal) {width:min(740px,calc(100vw - 36px))}
+.duplicate-warning-banner {padding:12px 14px;border-radius:10px;background:#fff4e8;border:1px solid #ecc69b;color:#7c4412;font-size:.92rem;font-weight:600;line-height:1.6;margin-bottom:14px}
+.duplicate-candidate-list {display:flex;flex-direction:column;gap:10px}
+.duplicate-candidate-card {display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:#fff;cursor:pointer;transition:border-color .15s,background .15s}
+.duplicate-candidate-card:hover {background:var(--surface-soft)}
+.duplicate-candidate-card.selected {border-color:var(--green);background:#f3faf6}
+.duplicate-candidate-card input[type="radio"] {margin-top:3px;flex:none}
+.duplicate-candidate-info {min-width:0;flex:1;display:flex;flex-direction:column;gap:6px}
+.duplicate-candidate-info strong {font-size:.93rem;line-height:1.45}
+.duplicate-candidate-info small {font-size:.79rem;line-height:1.45}
+.duplicate-reason-tag {background:#fff0eb !important;color:#9b4538 !important;font-weight:600}
+
+.gap-summary-bar {display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;background:#fff;border:1px solid var(--border);border-radius:.8rem;padding:.7rem 1rem;margin-bottom:.75rem}
+.gap-summary-bar small {margin-left:auto;font-size:.8rem}
+.gap-card .doc-meta-line {color:var(--text)}
+.gap-status-badge.status-open {background:#fff0eb !important;color:#9b4538 !important;font-weight:600}
+.gap-status-badge.status-resolved {background:#e5f3ed !important;color:#24634b !important;font-weight:600}
+.gap-status-badge.status-ignored {background:#f3f4f6 !important;color:#6b7280 !important}
+.gap-hit-badge {background:#e8f1fb !important;color:#24578e !important;font-weight:600}
+.gap-fallback-badge {background:#fff3dc !important;color:#89621f !important;font-weight:600}

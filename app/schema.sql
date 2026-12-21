@@ -130,3 +130,18 @@ CREATE TABLE IF NOT EXISTS qa_model_prompt (
 ALTER TABLE chat_session ADD COLUMN IF NOT EXISTS updated_at timestamptz;
 UPDATE chat_session SET updated_at=created_at WHERE updated_at IS NULL;
 ALTER TABLE chat_session ALTER COLUMN updated_at SET DEFAULT now();
+
+CREATE TABLE IF NOT EXISTS kb_gap_log (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    normalized_key text UNIQUE NOT NULL,
+    sample_question text NOT NULL,
+    standard_no text,
+    product_topic text,
+    hit_count integer NOT NULL DEFAULT 1 CHECK (hit_count >= 1),
+    web_fallback_used boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'ignored')),
+    first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS kb_gap_log_status_hits_idx
+    ON kb_gap_log(status, hit_count DESC, last_seen_at DESC);

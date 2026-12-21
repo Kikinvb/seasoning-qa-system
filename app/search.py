@@ -1,8 +1,14 @@
+import logging
+import os
 import re
 from itertools import zip_longest
 
+import httpx
+
 from .ingest import (CATEGORY_GROUP_SQL, CLAUSE, DOCUMENT_KIND_SQL, STANDARD,
-                     keyword_text, standard_key, vector_literal, vectors)
+                     keyword_text, standard_category_from_no, standard_key, vector_literal, vectors)
+
+log = logging.getLogger(__name__)
 
 IMPLEMENTATION_QUESTION = re.compile(
     r"(?:实施|生效|废止|失效)(?:日期|时间|状态|情况|了[吗么]?|[吗呢]|没有)|"
@@ -323,15 +329,89 @@ def hierarchy_tier_label(authority_level, document_kind=None, standard_no=None):
         return "部门规章"
     if auth == "文献资料":
         return "调味品相关文献资料（非规范性技术参考）"
-    if kind == "地方标准" or re.match(r"^DBS?", std, re.I):
-        return "地方标准"
-    if kind == "行业标准" or re.match(r"^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)", std, re.I):
-        return "行业标准"
-    if kind == "企业标准" or re.match(r"^Q/", std, re.I):
-        return "企业标准"
-    if auth == "标准" or kind == "国家标准" or re.match(r"^GB", std, re.I):
+    if kind in {"地方标准", "行业标准", "企业标准", "国家标准"}:
+        return kind
+    if std_cat := standard_category_from_no(std):
+        return std_cat
+    if auth == "标准":
         return "国家标准"
     return None
+
+
+def reranker_config():
+    enabled = os.getenv("RERANKER_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+    base_url = os.getenv("RERANKER_BASE_URL", "").strip().rstrip("/")
+    model_name = os.getenv("RERANKER_MODEL", "").strip()
+    api_key = os.getenv("RERANKER_API_KEY", "").strip()
+    raw_timeout = os.getenv("RERANKER_TIMEOUT", "5.0").strip()
+    try:
+        timeout = max(0.5, float(raw_timeout))
+    except ValueError:
+        timeout = 5.0
+    return {
+        "enabled": enabled,
+        "base_url": base_url,
+        "model": model_name,
+        "api_key": api_key,
+        "timeout": timeout,
+    }
+
+
+def rerank_candidates(question, candidates, *, top_k=None):
+    if not candidates:
+        return []
+    cfg = reranker_config()
+    if not cfg["enabled"] or not cfg["base_url"] or not cfg["model"] or len(candidates) <= 1:
+        return candidates[:top_k] if top_k is not None else list(candidates)
+
+    endpoint = cfg["base_url"] if cfg["base_url"].endswith("/rerank") else cfg["base_url"] + "/rerank"
+    documents = [
+        " ".join(filter(None, [
+            item.get("standard_no"),
+            item.get("title"),
+            item.get("heading_path"),
+            (item.get("content") or "")[:1200],
+        ]))
+        for item in candidates
+    ]
+    headers = {"Content-Type": "application/json"}
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    payload = {
+        "model": cfg["model"],
+        "query": question,
+        "documents": documents,
+        "top_n": min(top_k, len(candidates)) if top_k is not None else len(candidates),
+    }
+    try:
+        with httpx.Client(timeout=cfg["timeout"]) as client:
+            response = client.post(endpoint, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+        raw_results = data.get("results") if isinstance(data, dict) else data
+        if not isinstance(raw_results, list) or not raw_results:
+            return candidates[:top_k] if top_k is not None else list(candidates)
+        scored = []
+        seen = set()
+        for entry in raw_results:
+            if not isinstance(entry, dict):
+                continue
+            idx = entry.get("index")
+            score = entry.get("relevance_score", entry.get("score"))
+            if isinstance(idx, int) and 0 <= idx < len(candidates) and idx not in seen:
+                seen.add(idx)
+                scored.append((float(score) if score is not None else 0.0, idx))
+        if not scored:
+            return candidates[:top_k] if top_k is not None else list(candidates)
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        reordered = [candidates[idx] for _, idx in scored]
+        for idx, item in enumerate(candidates):
+            if idx not in seen:
+                reordered.append(item)
+        return reordered[:top_k] if top_k is not None else reordered
+    except Exception:
+        log.warning("Reranker call failed; falling back to hybrid retrieval ranking", exc_info=True)
+        return candidates[:top_k] if top_k is not None else list(candidates)
 
 
 def finalize_evidence_item(row, as_of, extra_drop=()):
@@ -728,13 +808,13 @@ def retrieve(conn, question, prior, as_of, historical):
                 continue
             seen.add(cid)
             combined.append(item)
-        return combined[:10]
+        return rerank_candidates(question, combined, top_k=10)
 
     if not multi and INDICATOR_CHECK_QUESTION.search(question):
         merged = expand_indicator_table_chunks(conn, merged, question, session_ctx, as_of, historical)
-        return merged[:12]
+        return rerank_candidates(question, merged, top_k=12)
 
-    return merged[:8]
+    return rerank_candidates(question, merged, top_k=8)
 
 
 def implementation_standard(question):

@@ -27,10 +27,13 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAUSE, COLLECTION_STATES,
-                     DOCUMENT_KIND_SQL, FORMATS, SEED_FILE, STANDARD, combine_collection_parts, embedding_text,
-                     index_source, keyword_text, knowledge_filename, merge_collection_upload, queue_source,
-                     refresh_seed, vector_literal, vectors)
+                     DOCUMENT_KIND_SQL, FORMATS, PDF_DASHES, SEED_FILE, STANDARD, combine_collection_parts,
+                     embedding_text, index_source, keyword_text, knowledge_filename, merge_collection_upload,
+                     normalize_archived_standard_text, queue_source, refresh_seed, standard_base_key,
+                     standard_key, vector_literal, vectors)
 from .kb_audit import audit_knowledge_base
+from .kb_gaps import (GAP_STATUS_LABELS, VALID_GAP_STATUSES, delete_kb_gap, list_kb_gaps,
+                      normalize_gap_key, record_kb_gap, update_kb_gap_status)
 from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, METRIC_TOPIC, PRODUCT_TOPIC,
                      extract_session_context, finalize_evidence_item, focus_terms, implementation_evidence,
                      implementation_standard, is_hierarchical_overview_question, is_penalty_question,
@@ -204,6 +207,14 @@ def check_route_permission(path: str, method: str, query_params, role: str) -> t
     is_citation_file = bool(re.fullmatch(r"/api/sources/[^/]+/file", path)) and method == "GET"
     if is_citation_file:
         return None
+    if path.startswith("/api/kb/gaps"):
+        if method == "DELETE":
+            if role != "admin":
+                return 403, "需要管理员权限。"
+            return None
+        if role not in {"admin", "maintainer"}:
+            return 403, "需要知识库维护权限。"
+        return None
     if (
         path.startswith(("/api/sources/collections/", "/api/documents", "/api/chunks"))
         or path in {"/api/sources", "/api/sources/documents", "/api/sources/upload-attempts", "/api/sources/health"}
@@ -252,9 +263,14 @@ async def audit_operations(request: Request, call_next):
         supplied_name = unquote(request.headers.get("x-upload-filename", "")[:4000])
         request.state.audit_target = Path(supplied_name.replace("\\", "/")).name.replace("\x00", "")[:255] or "未收到文件名"
     model_prompt = request.method == "PUT" and path in {"/api/admin/model", "/api/warning/admin/config"}
-    tracked = model_prompt or (request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
-        path.startswith(("/api/sources", "/api/users", "/api/documents", "/api/chunks")) or path == "/api/auth/password"
-    ))
+    tracked = model_prompt or (
+        path != "/api/sources/check-duplicate"
+        and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and (
+            path.startswith(("/api/sources", "/api/users", "/api/documents", "/api/chunks", "/api/kb/gaps"))
+            or path == "/api/auth/password"
+        )
+    )
     target = ""
     if tracked:
         parts = path.split("/")
@@ -295,11 +311,13 @@ async def audit_operations(request: Request, call_next):
             action = "编辑文档元数据"
         elif path.startswith("/api/chunks/"):
             action = "核对放行切片"
+        elif path.startswith("/api/kb/gaps"):
+            action = "删除待补书单记录" if request.method == "DELETE" else "更新待补书单状态"
         if collection_import:
             action = "导入采集快照"
         if model_prompt:
             action, target = ("保存问答提示词", "问答") if path == "/api/admin/model" else ("保存预警配置", "预警")
-        if request.method == "DELETE":
+        if request.method == "DELETE" and not path.startswith("/api/kb/gaps"):
             action = "删除资料"
         action = getattr(request.state, "audit_action", action)
         try:
@@ -856,6 +874,220 @@ def sources_health(as_of: date | None = None, publication: str = "all"):
         raise HTTPException(400, "无效的发布状态筛选参数。")
     with db() as conn:
         return audit_knowledge_base(conn, as_of, publication=publication)
+
+
+UPLOAD_VERSION_SUFFIX = re.compile(
+    r"(?:[\s._\-()（）]*(?:"
+    r"v\d+(?:\.\d+)*|ver\s*\d+|rev\s*\d+"
+    r"|第\s*\d+\s*版|修订版|修正版|最新版|新版|更新版|新版本|旧版|副本|copy"
+    r"|(?:19|20)\d{2}(?:[-._]?\d{2}){1,2}"
+    r"|\(\d+\)|（\d+）"
+    r"))+$",
+    re.I,
+)
+
+
+def normalize_upload_stem(name: str | None, *, strip_standard: bool = False) -> str:
+    raw = Path((name or "").replace("\\", "/")).name
+    if Path(raw).suffix.lower() in FORMATS:
+        raw = Path(raw).stem
+    normalized = normalize_archived_standard_text(unicodedata.normalize("NFKC", raw))
+    if strip_standard:
+        normalized = STANDARD.sub(" ", normalized)
+    normalized = normalized.strip().lower()
+    while True:
+        shortened = UPLOAD_VERSION_SUFFIX.sub("", normalized).strip(" _-()（）.·")
+        if shortened == normalized:
+            break
+        normalized = shortened
+    return re.sub(r"[\s._\-()（）\[\]【】<>《》/\\,，。；;：:·]+", "", normalized)
+
+
+def extract_upload_signatures(filename: str, standard_no: str | None = None, title: str | None = None):
+    base_name = Path((filename or "").replace("\\", "/")).name
+    raw_texts = [
+        normalize_archived_standard_text(standard_no or ""),
+        normalize_archived_standard_text(base_name),
+        normalize_archived_standard_text(title or ""),
+    ]
+    std_keys = set()
+    std_bases = set()
+    for text in raw_texts:
+        for match in STANDARD.finditer(text):
+            key = standard_key(match.group())
+            if key:
+                std_keys.add(key)
+                std_bases.add(standard_base_key(key))
+    stems = set()
+    for text in (base_name, title or ""):
+        for strip_std in (False, True):
+            stem = normalize_upload_stem(text, strip_standard=strip_std)
+            if len(stem) >= 4:
+                stems.add(stem)
+    return {
+        "filename_lower": base_name.strip().lower(),
+        "standard_keys": std_keys,
+        "standard_bases": std_bases,
+        "stems": stems,
+    }
+
+
+def match_duplicate_candidates(rows, filename: str, standard_no: str | None = None, title: str | None = None):
+    incoming = extract_upload_signatures(filename, standard_no=standard_no, title=title)
+    by_key = {}
+    for row in rows:
+        reasons = []
+        score = 0
+        row_filename = (row.get("filename") or "").strip()
+        row_title = (row.get("title") or "").strip()
+        row_std = (row.get("standard_no") or "").strip()
+
+        if incoming["filename_lower"] and row_filename.lower() == incoming["filename_lower"]:
+            reasons.append("完全同名文件")
+            score += 100
+
+        row_std_keys = set()
+        row_std_bases = set()
+        for candidate_text in (row_std, normalize_archived_standard_text(row_filename), row_title):
+            for match in STANDARD.finditer(candidate_text or ""):
+                key = standard_key(match.group())
+                if key:
+                    row_std_keys.add(key)
+                    row_std_bases.add(standard_base_key(key))
+
+        exact_std = incoming["standard_keys"] & row_std_keys
+        base_std = incoming["standard_bases"] & row_std_bases
+        if exact_std:
+            reasons.append(f"相同标准号（{sorted(exact_std)[0]}）")
+            score += 90
+        elif base_std:
+            reasons.append(f"相同标准号基干（{sorted(base_std)[0]}）")
+            score += 80
+
+        row_stems = set()
+        for candidate_text in (row_filename, row_title):
+            for strip_std in (False, True):
+                stem = normalize_upload_stem(candidate_text, strip_standard=strip_std)
+                if len(stem) >= 4:
+                    row_stems.add(stem)
+
+        if incoming["stems"] & row_stems:
+            reasons.append("近似文件名/标题")
+            score += 60
+
+        if not reasons:
+            continue
+
+        source_type = row.get("source_type") or "upload"
+        has_newer = bool(row.get("has_newer_version"))
+        can_replace = source_type not in {"foodmate", "managed_bundle", "collection"} and not has_newer
+        dedup_key = (str(row["source_id"]), str(row.get("document_id") or ""))
+        candidate = {
+            "source_id": str(row["source_id"]),
+            "document_id": str(row["document_id"]) if row.get("document_id") else None,
+            "filename": row_filename,
+            "title": row_title or row_filename,
+            "standard_no": row_std or None,
+            "source_type": source_type,
+            "publication": row.get("publication") or "published",
+            "category": row.get("category") or "",
+            "created_at": row.get("created_at"),
+            "has_newer_version": has_newer,
+            "can_replace": can_replace,
+            "match_reasons": list(dict.fromkeys(reasons)),
+            "_score": score,
+        }
+        prev = by_key.get(dedup_key)
+        if prev is None or candidate["_score"] > prev["_score"]:
+            by_key[dedup_key] = candidate
+
+    ordered = sorted(
+        by_key.values(),
+        key=lambda item: (
+            not item["can_replace"],
+            -item["_score"],
+            item["filename"],
+            item["title"],
+        ),
+    )
+    return [{k: v for k, v in item.items() if k != "_score"} for item in ordered[:10]]
+
+
+def check_duplicate_sources(conn, filename: str, standard_no: str | None = None, title: str | None = None):
+    rows = conn.execute(
+        """SELECT s.id AS source_id, s.filename, s.source_type, s.publication, s.category, s.created_at,
+                  EXISTS (SELECT 1 FROM kb_source child WHERE child.replaces_id = s.id) AS has_newer_version,
+                  d.id AS document_id, d.title, d.standard_no
+           FROM kb_source s
+           LEFT JOIN kb_document d ON d.source_id = s.id
+           WHERE s.archived_at IS NULL
+             AND s.publication = 'published'
+             AND s.parse_status = 'ok'
+             AND NOT (s.source_type = 'foodmate' AND d.external_doc_id IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM kb_document split JOIN kb_source split_source ON split_source.id = split.source_id
+                 WHERE split.external_doc_id = 'classified:' || d.external_doc_id
+                   AND split_source.parse_status = 'ok' AND split_source.archived_at IS NULL
+             ))"""
+    ).fetchall()
+    return match_duplicate_candidates(rows, filename, standard_no=standard_no, title=title)
+
+
+class SourceDuplicateCheckRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=500)
+    standard_no: str | None = Field(default=None, max_length=200)
+    title: str | None = Field(default=None, max_length=500)
+
+
+@app.post("/api/sources/check-duplicate")
+def check_source_duplicate(value: SourceDuplicateCheckRequest):
+    filename = Path(value.filename.replace("\\", "/")).name.strip()
+    if not filename:
+        raise HTTPException(400, "请提供有效的文件名。")
+    with db() as conn:
+        candidates = check_duplicate_sources(
+            conn, filename, standard_no=value.standard_no, title=value.title
+        )
+    return {"filename": filename, "has_duplicates": bool(candidates), "candidates": candidates}
+
+
+class KbGapStatusUpdate(BaseModel):
+    status: str = Field(min_length=1, max_length=32)
+
+
+@app.get("/api/kb/gaps")
+def get_kb_gaps(status: str = "", q: str = ""):
+    with db() as conn:
+        try:
+            return list_kb_gaps(conn, status=status, q=q)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+
+@app.patch("/api/kb/gaps/{gap_id}")
+def patch_kb_gap(gap_id: int, value: KbGapStatusUpdate, request: Request):
+    next_status = value.status.strip().lower()
+    if next_status not in VALID_GAP_STATUSES:
+        raise HTTPException(400, f"无效的待补书单状态，可选值：{'、'.join(VALID_GAP_STATUSES)}。")
+    with db() as conn:
+        updated = update_kb_gap_status(conn, gap_id, next_status)
+    if not updated:
+        raise HTTPException(404, "待补书单记录不存在。")
+    label = updated["standard_no"] or updated["product_topic"] or updated["sample_question"][:32]
+    request.state.audit_action = f"更新待补书单为{GAP_STATUS_LABELS[next_status]}"
+    request.state.audit_target = f"{label} (#{gap_id})"
+    return updated
+
+
+@app.delete("/api/kb/gaps/{gap_id}")
+def remove_kb_gap(gap_id: int, request: Request):
+    with db() as conn:
+        deleted = delete_kb_gap(conn, gap_id)
+    if not deleted:
+        raise HTTPException(404, "待补书单记录不存在。")
+    label = deleted["standard_no"] or deleted["product_topic"] or deleted["sample_question"][:32]
+    request.state.audit_action = "删除待补书单记录"
+    request.state.audit_target = f"{label} (#{gap_id})"
+    return {"ok": True}
 
 
 class DocumentMetadataUpdate(BaseModel):

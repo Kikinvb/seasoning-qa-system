@@ -61,6 +61,45 @@ type HealthSummary = {
   by_publication: Record<string, number>
   attention_count: number
 }
+type DuplicateCandidate = {
+  source_id: string
+  document_id: string | null
+  filename: string
+  title: string
+  standard_no: string | null
+  source_type: string
+  publication: string
+  category: string
+  created_at?: string | null
+  has_newer_version: boolean
+  can_replace: boolean
+  match_reasons: string[]
+}
+type PendingDuplicatePrompt = {
+  file: File
+  remaining: File[]
+  candidates: DuplicateCandidate[]
+  selectedKey: string
+}
+const duplicateCandidateKey = (candidate: DuplicateCandidate) => `${candidate.source_id}:${candidate.document_id ?? ''}`
+type KbGapStatus = 'open' | 'resolved' | 'ignored'
+type KbGapItem = {
+  id: number
+  normalized_key: string
+  sample_question: string
+  standard_no: string | null
+  product_topic: string | null
+  hit_count: number
+  web_fallback_used: boolean
+  status: KbGapStatus
+  first_seen_at: string
+  last_seen_at: string
+}
+type KbGapListResponse = {
+  items: KbGapItem[]
+  counts: {total: number; open: number; resolved: number; ignored: number}
+}
+const gapStatusLabels: Record<KbGapStatus, string> = {open: '待补齐', resolved: '已补齐', ignored: '已忽略'}
 type ChunkReviewTarget = {kind: 'source' | 'document'; id: string; title: string; onlyReview: boolean}
 type UploadAttempt = {id?: number; created_at: string; target: string; status_code: number | null; upload_request_id: string; upload_detail: string | null}
 type Citation = DocumentOrigin & {id: string; title: string; standard_no: string | null; version_label: string | null; position: string; status: string; content: string; file_uri: string | null; source_id: string; publish_date?: string | null; effective_date: string | null; withdrawn_date?: string | null; heading_path: string | null; scope_text: string | null}
@@ -460,8 +499,13 @@ function App({user}: {user: User}) {
   const [reviewTarget, setReviewTarget] = useState<ChunkReviewTarget>()
   const [health, setHealth] = useState<HealthSummary>()
   const [sources, setSources] = useState<Source[]>([])
-  const [libraryView, setLibraryView] = useState<'files' | 'documents'>('files')
+  const [libraryView, setLibraryView] = useState<'files' | 'documents' | 'gaps'>('files')
   const [documents, setDocuments] = useState<LibraryDocument[]>([])
+  const [gapsData, setGapsData] = useState<KbGapListResponse>({items: [], counts: {total: 0, open: 0, resolved: 0, ignored: 0}})
+  const [gapStatusFilter, setGapStatusFilter] = useState<'' | KbGapStatus>('')
+  const [gapFilter, setGapFilter] = useState('')
+  const [gapBusyId, setGapBusyId] = useState<number>()
+  const [duplicatePrompt, setDuplicatePrompt] = useState<PendingDuplicatePrompt>()
   const [attempts, setAttempts] = useState<UploadAttempt[]>([])
   const uploadHistoryKey = 'qa-upload-failures:' + user.id
   const [localAttempts, setLocalAttempts] = useState(() => readLocalUploads(uploadHistoryKey))
@@ -476,6 +520,11 @@ function App({user}: {user: User}) {
     && (!statusFilter || item.status === statusFilter)
     && (!onlyReviewFilter || item.review_chunks > 0)
     && librarySearchKey([item.standard_no, item.title, item.category, item.category_group, item.authority_level, item.scope_text].filter(Boolean).join(' ')).includes(documentFilter)
+  )
+  const gapSearchKey = librarySearchKey(gapFilter)
+  const filteredGaps = gapsData.items.filter(item =>
+    (!gapStatusFilter || item.status === gapStatusFilter)
+    && (!gapSearchKey || librarySearchKey([item.standard_no, item.product_topic, item.sample_question, item.normalized_key].filter(Boolean).join(' ')).includes(gapSearchKey))
   )
   const totalReviewDocs = documents.filter(item => item.review_chunks > 0).length
   const confirmedAttempts = new Set(attempts.map(attempt => attempt.upload_request_id))
@@ -502,11 +551,13 @@ function App({user}: {user: User}) {
   const refreshSources = async () => setSources(await api<Source[]>('/sources'))
   const refreshDocuments = async () => setDocuments(await api<LibraryDocument[]>('/sources/documents'))
   const refreshHealth = async () => setHealth(await api<HealthSummary>('/sources/health'))
+  const refreshGaps = async () => setGapsData(await api<KbGapListResponse>('/kb/gaps'))
   const refreshAllLibrary = async () => {
     await Promise.all([
       refreshSources(),
       canMaintain ? refreshDocuments() : Promise.resolve(),
       canMaintain ? refreshHealth() : Promise.resolve(),
+      canMaintain ? refreshGaps() : Promise.resolve(),
     ])
   }
 
@@ -520,6 +571,7 @@ function App({user}: {user: User}) {
       void refreshSources().catch(showError)
       if (page === 'maintenance' && canMaintain) {
         void refreshHealth().catch(showError)
+        void refreshGaps().catch(showError)
         if (libraryView === 'documents') {
           void refreshDocuments().catch(showError)
         }
@@ -722,25 +774,108 @@ function App({user}: {user: User}) {
     } catch (cause) {showError(cause); return false}
   }
 
+  async function uploadSingleFile(file: File, path = '/sources') {
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    const form = new FormData()
+    form.append('file', file)
+    const headers = {'X-Upload-Request-Id': requestId, 'X-Upload-Filename': encodeURIComponent(file.name)}
+    return await changeSource(path, {method: 'POST', body: form, headers}, (detail, status) => {
+      const record: UploadAttempt = {
+        created_at: new Date().toISOString(), target: file.name, upload_request_id: requestId,
+        status_code: status, upload_detail: detail,
+      }
+      try {localStorage.setItem(uploadHistoryKey, JSON.stringify([record, ...readLocalUploads(uploadHistoryKey)].slice(0, 20)))} catch {}
+      setLocalAttempts(previous => [record, ...previous].slice(0, 20))
+    })
+  }
+
   async function upload(files: File[], path = '/sources') {
     if (!files.length || uploading) return
     setUploading(true)
     try {
       for (const file of files) {
-        const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
-        const form = new FormData()
-        form.append('file', file)
-        const headers = {'X-Upload-Request-Id': requestId, 'X-Upload-Filename': encodeURIComponent(file.name)}
-        await changeSource(path, {method: 'POST', body: form, headers}, (detail, status) => {
-          const record: UploadAttempt = {
-            created_at: new Date().toISOString(), target: file.name, upload_request_id: requestId,
-            status_code: status, upload_detail: detail,
-          }
-          try {localStorage.setItem(uploadHistoryKey, JSON.stringify([record, ...readLocalUploads(uploadHistoryKey)].slice(0, 20)))} catch {}
-          setLocalAttempts(previous => [record, ...previous].slice(0, 20))
-        })
+        await uploadSingleFile(file, path)
       }
     } finally {setUploading(false)}
+  }
+
+  async function processGenericUploadQueue(queue: File[]) {
+    if (!queue.length) return
+    setUploading(true)
+    try {
+      for (let i = 0; i < queue.length; i += 1) {
+        const file = queue[i]
+        let candidates: DuplicateCandidate[] = []
+        try {
+          const check = await api<{candidates: DuplicateCandidate[]}>('/sources/check-duplicate', json('POST', {filename: file.name}))
+          candidates = Array.isArray(check.candidates) ? check.candidates : []
+        } catch {
+          candidates = []
+        }
+        if (candidates.length > 0) {
+          const firstReplaceable = candidates.find(item => item.can_replace) ?? candidates[0]
+          setDuplicatePrompt({
+            file,
+            remaining: queue.slice(i + 1),
+            candidates,
+            selectedKey: duplicateCandidateKey(firstReplaceable),
+          })
+          return
+        }
+        await uploadSingleFile(file, '/sources')
+      }
+    } finally {setUploading(false)}
+  }
+
+  async function resolveDuplicatePrompt(mode: 'replace' | 'independent' | 'cancel') {
+    const prompt = duplicatePrompt
+    if (!prompt || uploading) return
+    setDuplicatePrompt(undefined)
+    if (mode !== 'cancel') {
+      setUploading(true)
+      try {
+        if (mode === 'replace') {
+          const target = prompt.candidates.find(item => duplicateCandidateKey(item) === prompt.selectedKey && item.can_replace)
+          if (target) {
+            const ok = await uploadSingleFile(prompt.file, `/sources/${target.source_id}/replacement`)
+            if (ok) {
+              setNotice(`已将「${prompt.file.name}」作为《${target.title}》的新版本上传，解析后发布将自动停用旧版。`)
+            }
+          }
+        } else {
+          await uploadSingleFile(prompt.file, '/sources')
+        }
+      } finally {setUploading(false)}
+    }
+    if (prompt.remaining.length > 0) {
+      await processGenericUploadQueue(prompt.remaining)
+    }
+  }
+
+  async function updateGapStatus(item: KbGapItem, status: KbGapStatus) {
+    if (gapBusyId !== undefined) return
+    setGapBusyId(item.id)
+    setError('')
+    setNotice('')
+    try {
+      await api<KbGapItem>(`/kb/gaps/${item.id}`, json('PATCH', {status}))
+      setNotice(`已将待补书单「${item.standard_no || item.product_topic || item.sample_question.slice(0, 20)}」标记为${gapStatusLabels[status]}。`)
+      await refreshGaps()
+    } catch (cause) {showError(cause)}
+    finally {setGapBusyId(undefined)}
+  }
+
+  async function deleteGapItem(item: KbGapItem) {
+    if (gapBusyId !== undefined || !window.confirm('删除这条待补书单记录？')) return
+    setGapBusyId(item.id)
+    setError('')
+    setNotice('')
+    try {
+      await api(`/kb/gaps/${item.id}`, {method: 'DELETE'})
+      setNotice('已删除该条待补书单记录。')
+      await refreshGaps()
+    } catch (cause) {showError(cause)}
+    finally {setGapBusyId(undefined)}
   }
 
   return <div className="layout">
@@ -1040,7 +1175,7 @@ function App({user}: {user: User}) {
         {managing && <div className="upload-box">
           <h2>导入资料</h2><p>支持 XLSX、DOCX、文字版 PDF 和 UTF-8 CSV，每份最多 25 MB。</p>
           <div className="actions">
-            <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
+            <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void processGenericUploadQueue(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
             {!seed && <button onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
           </div>
         </div>
@@ -1061,8 +1196,11 @@ function App({user}: {user: User}) {
         <div className="actions" aria-label="知识库视图">
           <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => {setLibraryView('files'); if (!categories.includes(categoryFilter)) setCategoryFilter('')}}>文件列表</button>
           <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => {setLibraryView('documents'); if (!catalogCategories.includes(categoryFilter)) setCategoryFilter('')}}>知识目录</button>
+          <button type="button" className={libraryView === 'gaps' ? 'primary' : undefined} aria-pressed={libraryView === 'gaps'} onClick={() => {setLibraryView('gaps'); void refreshGaps().catch(showError)}}>
+            待补书单（高频缺口）{gapsData.counts.open > 0 ? ` · ${gapsData.counts.open}` : ''}
+          </button>
         </div>
-        <div className="library-toolbar">
+        {libraryView !== 'gaps' ? <div className="library-toolbar">
           <div className="library-list-heading"><h2>{libraryView === 'files' ? '文件列表' : '知识目录'}</h2><span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件` : `${filteredDocuments.length} 份资料`}</span></div>
           <div className="library-filters">
             <select className="library-category" aria-label="按分类筛选资料" value={categoryFilter} onChange={e => setCategoryFilter(e.target.value)}><option value="">全部分类</option>{(libraryView === 'files' ? categories : catalogCategories).map(c => <option key={c} value={c}>{c}</option>)}</select>
@@ -1076,7 +1214,26 @@ function App({user}: {user: User}) {
               {filter && <button type="button" aria-label="清空筛选" title="清空筛选" onClick={() => setFilter('')}>×</button>}
             </div>
           </div>
-        </div>
+        </div> : <div className="library-toolbar">
+          <div className="library-list-heading">
+            <h2>待补书单（高频缺口）</h2>
+            <span aria-live="polite">{filteredGaps.length} 条记录</span>
+          </div>
+          <div className="library-filters">
+            <select className="library-category" aria-label="按缺口状态筛选" value={gapStatusFilter} onChange={e => setGapStatusFilter(e.target.value as '' | KbGapStatus)}>
+              <option value="">全部状态（{gapsData.counts.total}）</option>
+              <option value="open">待补齐（{gapsData.counts.open}）</option>
+              <option value="resolved">已补齐（{gapsData.counts.resolved}）</option>
+              <option value="ignored">已忽略（{gapsData.counts.ignored}）</option>
+            </select>
+            <div className="library-search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+              <input aria-label="搜索待补书单" placeholder="搜索标准号、食品主题或典型提问" value={gapFilter} onChange={e => setGapFilter(e.target.value)} />
+              {gapFilter && <button type="button" aria-label="清空待补书单筛选" title="清空筛选" onClick={() => setGapFilter('')}>×</button>}
+            </div>
+            <button type="button" onClick={() => void refreshGaps().catch(showError)}>刷新</button>
+          </div>
+        </div>}
         {detail && <ResourceModal label="资料详情与版本" onClose={() => setDetailId(undefined)}><section className="resource-panel" aria-label="资料详情">
           <div className="resource-panel-head"><div><span className="eyebrow">资料详情 / 版本记录</span><h2>{detail.filename}</h2></div><button className="quiet-button" onClick={() => setDetailId(undefined)}>关闭详情</button></div>
           <div className="resource-panel-body">
@@ -1137,6 +1294,48 @@ function App({user}: {user: User}) {
             </div>
           </article>)}
         </>}
+        {libraryView === 'gaps' && <>
+          <div className="gap-summary-bar" aria-label="待补书单汇总">
+            <span className="health-pill grade-c">待补齐 {gapsData.counts.open}</span>
+            <span className="health-pill grade-a">已补齐 {gapsData.counts.resolved}</span>
+            <span className="health-pill grade-b">已忽略 {gapsData.counts.ignored}</span>
+            <small>问答遇到本地未收录标准或依据不足时自动登记，方便按高频缺口定向补库。</small>
+          </div>
+          {filteredGaps.length === 0 ? (
+            <div className="library-empty">
+              <strong>{gapsData.counts.total === 0 ? '当前暂无待补书单记录' : '未找到匹配的缺口记录'}</strong>
+              <p>{gapsData.counts.total === 0 ? '当用户提问命中本地未收录标准或缺乏可靠条款依据时，系统会自动将缺口沉淀至此。' : '可调整状态或关键词筛选后重试。'}</p>
+              {(gapStatusFilter || gapFilter) && <button type="button" onClick={() => {setGapStatusFilter(''); setGapFilter('')}}>清空筛选</button>}
+            </div>
+          ) : (
+            filteredGaps.map(item => {
+              const rowBusy = gapBusyId === item.id
+              return <article className="source doc-card gap-card" key={item.id}>
+                <div className="doc-card-main">
+                  <div className="doc-card-heading">
+                    <strong>{item.standard_no ? `${item.standard_no}${item.product_topic ? ` · ${item.product_topic}` : ''}` : (item.product_topic || '未标注标准号缺口')}</strong>
+                    <div className="resource-badges">
+                      <span className={`gap-status-badge status-${item.status}`}>{gapStatusLabels[item.status]}</span>
+                      <span className="gap-hit-badge">命中 {item.hit_count} 次</span>
+                      {item.web_fallback_used && <span className="gap-fallback-badge">已触发联网参考</span>}
+                    </div>
+                  </div>
+                  <p className="doc-meta-line">典型提问：{item.sample_question}</p>
+                  <small>首次登记 {new Date(item.first_seen_at).toLocaleString()} · 最近命中 {new Date(item.last_seen_at).toLocaleString()} · 归并键 {item.normalized_key}</small>
+                </div>
+                <div className="actions">
+                  {item.status === 'open' ? <>
+                    <button type="button" className="primary" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'resolved')}>标记已补齐</button>
+                    <button type="button" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'ignored')}>忽略</button>
+                  </> : (
+                    <button type="button" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'open')}>重新打开</button>
+                  )}
+                  {user.role === 'admin' && <button type="button" disabled={rowBusy} onClick={() => void deleteGapItem(item)}>删除</button>}
+                </div>
+              </article>
+            })
+          )}
+        </>}
         {libraryView === 'files' && sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
         {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter(''); setOnlyReviewFilter(false)}}>清空筛选</button></div>}
         {libraryView === 'files' && filteredSources.map(source => <article className="source" key={source.id}>
@@ -1163,6 +1362,65 @@ function App({user}: {user: User}) {
       </section>}
       </div>
     </main>
+    {duplicatePrompt && <ResourceModal label="检测到疑似已有旧版资料" onClose={() => void resolveDuplicatePrompt('cancel')}>
+      {(() => {
+        const selectedCandidate = duplicatePrompt.candidates.find(item => duplicateCandidateKey(item) === duplicatePrompt.selectedKey) ?? duplicatePrompt.candidates[0]
+        const canReplaceSelected = Boolean(selectedCandidate?.can_replace)
+        return <section className="resource-panel duplicate-modal" aria-label="上传新版防呆提醒">
+          <div className="resource-panel-head">
+            <div>
+              <span className="eyebrow">防呆版本提醒 · 避免新旧并存</span>
+              <h2>检测到库中可能已存在旧版资料</h2>
+              <p>待上传文件：{duplicatePrompt.file.name}</p>
+            </div>
+            <button type="button" className="quiet-button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('cancel')}>取消 ×</button>
+          </div>
+          <div className="resource-panel-body">
+            <div className="duplicate-warning-banner" role="alert">
+              库中已存在《{selectedCandidate.title}》，直接上传会与旧版并存；是否改为上传为该资料的新版本（发布后自动停用旧版）？
+            </div>
+            <div className="duplicate-candidate-list" role="radiogroup" aria-label="匹配到的已有资料">
+              {duplicatePrompt.candidates.map(candidate => {
+                const candidateKey = duplicateCandidateKey(candidate)
+                const checked = candidateKey === duplicateCandidateKey(selectedCandidate)
+                return <label key={candidateKey} className={'duplicate-candidate-card' + (checked ? ' selected' : '')}>
+                  <input
+                    type="radio"
+                    name="duplicate-target"
+                    checked={checked}
+                    onChange={() => setDuplicatePrompt(prev => prev ? {...prev, selectedKey: candidateKey} : prev)}
+                  />
+                  <div className="duplicate-candidate-info">
+                    <strong>{candidate.title}</strong>
+                    <small>
+                      {[
+                        candidate.standard_no && `标准号：${candidate.standard_no}`,
+                        `原文件：${candidate.filename}`,
+                        sourceChannels[candidate.source_type] ? `来源：${sourceChannels[candidate.source_type]}` : '',
+                      ].filter(Boolean).join(' · ')}
+                    </small>
+                    <div className="resource-badges">
+                      {candidate.match_reasons.map(reason => <span key={reason} className="duplicate-reason-tag">{reason}</span>)}
+                      {candidate.can_replace
+                        ? <span data-state="published">支持作为新版本替换</span>
+                        : <span data-state="draft">{candidate.has_newer_version ? '已有更新版本，请在最新版本上替换' : '属于多文档资料包，不支持单文件替换'}</span>}
+                    </div>
+                  </div>
+                </label>
+              })}
+            </div>
+          </div>
+          <div className="resource-panel-footer">
+            <span>{canReplaceSelected ? '选择「作为新版本上传」将在新版发布后自动停用旧版' : '当前命中项属于资料包或已有后续版本，仅可独立上传或取消'}</span>
+            <div className="actions">
+              <button type="button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('cancel')}>取消上传</button>
+              <button type="button" disabled={uploading} onClick={() => void resolveDuplicatePrompt('independent')}>仍作为独立新文件上传</button>
+              <button type="button" className="primary" disabled={uploading || !canReplaceSelected} onClick={() => void resolveDuplicatePrompt('replace')}>作为新版本上传</button>
+            </div>
+          </div>
+        </section>
+      })()}
+    </ResourceModal>}
     {editingDoc && <ResourceModal label="编辑文档元数据" onClose={() => setEditingDoc(undefined)}>
       <DocumentMetadataModal
         doc={editingDoc}

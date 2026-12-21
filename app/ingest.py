@@ -16,15 +16,27 @@ from .table_import import NUMBER, docx_table_grid, pdf_table_grid, table_records
 
 FORMATS = {".pdf", ".docx", ".xlsx", ".csv"}
 SEED_FILE = Path(os.getenv("SEED_FILE", "/seed/食品安全知识库_知识条目.csv"))
-STANDARD = re.compile(r"(?<![a-z0-9])(?:GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－]\s*\d{4})?"
-                      r"|DBS\s*\d+\s*/\s*\d+\s*[-—–－]\s*\d{4})", re.I)
+PDF_DASHES = str.maketrans("—–－‐‑−⁃", "-------")
+STANDARD = re.compile(
+    r"(?<![a-z0-9/])(?:"
+    r"GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－‐‑−⁃]\s*\d{4})?"
+    r"|DBS\s*\d{2,4}\s*/\s*\d+(?:\.\d+)?(?:\s*[-—–－‐‑−⁃]\s*\d{4})?"
+    r"|DB\s*\d{2,4}\s*/\s*(?:T\s*)?\d+(?:\.\d+)?(?:\s*[-—–－‐‑−⁃]\s*\d{4})?"
+    r"|(?:(?:SB|QB|NY)\s*(?:/\s*T\s*)?|(?:SC|GH|LS|SN)\s*/\s*T\s*)\d+(?:\.\d+)?(?:\s*[-—–－‐‑−⁃]\s*\d{4})?"
+    r"|Q\s*/\s*(?:[A-Z0-9]{2,16}\s+\d+(?:\.\d+)?[A-Z]?|[A-Z]{2,12}\d{2,}(?:\.\d+)?[A-Z]?)(?:\s*[-—–－‐‑−⁃]\s*\d{4})?"
+    r")(?![a-z0-9])",
+    re.I,
+)
 CLAUSE = re.compile(r"第(?:[零一二三四五六七八九十百千]+|\d+(?:\.\d+)*)条")
 TABLE_CAPTION = re.compile(r"^(?:续\s*)?表\s*[A-Z]?\s*\d+(?:[.-]\d+)?(?:\s|[\u4e00-\u9fff]|$)")
 SECTION_START = re.compile(r"^\d+(?:\.\d+)+\s+[\u4e00-\u9fff]")
 JOINED_TABLE_VALUE = re.compile(r"(?:[≥≤]|[<>]=)\s*[0-9]+(?:\.[0-9]+)?(?:\.[0-9]+\.[0-9]+|GB\s*[0-9])", re.I)
 TABLE_REVIEW = "表格单元格无法可靠分离，需对照原表核对。"
 STANDARD_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*(发布|实施)")
-PDF_DASHES = str.maketrans("—–－‐‑−⁃", "-------")
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+DEFAULT_EMBEDDING_DEVICE = "cpu"
+DEFAULT_CHUNK_MAX_CHARS = 420
+DEFAULT_CHUNK_OVERLAP_CHARS = 50
 COLLECTION_FIELDS = (
     "doc_id", "doc_title", "content", "source_url", "doc_number", "doc_type",
     "subcategory", "section", "published_at", "effective_at", "version", "status",
@@ -39,8 +51,10 @@ AUTHORITY_LEVELS = ("法律", "行政法规", "规章", "标准", "文献资料"
 CATEGORY_GROUPS = ("法律法规", "部门规章", "国家标准", "行业标准", "地方标准", "企业标准", "文献资料", "其他业务资料")
 DOCUMENT_KIND_SQL = """coalesce(nullif(d.extra->>'document_kind', ''),
     CASE WHEN d.category IN ('国家标准','地方标准','行业标准','企业标准','团体标准') THEN d.category
-         WHEN d.source_format = 'pdf' AND d.standard_no ~* '^DBS' THEN '地方标准'
-         WHEN d.source_format = 'pdf' AND d.standard_no ~* '^GB' THEN '国家标准'
+         WHEN COALESCE(d.standard_no, '') ~* '^(?:DBS|DB\\s*\\d+)' THEN '地方标准'
+         WHEN COALESCE(d.standard_no, '') ~* '^GB(?:\\s*/\\s*T|\\s|\\d)' THEN '国家标准'
+         WHEN COALESCE(d.standard_no, '') ~* '^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)(?:\\s*/\\s*T|\\s|\\d)' THEN '行业标准'
+         WHEN COALESCE(d.standard_no, '') ~* '^Q\\s*/' THEN '企业标准'
          WHEN d.authority_level IN ('标准','法律','行政法规','规章','文献资料') THEN d.authority_level END)"""
 CATEGORY_GROUP_SQL = """CASE
     WHEN d.authority_level IN ('法律', '行政法规') THEN '法律法规'
@@ -49,15 +63,62 @@ CATEGORY_GROUP_SQL = """CASE
     WHEN strpos(COALESCE(d.category, ''), '国家标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '国家标准' THEN '国家标准'
     WHEN strpos(COALESCE(d.category, ''), '行业标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '行业标准' THEN '行业标准'
     WHEN strpos(COALESCE(d.category, ''), '地方标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '地方标准' THEN '地方标准'
-    WHEN strpos(COALESCE(d.category, ''), '企业标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '企业标准' OR COALESCE(d.standard_no, '') ~* '^Q/' THEN '企业标准'
+    WHEN strpos(COALESCE(d.category, ''), '企业标准') > 0 OR COALESCE(NULLIF(d.category, ''), s.category) = '企业标准' OR COALESCE(d.standard_no, '') ~* '^Q\\s*/' THEN '企业标准'
     WHEN COALESCE(NULLIF(d.category, ''), s.category) = '法律法规' OR strpos(COALESCE(d.category, ''), '法律') > 0 OR strpos(COALESCE(d.category, ''), '行政法规') > 0 THEN '法律法规'
     WHEN COALESCE(NULLIF(d.category, ''), s.category) = '部门规章' OR strpos(COALESCE(d.category, ''), '规章') > 0 THEN '部门规章'
     WHEN COALESCE(NULLIF(d.category, ''), s.category) = '文献资料' OR strpos(COALESCE(d.category, ''), '文献') > 0 OR strpos(COALESCE(d.category, ''), '技术文章') > 0 OR strpos(COALESCE(d.category, ''), '行业资讯') > 0 THEN '文献资料'
-    WHEN COALESCE(d.standard_no, '') ~* '^DBS?' THEN '地方标准'
-    WHEN COALESCE(d.standard_no, '') ~* '^GB' THEN '国家标准'
-    WHEN COALESCE(d.standard_no, '') ~* '^(QB|SB|NY|SC|GH|LS|WM|SN|YC)' THEN '行业标准'
+    WHEN COALESCE(d.standard_no, '') ~* '^(?:DBS|DB\\s*\\d+)' THEN '地方标准'
+    WHEN COALESCE(d.standard_no, '') ~* '^GB(?:\\s*/\\s*T|\\s|\\d)' THEN '国家标准'
+    WHEN COALESCE(d.standard_no, '') ~* '^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)(?:\\s*/\\s*T|\\s|\\d)' THEN '行业标准'
     ELSE '其他业务资料'
 END"""
+
+
+def standard_key(text):
+    return re.sub(r"\s+", "", (text or "").upper()).translate(PDF_DASHES).replace("／", "/")
+
+
+def standard_base_key(text):
+    return re.sub(r"-\d{4}$", "", standard_key(text))
+
+
+def standard_category_from_no(standard_no):
+    key = standard_key(standard_no)
+    if not key:
+        return None
+    if re.match(r"^(?:DBS|DB\d+)", key):
+        return "地方标准"
+    if re.match(r"^GB(?:/T|\d)", key):
+        return "国家标准"
+    if re.match(r"^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)(?:/T|\d)", key):
+        return "行业标准"
+    if key.startswith("Q/"):
+        return "企业标准"
+    return None
+
+
+def normalize_archived_standard_text(text):
+    text = (text or "").translate(PDF_DASHES).replace("／", "/")
+    text = re.sub(r"(?<![a-z0-9])(GB|SB|QB|NY|SC|GH|LS|SN)\s*[-_]\s*T(?=\s*\d)", r"\1/T", text, flags=re.I)
+    text = re.sub(
+        r"(?<![a-z0-9])(DBS\s*\d{2,4})\s*[-_]\s*(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
+        r"\1/",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?<![a-z0-9])(DB\s*\d{2,4})\s*[-_]\s*(T\s*(?:[-_]\s*)?)?(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
+        lambda m: f"{m.group(1)}/{'T ' if m.group(2) else ''}",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?<![a-z0-9])Q\s*[-_]\s*([A-Z0-9]{2,16}\s+\d+(?:\.\d+)?[A-Z]?(?:\s*-\s*\d{4})?)",
+        r"Q/\1",
+        text,
+        flags=re.I,
+    )
+    return text
 
 
 def classify_category_group(authority_level=None, doc_category=None, source_category=None, standard_no=None):
@@ -77,7 +138,7 @@ def classify_category_group(authority_level=None, doc_category=None, source_cate
         return "行业标准"
     if "地方标准" in cat or effective_cat == "地方标准":
         return "地方标准"
-    if "企业标准" in cat or effective_cat == "企业标准" or re.match(r"^Q/", std, re.I):
+    if "企业标准" in cat or effective_cat == "企业标准" or re.match(r"^Q\s*/", std, re.I):
         return "企业标准"
     if effective_cat == "法律法规" or "法律" in cat or "行政法规" in cat:
         return "法律法规"
@@ -85,28 +146,51 @@ def classify_category_group(authority_level=None, doc_category=None, source_cate
         return "部门规章"
     if effective_cat == "文献资料" or any(token in cat for token in ("文献", "技术文章", "行业资讯")):
         return "文献资料"
-    if re.match(r"^DBS?", std, re.I):
-        return "地方标准"
-    if re.match(r"^GB", std, re.I):
-        return "国家标准"
-    if re.match(r"^(?:QB|SB|NY|SC|GH|LS|WM|SN|YC)", std, re.I):
-        return "行业标准"
+    if std_cat := standard_category_from_no(std):
+        return std_cat
     return "其他业务资料"
 
 
-def standard_key(text):
-    return re.sub(r"\s+", "", text.upper()).translate(str.maketrans("—–－", "---"))
+def chunk_max_chars():
+    raw = os.getenv("CHUNK_MAX_CHARS", str(DEFAULT_CHUNK_MAX_CHARS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        value = DEFAULT_CHUNK_MAX_CHARS
+    return max(100, value)
+
+
+def chunk_overlap_chars(max_chars=None):
+    limit = max(100, int(max_chars)) if max_chars is not None else chunk_max_chars()
+    raw = os.getenv("CHUNK_OVERLAP_CHARS", str(DEFAULT_CHUNK_OVERLAP_CHARS)).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        value = DEFAULT_CHUNK_OVERLAP_CHARS
+    return max(0, min(value, limit // 3))
+
+
+def embedding_model_name():
+    return os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip() or DEFAULT_EMBEDDING_MODEL
+
+
+def embedding_device():
+    return os.getenv("EMBEDDING_DEVICE", DEFAULT_EMBEDDING_DEVICE).strip() or DEFAULT_EMBEDDING_DEVICE
 
 
 def keyword_text(text):
     return " ".join(token.lower() for token in jieba.cut_for_search(text) if token.isalnum())
 
 
-@lru_cache(maxsize=1)
-def model():
+@lru_cache(maxsize=2)
+def _load_embedding_model(model_name, device):
     from sentence_transformers import SentenceTransformer
 
-    return SentenceTransformer("BAAI/bge-small-zh-v1.5", device="cpu")
+    return SentenceTransformer(model_name, device=device)
+
+
+def model():
+    return _load_embedding_model(embedding_model_name(), embedding_device())
 
 
 def vectors(texts):
@@ -117,30 +201,110 @@ def vector_literal(vector):
     return "[" + ",".join(map(str, vector)) + "]"
 
 
-def parts(text, position, **fields):
-    text = text.strip()
-    while text:
-        end = len(text)
-        if end > 1100:
-            end = max(text.rfind("\n", 650, 1100), text.rfind("。", 650, 1100)) + 1 or 1100
-        yield {"content": text[:end], "position": position, **fields}
-        text = text[end:].lstrip()
+def parts(text, position, *, max_chars=None, overlap_chars=None, **fields):
+    text = (text or "").strip()
+    if not text:
+        return
+    limit = max(100, int(max_chars)) if max_chars is not None else chunk_max_chars()
+    overlap = (
+        max(0, min(int(overlap_chars), limit // 3))
+        if overlap_chars is not None
+        else chunk_overlap_chars(limit)
+    )
+    if len(text) <= limit:
+        yield {"content": text, "position": position, **fields}
+        return
+
+    min_cut = max(limit // 2, limit - 160)
+    start = 0
+    length = len(text)
+    while start < length:
+        if length - start <= limit:
+            piece = text[start:].strip()
+            if piece:
+                yield {"content": piece, "position": position, **fields}
+            break
+        window_end = start + limit
+        cut_floor = start + min_cut
+        end = -1
+        for sep in ("\n", "。", "；", "！", "？"):
+            pos = text.rfind(sep, cut_floor, window_end)
+            if pos > end:
+                end = pos
+        if end >= cut_floor:
+            end += 1
+        else:
+            soft = -1
+            for sep in ("，", ",", " "):
+                pos = text.rfind(sep, cut_floor, window_end)
+                if pos > soft:
+                    soft = pos
+            end = soft + 1 if soft >= cut_floor else window_end
+        if end <= start:
+            end = window_end
+        piece = text[start:end].strip()
+        if piece:
+            yield {"content": piece, "position": position, **fields}
+        if end >= length or not text[end:].strip():
+            break
+        if overlap > 0:
+            next_start = max(start + 1, end - overlap)
+            while next_start < length and text[next_start].isspace():
+                next_start += 1
+            if next_start <= start:
+                next_start = end
+        else:
+            next_start = end
+            while next_start < length and text[next_start].isspace():
+                next_start += 1
+        start = next_start
+
+
+def _emit_table_cell(context, value, position, max_chars, **metadata):
+    combined = f"{context} | {value}"
+    if len(combined) <= max_chars:
+        yield {"content": combined, "position": position, **metadata}
+        return
+    col_head, sep, col_body = value.partition("：")
+    if not sep:
+        col_head, sep, col_body = value.partition(": ")
+    if sep and col_head.strip() and len(col_head) <= 48:
+        prefix = f"{context} | {col_head}{sep}"
+        body = col_body.strip()
+    else:
+        prefix = f"{context} | "
+        body = value
+    available = max_chars - len(prefix)
+    if available >= 100 and body:
+        sub_overlap = min(chunk_overlap_chars(max_chars), available // 3)
+        for piece in parts(body, position, max_chars=available, overlap_chars=sub_overlap, **metadata):
+            yield {**piece, "content": prefix + piece["content"]}
+    else:
+        yield from parts(combined, position, max_chars=max_chars, **metadata)
 
 
 def packed_table_record(fields, position, **metadata):
+    max_chars = chunk_max_chars()
     context, *values = fields
+    if not values:
+        yield from parts(context, position, max_chars=max_chars, **metadata)
+        return
     if len(values) > 1 and all(" / " in cell.partition("：")[0] and
                                NUMBER.fullmatch(cell.partition("：")[2]) for cell in values):
         for value in values:
-            yield from parts(f"{context} | {value}", position, **metadata)
+            yield from _emit_table_cell(context, value, position, max_chars, **metadata)
         return
     text = context
     for value in values:
-        if len(text) + len(value) + 3 > 1100 and text != context:
-            yield from parts(text, position, **metadata)
+        if len(text) + len(value) + 3 > max_chars and text != context:
+            yield from parts(text, position, max_chars=max_chars, **metadata)
             text = context
+        if text == context and len(context) + len(value) + 3 > max_chars:
+            yield from _emit_table_cell(context, value, position, max_chars, **metadata)
+            continue
         text += " | " + value
-    yield from parts(text, position, **metadata)
+    if text != context:
+        yield from parts(text, position, max_chars=max_chars, **metadata)
 
 
 def positioned_pdf_lines(page, textpage=None, table_boxes=()):
@@ -220,16 +384,17 @@ def pdf_cover_metadata(data, filename):
     no = next((match for match in candidates if match), None)
     if no is None or "-" not in standard_key(no.group()):
         return {}
-    filename = filename.translate(PDF_DASHES)
-    # Archived PDF names replace the slash in a DBS designation with a hyphen.
-    filename = re.sub(r"(DBS\s*\d+)\s*-\s*(?=\d+\s*-\s*\d{4})", r"\1/", filename, flags=re.I)
+    filename = normalize_archived_standard_text(filename)
     filename_code = STANDARD.search(filename)
     if filename_code and standard_key(filename_code.group()) != standard_key(no.group()):
         return {}
     dates = {kind: set() for kind in ("发布", "实施")}
     for value, kind in STANDARD_DATE.findall(cover):
         dates[kind].add(date_or_none(value))
-    metadata = {"standard_no": no.group(), "category": "地方标准" if no.group().upper().startswith("DBS") else "国家标准"}
+    metadata = {
+        "standard_no": no.group(),
+        "category": standard_category_from_no(no.group()) or "国家标准",
+    }
     if all(len(values) == 1 for values in dates.values()):
         published, = dates["发布"]
         effective, = dates["实施"]
@@ -281,17 +446,24 @@ def file_chunks(data, suffix):
 
 def table_chunks(rows, label):
     headers = None
+    max_chars = chunk_max_chars()
     for index, row in enumerate(rows, 1):
         values = [str(value) if value is not None else "" for value in row]
         if not any(value.strip() for value in values):
             continue
         if headers is None:
             headers = values
-        line = " | ".join(
+        cells = [
             f"{headers[column] or f'列 {column + 1}'}: {value}" if column < len(headers) else value
             for column, value in enumerate(values) if value.strip()
-        )
-        yield from parts(line, f"{label} · 第 {index} 行", heading_path=label)
+        ]
+        if not cells:
+            continue
+        line = " | ".join(cells)
+        if len(line) <= max_chars or len(cells) == 1:
+            yield from parts(line, f"{label} · 第 {index} 行", heading_path=label)
+        else:
+            yield from packed_table_record(cells, f"{label} · 第 {index} 行", heading_path=label)
 
 
 def date_or_none(value):
@@ -309,6 +481,8 @@ def seed_rows(data):
 
 
 def crawl_documents(rows_by_document):
+    max_chars = chunk_max_chars()
+    overlap = chunk_overlap_chars(max_chars)
     for rows in rows_by_document.values():
         row = rows[0]
         document = {
@@ -321,10 +495,30 @@ def crawl_documents(rows_by_document):
             "source_format": "csv", "file_uri": row["source_url"],
             "extra": Jsonb({"scope_status": row["scope_status"]}),
         }
-        chunks = [{
-            "external_entry_id": row["entry_id"], "heading_path": row["section"],
-            "content": row["content"], "position": f"条目 {row['entry_id']}", "seq": int(row["seq"]),
-        } for row in rows]
+        chunks = []
+        seq = 0
+        for item in rows:
+            content = (item["content"] or "").strip()
+            if not content:
+                continue
+            entry_id = item["entry_id"]
+            position = f"条目 {entry_id}"
+            parent_clause = CLAUSE.search(content[:40])
+            inherited_clause = parent_clause.group() if parent_clause else None
+            pieces = list(parts(
+                content,
+                position,
+                max_chars=max_chars,
+                overlap_chars=overlap,
+                heading_path=item["section"],
+            ))
+            for idx, piece in enumerate(pieces, 1):
+                seq += 1
+                piece_clause = CLAUSE.search(piece["content"][:40])
+                piece["external_entry_id"] = entry_id if idx == 1 else f"{entry_id}#p{idx}"
+                piece["clause_no"] = piece_clause.group() if piece_clause else inherited_clause
+                piece["seq"] = seq
+                chunks.append(piece)
         yield document, chunks
 
 
@@ -455,7 +649,7 @@ def uploaded_csv_documents(data, *, collection=False):
             raise ValueError(f"CSV 第 {number} 条记录缺少文档标识、名称、内容或必填的标准号。")
         category = (row.get("subcategory") or "").strip()
         if not category and STANDARD.fullmatch(standard_no):
-            category = "地方标准" if standard_key(standard_no).startswith("DBS") else "国家标准"
+            category = standard_category_from_no(standard_no) or "国家标准"
         metadata = {"title": title, "standard_no": standard_no or None, "source_format": "csv",
                     "category": category, "authority_level": "用户上传"}
         extra = {}
@@ -608,7 +802,7 @@ def index_documents(cursor, source_id, documents, *, reuse_from=None):
             for (index, chunk), text in zip(batch, texts, strict=True):
                 clause = CLAUSE.search(chunk["content"][:40])
                 rows.append((
-                    doc_id, chunk.get("external_entry_id"), clause.group() if clause else None,
+                    doc_id, chunk.get("external_entry_id"), chunk.get("clause_no") or (clause.group() if clause else None),
                     chunk.get("heading_path"), chunk["content"], chunk.get("page_no"),
                     chunk["position"], chunk.get("seq", index), keyword_text(text),
                     reused[text], chunk.get("review_reason") or (TABLE_REVIEW if JOINED_TABLE_VALUE.search(chunk["content"]) else None),

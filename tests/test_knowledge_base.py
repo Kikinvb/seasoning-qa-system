@@ -159,7 +159,11 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertTrue(on_date_citations)
 
     def test_seed_keeps_limits_and_methods_with_their_applicable_rows(self):
+        from app.ingest import SEED_FILE
+
         seed = Path(__file__).resolve().parents[1] / "data" / "processed" / "食品安全知识库_知识条目.csv"
+        if not seed.is_file():
+            seed = SEED_FILE
         rows = seed_rows(seed.read_bytes())
         safety = next(row["content"] for row in rows["FM-STD-53161"] if row["entry_id"] == "KB04244-T2")
         self.assertIn("≥ 0.4 g/100 mL", safety)
@@ -771,4 +775,405 @@ class KnowledgeBaseTests(unittest.TestCase):
             self.assertIn(expected, tokens)
         for stopword in ("的", "是", "多少", "要求", "牌"):
             self.assertNotIn(stopword, tokens)
+
+    def test_parts_narrow_chunking_with_overlap_and_termination_guarantees(self):
+        import os
+        from app.ingest import crawl_documents, parts
+
+        short = "GB 2717-2018 酿造酱油氨基酸态氮不低于 0.4 g/100mL。"
+        self.assertEqual([item["content"] for item in parts(short, "第 1 页")], [short])
+
+        sentence = "酿造酱油生产过程应严格控制原料验收、制曲发酵、压榨过滤与灭菌灌装等关键环节，并按批检验氨基酸态氮与菌落总数。"
+        long_text = "".join(f"第{i}段：{sentence}\n" for i in range(1, 20))
+        with patch.dict(os.environ, {"CHUNK_MAX_CHARS": "420", "CHUNK_OVERLAP_CHARS": "50"}):
+            chunks = list(parts(long_text, "第 2 页", heading_path="3 技术要求"))
+        self.assertGreater(len(chunks), 2)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk["content"]), 420)
+            self.assertEqual(chunk["position"], "第 2 页")
+            self.assertEqual(chunk["heading_path"], "3 技术要求")
+        for prev_chunk, next_chunk in zip(chunks, chunks[1:]):
+            # Tail of previous chunk overlaps with start of next chunk
+            tail_window = prev_chunk["content"][-60:]
+            self.assertTrue(
+                any(next_chunk["content"].startswith(tail_window[idx:]) for idx in range(len(tail_window) - 10)),
+                f"Expected overlap between {tail_window!r} and {next_chunk['content'][:60]!r}",
+            )
+
+        # Punctuation-free and whitespace-heavy inputs terminate cleanly without infinite loop
+        solid = "甲" * 1050
+        solid_chunks = list(parts(solid, "第 3 页", max_chars=420, overlap_chars=50))
+        self.assertEqual(len(solid_chunks), 3)
+        self.assertTrue(all(len(item["content"]) <= 420 for item in solid_chunks))
+        self.assertEqual(solid_chunks[0]["content"][-50:], solid_chunks[1]["content"][:50])
+
+        spaced = ("乙" * 350) + (" " * 120) + ("丙" * 200)
+        spaced_chunks = list(parts(spaced, "第 4 页", max_chars=420, overlap_chars=50))
+        self.assertEqual(len(spaced_chunks), 2)
+        self.assertTrue(spaced_chunks[1]["content"].startswith("丙"))
+
+        # Seed CSV import path also splits oversized legal clauses while keeping position & clause_no
+        oversized_clause = "第一百二十四条 " + ("违法生产经营不符合食品安全标准的食品，没收违法所得并处罚款。" * 25)
+        docs = list(crawl_documents({
+            "FM-LAW-TEST": [{
+                "doc_id": "FM-LAW-TEST", "doc_title": "测试食品安全法", "doc_type": "法律",
+                "subcategory": "通用基础", "doc_number": "主席令测试号", "version": "",
+                "scope": "", "status": "现行有效", "effective_at": "2015-10-01",
+                "published_at": "2015-04-24", "source_url": "https://example.org/law",
+                "scope_status": "ok", "entry_id": "KB99999", "section": "法律责任",
+                "content": oversized_clause, "seq": "1",
+            }]
+        }))
+        _, seed_chunks = docs[0]
+        self.assertGreater(len(seed_chunks), 1)
+        self.assertEqual(seed_chunks[0]["external_entry_id"], "KB99999")
+        self.assertEqual(seed_chunks[1]["external_entry_id"], "KB99999#p2")
+        self.assertEqual([c["seq"] for c in seed_chunks], list(range(1, len(seed_chunks) + 1)))
+        self.assertTrue(all(c["position"] == "条目 KB99999" for c in seed_chunks))
+        self.assertTrue(all(c["clause_no"] == "第一百二十四条" for c in seed_chunks))
+        self.assertTrue(all(len(c["content"]) <= 420 for c in seed_chunks))
+
+    def test_packed_table_record_preserves_short_rows_and_retains_headers_when_split(self):
+        import os
+        from app.ingest import packed_table_record
+
+        with patch.dict(os.environ, {"CHUNK_MAX_CHARS": "420", "CHUNK_OVERLAP_CHARS": "50"}):
+            short_rows = list(packed_table_record(
+                ["项目：总酸（以乙酸计）", "食醋：≥ 3.5 g/100mL", "甜醋：≥ 2.5 g/100mL", "检验方法：GB/T 5009.41"],
+                "第 2 页 · 表2 · 表格第 1 行",
+                heading_path="表2 理化指标",
+            ))
+            self.assertEqual(len(short_rows), 1)
+            self.assertIn("食醋：≥ 3.5", short_rows[0]["content"])
+            self.assertIn("甜醋：≥ 2.5", short_rows[0]["content"])
+
+            wide_rows = list(packed_table_record(
+                [
+                    "项目：苯甲酸及其钠盐",
+                    "类别甲：" + ("适用于酿造酱油与配制酱油最大使用量 1.0 g/kg，按苯甲酸计。" * 6),
+                    "类别乙：" + ("适用于食醋及复合调味料最大使用量 1.0 g/kg，需符合安全规范。" * 6),
+                    "检验方法：GB 5009.28",
+                ],
+                "第 5 页 · 表A.1 · 表格第 3 行",
+                heading_path="表A.1",
+            ))
+            self.assertGreater(len(wide_rows), 1)
+            for row in wide_rows:
+                self.assertLessEqual(len(row["content"]), 420)
+                self.assertTrue(row["content"].startswith("项目：苯甲酸及其钠盐 | "))
+
+            giant_cell_rows = list(packed_table_record(
+                [
+                    "项目：氨基酸态氮",
+                    "备注说明：" + ("样品测定前需充分混匀并按法定前处理步骤稀释至规定体积，平行测定两次取算术平均值。" * 15),
+                ],
+                "第 6 页 · 表2 · 表格第 4 行",
+                heading_path="表2",
+            ))
+            self.assertGreater(len(giant_cell_rows), 1)
+            for row in giant_cell_rows:
+                self.assertLessEqual(len(row["content"]), 420)
+                self.assertTrue(row["content"].startswith("项目：氨基酸态氮 | 备注说明："))
+
+    @patch("pymupdf.open")
+    def test_extended_standard_regex_recognizes_industry_local_enterprise_and_avoids_false_positives(self, open_pdf):
+        from app.ingest import STANDARD, standard_base_key, standard_category_from_no, standard_key
+        from app.search import hierarchy_tier_label, standard_references
+
+        positive_cases = [
+            ("查询 SB/T 10336-2012 配制酱油要求", ["SB/T10336-2012"], "SB/T10336", "行业标准"),
+            ("SB 10336-2012 强制性商务标准", ["SB10336-2012"], "SB10336", "行业标准"),
+            ("QB/T 4972-2016 暂养型海水精指标", ["QB/T4972-2016"], "QB/T4972", "行业标准"),
+            ("QB 1505-2007 轻工标准", ["QB1505-2007"], "QB1505", "行业标准"),
+            ("NY/T 743-2020 农业行业标准", ["NY/T743-2020"], "NY/T743", "行业标准"),
+            ("NY 5001-2001 无公害食品", ["NY5001-2001"], "NY5001", "行业标准"),
+            ("SC/T 3011-2001 水产行业标准", ["SC/T3011-2001"], "SC/T3011", "行业标准"),
+            ("GH/T 1071-2011 供销合作行业标准", ["GH/T1071-2011"], "GH/T1071", "行业标准"),
+            ("LS/T 3212-2014 粮食行业标准", ["LS/T3212-2014"], "LS/T3212", "行业标准"),
+            ("SN/T 0173-2018 进出口商品检验行业标准", ["SN/T0173-2018"], "SN/T0173", "行业标准"),
+            ("DB11/T 1234-2024 北京市地方标准", ["DB11/T1234-2024"], "DB11/T1234", "地方标准"),
+            ("DB 31/ 2001-2020 上海市地方标准", ["DB31/2001-2020"], "DB31/2001", "地方标准"),
+            ("DBS 62/021—2026 武威熏醋", ["DBS62/021-2026"], "DBS62/021", "地方标准"),
+            ("企业标准 Q/XH 0021S-2025 复合调味汁", ["Q/XH0021S-2025"], "Q/XH0021S", "企业标准"),
+            ("企业标准 Q/QH0001S-2026 调味粉", ["Q/QH0001S-2026"], "Q/QH0001S", "企业标准"),
+        ]
+        for text, expected_refs, expected_base, expected_cat in positive_cases:
+            refs = standard_references(text)
+            self.assertEqual(refs, expected_refs, f"Failed refs for {text!r}")
+            self.assertEqual(standard_base_key(refs[0]), expected_base)
+            self.assertEqual(standard_category_from_no(refs[0]), expected_cat)
+            self.assertEqual(classify_category_group("标准", "", "", refs[0]), expected_cat)
+            self.assertEqual(hierarchy_tier_label("标准", None, refs[0]), expected_cat)
+
+        false_positive_samples = [
+            "USB 2.0 接口传输速率与 SONY 1000 传感器测试",
+            "Do we have ANY 2025 updates or MANY 100 items in company 2026?",
+            "实验室噪声应小于 60 dB，数据库版本为 DB2 或 MariaDB 10",
+            "设备序列号 SN 12345，型号 SC 200，批次 LS 10，编号 GH 5",
+            "净含量 SB 100mg、NY 50kg、QB 10ml、GB 500g",
+            "请访问 https://example.org/q/abc 123 或查看 FAQ/AB 12 与 Q/A 1 说明",
+            "清真证书和清真标签（修订）令 2017 (S 5/2017) 与条目标识 KB04247",
+        ]
+        for text in false_positive_samples:
+            self.assertEqual(standard_references(text), [], f"Unexpected false positive in {text!r}: {STANDARD.findall(text)}")
+
+        pdf = open_pdf.return_value.__enter__.return_value
+        pdf.__len__.return_value = 1
+        cover = pdf.__getitem__.return_value
+        cover.get_text.return_value = "SB/T 10336—2012\n2012-08-01 发布\n2012-12-01 实施"
+        self.assertEqual(
+            pdf_cover_metadata(b"", "SB-T 10336-2012_配制酱油.pdf"),
+            {
+                "standard_no": "SB/T 10336-2012",
+                "category": "行业标准",
+                "publish_date": date(2012, 8, 1),
+                "effective_date": date(2012, 12, 1),
+            },
+        )
+        cover.get_text.return_value = "Q/XH 0021S-2025\n2025-03-01 发布\n2025-04-01 实施"
+        self.assertEqual(
+            pdf_cover_metadata(b"", "Q_XH 0021S-2025_调味汁.pdf"),
+            {
+                "standard_no": "Q/XH 0021S-2025",
+                "category": "企业标准",
+                "publish_date": date(2025, 3, 1),
+                "effective_date": date(2025, 4, 1),
+            },
+        )
+        self.assertEqual(standard_key("DB11／T 1234—2024"), "DB11/T1234-2024")
+
+    def test_duplicate_upload_precheck_matches_exact_similar_and_standard_base(self):
+        from app.main import check_route_permission, match_duplicate_candidates, normalize_upload_stem
+
+        self.assertEqual(normalize_upload_stem("企业内控管理规范_20251201_v1.docx"), "企业内控管理规范")
+        self.assertEqual(normalize_upload_stem("企业内控管理规范_v2.pdf"), "企业内控管理规范")
+
+        existing_rows = [
+            {
+                "source_id": "src-upload-1", "document_id": "doc-1",
+                "filename": "QB_T 9999-2025_调味品测试规范_v1.pdf",
+                "title": "QB/T 9999-2025 调味品测试规范",
+                "standard_no": "QB/T 9999-2025",
+                "source_type": "upload", "publication": "published",
+                "category": "行业标准", "has_newer_version": False, "created_at": "2026-12-01",
+            },
+            {
+                "source_id": "src-upload-2", "document_id": "doc-2",
+                "filename": "企业内控管理规范_20251201_v1.docx",
+                "title": "企业内控管理规范_20251201_v1.docx",
+                "standard_no": None,
+                "source_type": "upload", "publication": "published",
+                "category": "业务资料", "has_newer_version": False, "created_at": "2026-12-02",
+            },
+            {
+                "source_id": "src-seed", "document_id": "doc-gb2717",
+                "filename": "食品安全知识库_知识条目.csv",
+                "title": "GB 2717-2018 食品安全国家标准 酱油",
+                "standard_no": "GB 2717-2018",
+                "source_type": "foodmate", "publication": "published",
+                "category": "国家标准", "has_newer_version": False, "created_at": "2026-11-01",
+            },
+            {
+                "source_id": "src-upload-q", "document_id": "doc-q",
+                "filename": "Q_XH 0021S-2025_复合调味汁.pdf",
+                "title": "Q/XH 0021S-2025 复合调味汁",
+                "standard_no": "Q/XH 0021S-2025",
+                "source_type": "upload", "publication": "published",
+                "category": "企业标准", "has_newer_version": True, "created_at": "2026-11-15",
+            },
+        ]
+
+        # Same standard base + similar stem on replaceable upload
+        by_std = match_duplicate_candidates(existing_rows, "QB_T 9999-2026_调味品测试规范_v2.pdf")
+        self.assertEqual(len(by_std), 1)
+        self.assertEqual(by_std[0]["source_id"], "src-upload-1")
+        self.assertTrue(by_std[0]["can_replace"])
+        self.assertTrue(any("QB/T9999" in r for r in by_std[0]["match_reasons"]))
+
+        # Similar filename ignoring extension / version / date suffix
+        by_stem = match_duplicate_candidates(existing_rows, "企业内控管理规范_v2.pdf")
+        self.assertEqual(len(by_stem), 1)
+        self.assertEqual(by_stem[0]["source_id"], "src-upload-2")
+        self.assertTrue(by_stem[0]["can_replace"])
+        self.assertIn("近似文件名/标题", by_stem[0]["match_reasons"])
+
+        # Seed bundle match warns user but marks can_replace=False
+        by_seed = match_duplicate_candidates(existing_rows, "GB 2717-2026_酱油.pdf")
+        self.assertEqual(len(by_seed), 1)
+        self.assertEqual(by_seed[0]["source_id"], "src-seed")
+        self.assertFalse(by_seed[0]["can_replace"])
+        self.assertTrue(any("GB2717" in r for r in by_seed[0]["match_reasons"]))
+
+        # Enterprise standard base match with already-replaced source -> can_replace=False
+        by_q = match_duplicate_candidates(existing_rows, "Q_XH 0021S-2026_新版.pdf")
+        self.assertEqual(len(by_q), 1)
+        self.assertFalse(by_q[0]["can_replace"])
+        self.assertTrue(by_q[0]["has_newer_version"])
+
+        # Completely unrelated file -> no duplicates
+        self.assertEqual(match_duplicate_candidates(existing_rows, "全新未收录车间清洁SOP_2026.pdf"), [])
+
+        # Permission check for check-duplicate
+        self.assertIsNone(check_route_permission("/api/sources/check-duplicate", "POST", {}, "admin"))
+        self.assertIsNone(check_route_permission("/api/sources/check-duplicate", "POST", {}, "maintainer"))
+        self.assertEqual(check_route_permission("/api/sources/check-duplicate", "POST", {}, "user"), (403, "需要知识库维护权限。"))
+
+    def test_kb_gap_log_helpers_and_permissions(self):
+        from unittest.mock import MagicMock
+        from app.kb_gaps import delete_kb_gap, list_kb_gaps, normalize_gap_key, record_kb_gap, update_kb_gap_status
+        from app.main import check_route_permission
+
+        self.assertEqual(normalize_gap_key("蚝油按 GB 2760-2024 苯甲酸限量是多少？"), "std:GB2760-2024")
+        self.assertEqual(normalize_gap_key("请问 SB/T 10336-2012 怎么规定？"), "std:SB/T10336-2012")
+        self.assertEqual(normalize_gap_key("蚝油的防腐剂限量是多少？"), "topic:蚝油:防腐剂")
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = {
+            "id": 7, "normalized_key": "std:GB2760-2024",
+            "sample_question": "蚝油 GB 2760-2024 苯甲酸限量是多少？",
+            "standard_no": "GB 2760-2024", "product_topic": "蚝油",
+            "hit_count": 2, "web_fallback_used": True, "status": "open",
+        }
+        recorded = record_kb_gap(conn, "蚝油 GB 2760-2024 苯甲酸限量是多少？", web_fallback_used=True)
+        self.assertEqual(recorded["normalized_key"], "std:GB2760-2024")
+        sql_arg, params_arg = conn.execute.call_args.args
+        self.assertIn("ON CONFLICT (normalized_key) DO UPDATE", sql_arg)
+        self.assertEqual(params_arg[0], "std:GB2760-2024")
+        self.assertEqual(params_arg[2], "GB 2760-2024")
+        self.assertEqual(params_arg[3], "蚝油")
+        self.assertTrue(params_arg[4])
+
+        conn.execute.return_value.fetchall.side_effect = [
+            [{"status": "open", "cnt": 2}, {"status": "resolved", "cnt": 1}],
+            [recorded],
+        ]
+        listed = list_kb_gaps(conn, status="open", q="GB 2760")
+        self.assertEqual(listed["counts"], {"total": 3, "open": 2, "resolved": 1, "ignored": 0})
+        self.assertEqual(len(listed["items"]), 1)
+
+        with self.assertRaises(ValueError):
+            list_kb_gaps(conn, status="invalid")
+        with self.assertRaises(ValueError):
+            update_kb_gap_status(conn, 7, "invalid")
+
+        conn.execute.return_value.fetchone.return_value = {**recorded, "status": "resolved"}
+        updated = update_kb_gap_status(conn, 7, "resolved")
+        self.assertEqual(updated["status"], "resolved")
+
+        conn.execute.return_value.fetchone.return_value = {"id": 7}
+        self.assertEqual(delete_kb_gap(conn, 7)["id"], 7)
+
+        # Route permissions: GET/PATCH allow admin+maintainer; DELETE admin only
+        for role in ("admin", "maintainer"):
+            self.assertIsNone(check_route_permission("/api/kb/gaps", "GET", {}, role))
+            self.assertIsNone(check_route_permission("/api/kb/gaps/7", "PATCH", {}, role))
+        self.assertEqual(check_route_permission("/api/kb/gaps", "GET", {}, "user"), (403, "需要知识库维护权限。"))
+        self.assertEqual(check_route_permission("/api/kb/gaps/7", "PATCH", {}, "user"), (403, "需要知识库维护权限。"))
+        self.assertIsNone(check_route_permission("/api/kb/gaps/7", "DELETE", {}, "admin"))
+        self.assertEqual(check_route_permission("/api/kb/gaps/7", "DELETE", {}, "maintainer"), (403, "需要管理员权限。"))
+        self.assertEqual(check_route_permission("/api/kb/gaps/7", "DELETE", {}, "user"), (403, "需要管理员权限。"))
+
+    def test_reranker_hook_passthrough_when_disabled_and_reorders_or_falls_back_when_enabled(self):
+        import os
+        from unittest.mock import MagicMock
+        from app.ingest import embedding_device, embedding_model_name
+        from app.search import rerank_candidates, reranker_config
+
+        items = [
+            {"id": "c1", "title": "文档A", "content": "内容A"},
+            {"id": "c2", "title": "文档B", "content": "内容B"},
+            {"id": "c3", "title": "文档C", "content": "内容C"},
+        ]
+
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("EMBEDDING_MODEL", "EMBEDDING_DEVICE", "RERANKER_ENABLED", "RERANKER_BASE_URL", "RERANKER_MODEL"):
+                os.environ.pop(k, None)
+            self.assertEqual(embedding_model_name(), "BAAI/bge-small-zh-v1.5")
+            self.assertEqual(embedding_device(), "cpu")
+            self.assertFalse(reranker_config()["enabled"])
+            with patch("app.search.httpx.Client") as mocked_client:
+                passed = rerank_candidates("酱油总酸", items, top_k=2)
+                mocked_client.assert_not_called()
+                self.assertEqual([x["id"] for x in passed], ["c1", "c2"])
+
+        env_enabled = {
+            "RERANKER_ENABLED": "true",
+            "RERANKER_BASE_URL": "http://127.0.0.1:8002/v1",
+            "RERANKER_MODEL": "BAAI/bge-reranker-v2-m3",
+            "RERANKER_API_KEY": "test-key",
+            "RERANKER_TIMEOUT": "3",
+        }
+        with patch.dict(os.environ, env_enabled, clear=False):
+            mock_resp = MagicMock()
+            mock_resp.json.return_value = {
+                "results": [
+                    {"index": 2, "relevance_score": 0.95},
+                    {"index": 0, "relevance_score": 0.62},
+                ]
+            }
+            with patch("app.search.httpx.Client") as mocked_client:
+                mocked_client.return_value.__enter__.return_value.post.return_value = mock_resp
+                reordered = rerank_candidates("酱油指标", items, top_k=2)
+                self.assertEqual([x["id"] for x in reordered], ["c3", "c1"])
+
+            # Network error gracefully falls back to original order
+            with patch("app.search.httpx.Client") as mocked_client:
+                mocked_client.return_value.__enter__.return_value.post.side_effect = RuntimeError("timeout")
+                fallback = rerank_candidates("酱油指标", items, top_k=2)
+                self.assertEqual([x["id"] for x in fallback], ["c1", "c2"])
+
+    @patch("scripts.rebuild_chunks_v2.vectors", side_effect=lambda texts: [[0.1, 0.2] for _ in texts])
+    def test_rebuild_chunks_v2_preserves_reviewed_chunks_and_splits_oversized_unreviewed(self, mocked_vectors):
+        from unittest.mock import MagicMock
+        from scripts.rebuild_chunks_v2 import rebuild_published_chunks
+
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        before_stats = {
+            "published_docs": 1, "total_chunks": 2, "reviewed_chunks": 1,
+            "pending_review_chunks": 0, "gt_420": 1, "gt_450": 1, "gt_550": 1,
+            "gt_1000": 0, "max_len": 700, "avg_len": 500.0, "p95_len": 680.0,
+        }
+        after_stats = {**before_stats, "total_chunks": 3, "gt_420": 0, "gt_450": 0, "gt_550": 0, "max_len": 410}
+        conn.execute.return_value.fetchone.side_effect = [before_stats, after_stats]
+        conn.execute.return_value.fetchall.side_effect = [
+            [{"id": "doc-1", "title": "GB 2719-2018 食品安全国家标准 食醋", "standard_no": "GB 2719-2018"}],
+            [{"external_entry_id": "KB04247"}, {"external_entry_id": "KB04248"}],
+        ]
+        cursor.execute.return_value.fetchall.return_value = [
+            {
+                "id": "chunk-reviewed", "document_id": "doc-1", "external_entry_id": "KB04247",
+                "clause_no": None, "heading_path": "3.3 理化指标",
+                "content": "人工核对放行表" * 70,  # Intentionally > 420 to prove reviewed_at protects it!
+                "page_no": None, "anchor": None, "position": "条目 KB04247",
+                "seq": 1, "review_reason": None, "reviewed_at": "2026-12-20T16:11:55Z", "reviewed_by": "auto_qa_admin",
+            },
+            {
+                "id": "chunk-long", "document_id": "doc-1", "external_entry_id": "KB04248",
+                "clause_no": None, "heading_path": "正文",
+                "content": "第三条 " + ("食醋生产应当符合食品安全国家标准及相关规范要求。" * 35),
+                "page_no": None, "anchor": None, "position": "条目 KB04248",
+                "seq": 2, "review_reason": None, "reviewed_at": None, "reviewed_by": None,
+            },
+        ]
+
+        result = rebuild_published_chunks(conn, max_chars=420, overlap_chars=50)
+        self.assertEqual(result["reviewed_chunks_preserved"], 1)
+        self.assertEqual(result["chunks_split"], 1)
+        self.assertGreaterEqual(result["chunks_inserted"], 1)
+        mocked_vectors.assert_called_once()
+        # Ensure chunk-reviewed was never updated or touched
+        updated_ids = [
+            call.args[1][-1]
+            for call in cursor.execute.call_args_list
+            if isinstance(call.args[0], str) and call.args[0].strip().startswith("UPDATE kb_chunk")
+        ]
+        self.assertNotIn("chunk-reviewed", updated_ids)
+        self.assertIn("chunk-long", updated_ids)
+        cursor.executemany.assert_called_once()
+        inserted_rows = cursor.executemany.call_args.args[1]
+        self.assertEqual(inserted_rows[0][1], "KB04248#p2")
+        self.assertEqual(inserted_rows[0][2], "第三条")
+        self.assertEqual(inserted_rows[0][7], "条目 KB04248")
+
 

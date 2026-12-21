@@ -73,3 +73,55 @@ docker compose \
    - 分别点击两个面板的 **「测试已保存配置」**，均提示 `已保存的配置测试通过。` 即代表问答与预警双模块已成功切入本地 4×RTX 5090 推理集群。
 3. **快速回退云端 API（应急预案）**：
    - 如需在硬件维护期间临时切回云端 API，只需将 `.model.env` 恢复为云端 `MODEL_BASE_URL`、`MODEL_NAME` 与 `MODEL_API_KEY`，执行 `docker compose -f compose.yaml -f compose.warning.yaml up -d` 重载环境变量即可，知识库数据与历史会话不受任何影响。
+
+---
+
+## 五、切换本地检索向量模型（`BAAI/bge-m3`）与可选重排器（Reranker）
+
+在无独立显卡环境中，系统默认使用 `BAAI/bge-small-zh-v1.5`（CPU、512 维）配合 `CHUNK_MAX_CHARS=420` / `CHUNK_OVERLAP_CHARS=50` 运行，避免超过 512 token 截断窗口；待迁入甲方 **4×RTX 5090** 服务器后，可按需无缝升级为更强多语种长上下文向量模型（如 `BAAI/bge-m3`，1024 维、8192 token 上下文）与可选重排服务（如 `BAAI/bge-reranker-v2-m3`）。
+
+### 1. 环境变量配置（写入 `.env`）
+
+```env
+# 1) 检索向量模型与切片参数
+EMBEDDING_MODEL=/opt/models/bge-m3          # 或直接填 BAAI/bge-m3
+EMBEDDING_DEVICE=cuda:0                     # GPU 节点可用 cuda:0，纯 CPU 保持 cpu
+CHUNK_MAX_CHARS=420                         # bge-m3 场景可按业务需要调整至 420~800
+CHUNK_OVERLAP_CHARS=50
+
+# 2) 可选重排器（关闭时 RERANKER_ENABLED=false 零开销直通）
+RERANKER_ENABLED=true
+RERANKER_BASE_URL=http://127.0.0.1:8002/v1  # 兼容 vLLM / TEI / Jina / Cohere 的 /rerank 接口
+RERANKER_MODEL=BAAI/bge-reranker-v2-m3
+RERANKER_API_KEY=请替换为本地重排服务密钥
+RERANKER_TIMEOUT=5.0
+```
+
+> **注意**：若在容器内直接使用 `EMBEDDING_DEVICE=cuda:0`，需确保 `app` 容器安装 CUDA 版 PyTorch 并配置 GPU 透传（或将 `EMBEDDING_DEVICE` 设为 `cpu`）。
+
+### 2. 切换向量模型维度与全量重建索引步骤
+
+从 `BAAI/bge-small-zh-v1.5`（512 维）切换至 `BAAI/bge-m3`（1024 维）前，请先备份数据库并执行维度升级与索引重建：
+
+```bash
+# 1. 备份 PostgreSQL 数据
+docker exec seasoning-qa-system-postgres-1 pg_dump -U kb food_kb > backup_before_bge_m3.sql
+
+# 2. 更新表结构向量维度（同步将 app/schema.sql 中 embedding vector(512) 调整为 vector(1024)）
+docker exec seasoning-qa-system-postgres-1 psql -U kb -d food_kb -c \
+  "ALTER TABLE kb_chunk ALTER COLUMN embedding TYPE vector(1024) USING NULL;"
+# 若需暂存空值，先临时去掉 NOT NULL，重建完成后再恢复 NOT NULL 约束。
+
+# 3. 重建服务并全量重算全部已发布切片的语义向量（自动完整保留人工审核放行切片正文与 reviewed_at 标记）
+docker compose -f compose.yaml -f compose.warning.yaml up -d --build --wait
+docker exec seasoning-qa-system-app-1 python scripts/rebuild_chunks_v2.py --reembed-all
+
+# 4. 验收：体检 + 全套闭环回归
+docker exec seasoning-qa-system-app-1 python scripts/kb_health_audit.py
+python3 evals/foodmate_pdf_eval.py --suite all
+```
+
+### 3. 重排器服务启动与平稳降级
+- 可在 5090 节点独立启动 vLLM / HuggingFace TEI 重排服务监听 `http://127.0.0.1:8002/v1/rerank`；
+- 当 `RERANKER_ENABLED=false` 时，检索流程跳过重排逻辑、零额外延迟；
+- 当 `RERANKER_ENABLED=true` 但重排服务超时或不可达时，`app/search.py` 的 `rerank_candidates()` 会自动记录警告并平稳回退至原混合检索排序，不影响正常问答。
