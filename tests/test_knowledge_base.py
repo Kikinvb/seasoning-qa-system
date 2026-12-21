@@ -1008,6 +1008,21 @@ class KnowledgeBaseTests(unittest.TestCase):
         by_q = match_duplicate_candidates(existing_rows, "Q_XH 0021S-2026_新版.pdf")
         self.assertEqual(len(by_q), 1)
         self.assertFalse(by_q[0]["can_replace"])
+
+        # Full underscore/hyphen filenames (no spaces, common on Windows/Linux) still match base standard & stem
+        by_underscore_std = match_duplicate_candidates(existing_rows, "QB_T_9999-2026_调味品测试规范_v2.pdf")
+        self.assertEqual(len(by_underscore_std), 1)
+        self.assertEqual(by_underscore_std[0]["source_id"], "src-upload-1")
+        self.assertTrue(by_underscore_std[0]["can_replace"])
+        self.assertTrue(any("QB/T9999" in r for r in by_underscore_std[0]["match_reasons"]))
+
+        by_underscore_gb = match_duplicate_candidates(existing_rows, "GB_2717-2026_酱油.pdf")
+        self.assertEqual(len(by_underscore_gb), 1)
+        self.assertEqual(by_underscore_gb[0]["source_id"], "src-seed")
+
+        by_underscore_q = match_duplicate_candidates(existing_rows, "Q_XH_0021S-2026_新版.pdf")
+        self.assertEqual(len(by_underscore_q), 1)
+        self.assertEqual(by_underscore_q[0]["source_id"], "src-upload-q")
         self.assertTrue(by_q[0]["has_newer_version"])
 
         # Completely unrelated file -> no duplicates

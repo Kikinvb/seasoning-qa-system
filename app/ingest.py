@@ -99,7 +99,18 @@ def standard_category_from_no(standard_no):
 
 def normalize_archived_standard_text(text):
     text = (text or "").translate(PDF_DASHES).replace("／", "/")
-    text = re.sub(r"(?<![a-z0-9])(GB|SB|QB|NY|SC|GH|LS|SN)\s*[-_]\s*T(?=\s*\d)", r"\1/T", text, flags=re.I)
+    text = re.sub(
+        r"(?<![a-z0-9])(GB|SB|QB|NY|SC|GH|LS|SN)\s*[-_]\s*T(?:\s*[-_]\s*|\s*)(?=\d)",
+        r"\1/T ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?<![a-z0-9])(GB|SB|QB|NY)\s*_\s*(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
+        r"\1 ",
+        text,
+        flags=re.I,
+    )
     text = re.sub(
         r"(?<![a-z0-9])(DBS\s*\d{2,4})\s*[-_]\s*(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
         r"\1/",
@@ -107,14 +118,14 @@ def normalize_archived_standard_text(text):
         flags=re.I,
     )
     text = re.sub(
-        r"(?<![a-z0-9])(DB\s*\d{2,4})\s*[-_]\s*(T\s*(?:[-_]\s*)?)?(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
+        r"(?<![a-z0-9])(DB\s*\d{2,4})\s*[-_]\s*(T(?:\s*[-_]\s*|\s*))?(?=\d+(?:\.\d+)?(?:\s*-\s*\d{4})?(?![a-z0-9]))",
         lambda m: f"{m.group(1)}/{'T ' if m.group(2) else ''}",
         text,
         flags=re.I,
     )
     text = re.sub(
-        r"(?<![a-z0-9])Q\s*[-_]\s*([A-Z0-9]{2,16}\s+\d+(?:\.\d+)?[A-Z]?(?:\s*-\s*\d{4})?)",
-        r"Q/\1",
+        r"(?<![a-z0-9])Q\s*[-_]\s*([A-Z0-9]{2,16})[\s_]+(\d+(?:\.\d+)?[A-Z]?(?:\s*-\s*\d{4})?)",
+        r"Q/\1 \2",
         text,
         flags=re.I,
     )
