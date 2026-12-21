@@ -1553,7 +1553,7 @@ function App({user}: {user: User}) {
                               <span className="web-source-tag">外部参考 {String.fromCharCode(65 + sIdx)}</span>
                               <span className="web-source-info">
                                 <strong>{src.title}</strong>
-                                <small>{src.domain}{src.snippet ? ` · ${src.snippet}` : ''}</small>
+                                <small>{src.domain}</small>
                               </span>
                               <span className="web-source-link-hint">打开外链 ↗</span>
                             </a>

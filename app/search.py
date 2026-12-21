@@ -1750,7 +1750,7 @@ def retrieve(conn, question, prior, as_of, historical, *, context_state=None, pl
         return rerank_candidates(question, merged, top_k=12)
 
     if case_mode and not wants_rule:
-        return rerank_candidates(question, merged, top_k=2)
+        return rerank_candidates(question, merged, top_k=3)
 
     return rerank_candidates(question, merged, top_k=8)
 

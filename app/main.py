@@ -91,16 +91,17 @@ VIOLATION_PENALTY_RULE = (
 )
 CASE_LOOKUP_WITH_EXTERNAL_RULE = (
     "【近期案例回答】用户询问现实中的处罚或抽检案例，且页面下方「外部公开网页参考」卡片已同步检出相关公开记录（见 query_plan.external_case_status）。"
-    "请用 2～3 句简洁自然的中文直接作答：① 说明站内「风险预警」库近期暂未收录该食品的个案通报；"
-    "② 告知已从外部公开渠道检出对应条数与时间范围的公开通报/抽检记录，直接引导查看下方「外部公开网页参考」卡片；"
-    "③ 若用户未同时追问“怎么罚”，不要展开讲法条或列举其他不相关品类的预警，也不需要向用户索要批次或实测值，末尾最多用半句话提示如需了解对应法定处罚档次可继续追问。"
+    "请保持精炼且有干货，按以下两段自然组织（总字数约 120～240 字）：\n"
+    "1. 第一句直接交代：本系统「风险预警」库近期暂未收录该具体食品的个案处罚通报，已同步从外部公开渠道检出对应条数与时间范围的公开通报/抽检记录，可直接查看下方「外部公开网页参考」卡片。\n"
+    "2. 随后紧扣当前所问食品与本轮 evidence，用 2～3 条简短要点说明该品类在监管抽检与执法中最常涉及的关键指标/合规风险点及对应主要法律条款（标注 [1]），"
+    "不展开冗长罚款分档表，不列举其他无关食品的预警，也不向用户索要批次或实测值。"
 )
 CASE_LOOKUP_LOCAL_RULE = (
-    "【近期案例回答】用户询问现实中的处罚或抽检案例："
-    "若 local_warning_alerts.exact_matches 非空，直接介绍匹配的站内预警（写明日期、地区、涉事食品、问题与处置，不加 [1] 编号）。"
-    "若 exact_matches 为空，用 1 句话直截了当说明站内「风险预警」近期暂未收录该食品个案；"
-    "若 related_matches 有 1～2 条其他调味品预警，仅用 1～2 行简短顺带提及并标明属其他调味品；"
-    "若用户未同时追问“怎么罚”，无需长篇背诵法条，直接给出官方查询渠道（国家企业信用信息公示系统、各省级市场监管局官网）并引导点击下方「联网补充参考」按钮。"
+    "【近期案例回答】用户询问现实中的处罚或抽检案例：\n"
+    "1. 若 local_warning_alerts.exact_matches 非空，直接介绍匹配的站内预警（写明日期、地区、涉事食品、问题与处置，不加 [1] 编号）。\n"
+    "2. 若 exact_matches 为空：先用 1 句话直截了当说明站内「风险预警」近期暂未收录该具体食品的个案通报（仅当用户泛问调味品/食品安全且未指定具体食品、同时 related_matches 非空时，才列举 1～2 条站内调味品预警；若用户明确问的是某一种具体食品，不要硬塞其他不相关品类凑数）。\n"
+    "3. 接着紧扣当前所问食品与本轮 evidence，用 2～3 条精炼要点（约 120～220 字，标注 [1]）交代该品类在抽检或监管中常见的重点不合格项/合规红线以及对应主要法定责任条款（不自我辩解、不写冗长罚款分档表、不向用户索要批次）；"
+    "末尾 1 句话自然指引前往国家企业信用信息公示系统、各省级市场监管局官网，或点击下方「联网补充参考」获取公开通报记录。"
 )
 # Backward-compatible export for default rule reference
 EVIDENCE_RULE = CORE_EVIDENCE_RULE
@@ -2282,6 +2283,11 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                     case_subjects,
                     question=question,
                 )
+                # When user asked about a specific food (e.g. 酱油/食醋) and exact_matches is empty,
+                # do not pad the main answer with unrelated other-food alerts (e.g. 糍粑辣/黑胡椒酱)
+                specific_case_foods = [f for f in case_subjects if f not in {"调味品", "调味料", "复合调味料"}]
+                if specific_case_foods and isinstance(local_warning_alerts, dict) and not local_warning_alerts.get("exact_matches"):
+                    local_warning_alerts = {**local_warning_alerts, "related_matches": []}
             if case_lookup and auto_web_fallback() and allow_web_fallback():
                 exact_alerts = (local_warning_alerts or {}).get("exact_matches") if isinstance(local_warning_alerts, dict) else []
                 if not exact_alerts:
@@ -2304,18 +2310,14 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                         "period_hint": pre_meta.get("period_hint") or "",
                         "record_kind": pre_meta.get("record_kind") or "",
                     }
-                    # When external public records already cover the asked food, drop unrelated other-food alerts from main prompt
                     if pre_sources and isinstance(local_warning_alerts, dict):
                         local_warning_alerts = {**local_warning_alerts, "related_matches": []}
 
-            # On pure case lookup when real cases (local or precomputed external) exist, do not wedge unrelated legal citations above the cases
+            # Keep up to 3 targeted local citations on pure case lookup so the answer stays grounded and useful without bloating
             enforce_citations = check_citations
             if case_lookup and not wants_rule:
-                has_exact_local = bool((local_warning_alerts or {}).get("exact_matches"))
-                has_pre_ext = bool(external_case_status and external_case_status.get("has_results"))
-                if has_exact_local or has_pre_ext:
-                    citations = []
-                    enforce_citations = False
+                citations = citations[:3]
+                enforce_citations = False
 
             evidence = [
                 {**{key: item[key] for key in ("title", "standard_no", "position", "status", "version_label",
@@ -2327,7 +2329,7 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                  "number": index, "content": item["content"][:2400]}
                 for index, item in enumerate(citations, 1)
             ]
-            max_out_tokens = 2400 if (is_overview or (is_penalty_question(question) and not case_lookup)) else (650 if (case_lookup and not wants_rule and external_case_status and external_case_status.get("has_results")) else 1800)
+            max_out_tokens = 2400 if (is_overview or (is_penalty_question(question) and not case_lookup)) else (900 if (case_lookup and not wants_rule) else 1800)
             has_reported_violation = bool(
                 context_state.get("measurements")
                 or context_state.get("goods_value")

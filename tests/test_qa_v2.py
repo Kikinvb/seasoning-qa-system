@@ -876,7 +876,7 @@ class QAV2Tests(unittest.TestCase):
             has_literature=False,
             external_case_has_results=True,
         )
-        self.assertIn("2～3 句简洁自然", case_with_ext_prompt)
+        self.assertIn("2～3 条简短要点", case_with_ext_prompt)
         self.assertNotIn("具体违规处罚计算", case_with_ext_prompt)
         self.assertNotIn("合规与指标判定", case_with_ext_prompt)
         self.assertNotIn("时效核验", case_with_ext_prompt)
@@ -892,7 +892,8 @@ class QAV2Tests(unittest.TestCase):
         self.assertIn("具体违规处罚计算", violation_prompt)
         self.assertIn("合规与指标判定", violation_prompt)
 
-        # 7) Web fallback sources_meta extracts accurate period_hint & inspection-only record_kind, and summary avoids verbatim duplication
+        # 7) Web fallback sources_meta extracts accurate period_hint & inspection-only record_kind,
+        #    and deterministic summary puts structured case facts into the readable body (frontend links stay clean)
         from app.web_fallback import _build_deterministic_summary
 
         sample_sources = [
@@ -903,11 +904,10 @@ class QAV2Tests(unittest.TestCase):
         self.assertEqual(meta["period_hint"], "2025年8月～9月")
         self.assertTrue(meta["is_inspection_only"])
         self.assertEqual(meta["record_kind"], "市场监管部门抽检不合格通报")
-        # Deterministic summary is a concise cross-item synthesis, not a verbatim copy of per-row snippets
         det_summary = _build_deterministic_summary("酱油 处罚 案例", sample_sources, case_mode=True)
         self.assertIn("2025年8月～9月", det_summary)
         self.assertIn("2 条", det_summary)
-        self.assertNotIn("建始县九月青衣业发展有限责任公司", det_summary)
+        self.assertIn("建始县九月青衣业发展有限责任公司", det_summary)
         self.assertNotIn("[1]", det_summary)
 
 

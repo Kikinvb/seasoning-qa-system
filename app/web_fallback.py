@@ -1016,21 +1016,19 @@ def _summarize_web_results_with_model(
     ]
     if case_mode:
         system_prompt = (
-            "你是食品安全外部公开通报与抽检记录的摘要助手。请严格遵守以下规则：\n"
-            "1. 页面紧接着会在下方「白名单公开参考来源」卡片中逐条展示每条记录的监管局、文号、企业名、实测值、标准限值与原文链接。"
-            "因此上方摘要**严禁逐条复述单条明细**（不要按“一、二、三”把每条的企业、文号、检出值再重抄一遍）。\n"
-            "2. 只用 1 段简洁自然的中文（80～160 字）做跨条目横向归纳：\n"
-            "   - 第一句写清检出条数、时间范围与记录性质（如“共检出 3 条 2025 年 8～9 月的酱油抽检不合格通报”）；\n"
-            "   - 第二句概括这些记录反映的主要共性不合格项或问题类型（如氨基酸态氮/全氮不达标、菌落总数超标等）及监管处置动向；\n"
-            "   - 末尾一句指引查看下方来源卡片核对具体企业与实测数据；若均属抽检通报而非最终行政处罚决定书，顺带说明核查行政处罚文书可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
-            "3. 严禁编造摘录中未出现的信息，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
+            "你是食品安全外部公开通报与抽检记录整理助手。请严格遵守以下规则：\n"
+            "1. 页面下方来源区仅展示精简标题与外链（不展开长摘录），因此请你把关键干货清晰地整理在正文中：\n"
+            "   - 第一句用一句话交代检出条数、时间范围与记录性质（如“检出 3 条 2025 年 8～9 月市场监管部门酱油抽检不合格通报，均已启动核查处置：”）；\n"
+            "   - 接着用无序列表，每条占 1 行，写清：地区与日期、涉事产品与标称企业、核心不合格项及实测值/标准限值（直接提取摘录中的准确数值与单位，简洁明了）；\n"
+            "   - 末尾用 1 句说明：若均属抽检不合格通报而非最终行政处罚决定书，提示如需核查行政处罚文书可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
+            "2. 严禁编造摘录中未出现的企业名、批次、罚款金额、限值或 URL；严禁使用 [1]、[2] 方括号编号；不要重复卡片顶部已有的免责横幅套话。\n"
+            "3. 整体紧凑清晰（180～340 字），让读者一眼看清每条案例的核心事实。"
         )
     else:
         system_prompt = (
-            "你是食品安全外部公开标准目录的摘要助手。请严格遵守以下规则：\n"
-            "1. 下方来源列表已展示每条标准的标题、摘要与链接，上方摘要用 1 段简洁中文（90～180 字）做核心归纳，避免逐条照抄原文。\n"
-            "2. 只能基于提供的公开摘录说明已查到的标准版本、实施日期或现行状态；若无具体限量数值表，简要提醒核对官方原文即可。\n"
-            "3. 严禁编造未出现的限量数值或 URL，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
+            "你是食品安全外部公开标准目录整理助手。请严格遵守以下规则：\n"
+            "1. 页面下方来源区仅展示精简标题与外链，请在正文中清晰列出已查到的标准编号、版本名称、发布/实施日期与现行状态等关键要点（2～4 条，140～280 字）；若目录页无具体限量数值表，末尾一句提醒核对官方原文即可。\n"
+            "2. 严禁编造未出现的限量数值或 URL，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
         )
     user_payload = (
         f"脱敏检索词：{sanitized_query}\n"
@@ -1047,7 +1045,7 @@ def _summarize_web_results_with_model(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_payload},
         ],
-        "max_tokens": 360,
+        "max_tokens": 520,
     }
     try:
         host = (urlsplit(base_url).hostname or "").lower()
@@ -1074,18 +1072,25 @@ def _build_deterministic_summary(sanitized_query: str, sources: list[dict], *, c
     meta = summarize_web_sources_meta(sources)
     if case_mode:
         period = f"{meta['period_hint']}的" if meta["period_hint"] else ""
+        lines = [f"检出 {meta['count']} 条{period}{meta['record_kind']}（围绕「{sanitized_query}」）："]
+        for idx, item in enumerate(sources[:5], 1):
+            tag = chr(64 + idx)
+            snippet = (item.get("snippet") or "").strip()
+            lines.append(f"- **外部参考{tag}**：{item['title']}" + (f" — {snippet}" if snippet else ""))
         tail = (
-            "以上为抽检不合格通报而非最终行政处罚决定书，各批次涉事企业、实测数值及原文详见下方列表；"
-            "如需核查行政处罚决定书，可前往国家企业信用信息公示系统或对应省级市场监管局官网。"
+            "以上为抽检不合格通报而非最终行政处罚决定书；如需核查行政处罚文书，可前往国家企业信用信息公示系统或对应省级市场监管局官网。"
             if meta["is_inspection_only"]
-            else "各条记录的具体细节与原文详见下方列表；如需核查具体行政处罚文书，可前往国家企业信用信息公示系统或省级市场监管局官网。"
+            else "如需核查具体行政处罚文书，可前往国家企业信用信息公示系统或省级市场监管局官网。"
         )
-        return f"围绕「{sanitized_query}」，从白名单公开渠道检出 {meta['count']} 条{period}{meta['record_kind']}。{tail}"
-    titles = "、".join(item["title"][:48] for item in sources[:3] if item.get("title"))
-    return (
-        f"围绕「{sanitized_query}」，从白名单公开目录检出 {meta['count']} 条相关记录（{titles}）。"
-        "具体条目与链接详见下方列表，如需引用正式限量条款请核对官方文本并联系资料维护员补录进本地知识库。"
-    )
+        lines.append(tail)
+        return "\n".join(lines)
+    lines = [f"围绕「{sanitized_query}」，从白名单公开目录检出 {meta['count']} 条相关记录："]
+    for idx, item in enumerate(sources[:5], 1):
+        tag = chr(64 + idx)
+        snippet = (item.get("snippet") or "").strip()
+        lines.append(f"- **外部参考{tag}**：{item['title']}" + (f" — {snippet}" if snippet else ""))
+    lines.append("如需引用正式限量条款，请核对官方标准文本并联系资料维护员补录进本地知识库。")
+    return "\n".join(lines)
 
 
 def run_web_fallback(
