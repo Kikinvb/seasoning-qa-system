@@ -422,7 +422,7 @@ def _extract_measurements(text: str) -> list[str]:
 
 
 def _extract_verdict(question: str, answer: str) -> str | None:
-    if NONCOMPLIANCE_SIGNAL.search(question or ""):
+    if NONCOMPLIANCE_SIGNAL.search(question or "") and not is_case_lookup_question(question or ""):
         return "不合格（不符合食品安全国家标准）"
     ans = (answer or "").strip()
     if not ans:
@@ -854,7 +854,7 @@ def extract_session_context(question, prior, context_state=None, plan=None):
     prior_metrics = []
     prior_standards = []
     prior_measurements = []
-    noncompliance = bool(NONCOMPLIANCE_SIGNAL.search(question))
+    noncompliance = bool(NONCOMPLIANCE_SIGNAL.search(question)) and not is_case_lookup_question(question)
 
     # Hydrate persistent slots from context_state card (survives 10-20+ turns beyond LIMIT 10)
     for m_entry in (ctx_state.get("measurements") or []):
@@ -882,8 +882,13 @@ def extract_session_context(question, prior, context_state=None, plan=None):
             cleaned = re.sub(r"\s+", " ", u.strip())
             if cleaned not in prior_measurements:
                 prior_measurements.append(cleaned)
-        if NONCOMPLIANCE_SIGNAL.search(text):
-            noncompliance = True
+        if msg["role"] == "user":
+            if NONCOMPLIANCE_SIGNAL.search(text) and not is_case_lookup_question(text):
+                noncompliance = True
+        else:
+            verdict_from_reply = _extract_verdict("", text)
+            if verdict_from_reply and NONCOMPLIANCE_SIGNAL.search(verdict_from_reply):
+                noncompliance = True
 
     return {
         "subjects": subjects,
