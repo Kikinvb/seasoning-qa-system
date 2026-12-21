@@ -947,6 +947,52 @@ def _search_cfsn_cases(
     return [item for _, item in candidates[:3]], blocked_reasons
 
 
+def summarize_web_sources_meta(sources: list[dict]) -> dict:
+    """Extract factual time span and record type across retrieved external sources."""
+    dates: list[str] = []
+    choujian_cnt = 0
+    enforcement_cnt = 0
+    for item in (sources or []):
+        title = str(item.get("title") or "")
+        snippet = str(item.get("snippet") or "")
+        domain = str(item.get("domain") or "").lower()
+        combined = f"{title} {snippet}"
+        for d in re.findall(r"(20\d{2}-\d{2}-\d{2})", combined):
+            if d not in dates:
+                dates.append(d)
+        if domain == "db.foodmate.net" or ("抽检不合格" in combined and "行政处罚决定书" not in combined):
+            choujian_cnt += 1
+        else:
+            enforcement_cnt += 1
+
+    period_hint = ""
+    if dates:
+        dates.sort()
+        d_min, d_max = dates[0], dates[-1]
+        y1, m1 = int(d_min[:4]), int(d_min[5:7])
+        y2, m2 = int(d_max[:4]), int(d_max[5:7])
+        if (y1, m1) == (y2, m2):
+            period_hint = f"{y1}年{m1}月"
+        elif y1 == y2:
+            period_hint = f"{y1}年{m1}月～{m2}月"
+        else:
+            period_hint = f"{y1}年{m1}月～{y2}年{m2}月"
+
+    if choujian_cnt and not enforcement_cnt:
+        record_kind = "市场监管部门抽检不合格通报"
+    elif choujian_cnt and enforcement_cnt:
+        record_kind = "公开抽检不合格与监管执法通报"
+    else:
+        record_kind = "公开监管与执法通报"
+
+    return {
+        "count": len(sources or []),
+        "period_hint": period_hint,
+        "record_kind": record_kind,
+        "is_inspection_only": bool(choujian_cnt and not enforcement_cnt),
+    }
+
+
 def _summarize_web_results_with_model(
     sanitized_query: str,
     sources: list[dict],
@@ -957,6 +1003,7 @@ def _summarize_web_results_with_model(
     key, base_url, model = model_cfg
     if not key or not sources:
         return None
+    meta = summarize_web_sources_meta(sources)
     prompt_sources = [
         {
             "index": idx,
@@ -969,22 +1016,25 @@ def _summarize_web_results_with_model(
     ]
     if case_mode:
         system_prompt = (
-            "你是食品安全外部公开通报与抽检案例整理助手。请严格遵守以下规则：\n"
-            "1. 只能基于提供的白名单公开通报/抽检摘录客观提炼要点，严禁编造摘录中未出现的企业名、批次、罚款金额、标准限值或 URL。\n"
-            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部参考A/B”或直接写出通报单位与产品名称。\n"
-            "3. 页面卡片顶部已自带“未经内部审核”免责横幅，正文不要重复叠写免责声明或套话，直接梳理每条公开记录的通报单位、日期、产品、不合格项目/违法情形及核查处置动向；若条目属于抽检不合格通报而非最终处罚决定书，在文末用一句简洁的话说明如需核查具体行政处罚文书可前往国家企业信用信息公示系统或对应省级市场监管局官网。\n"
-            "4. 表达简洁清晰（150～320字），2～4 条要点。"
+            "你是食品安全外部公开通报与抽检记录的摘要助手。请严格遵守以下规则：\n"
+            "1. 页面紧接着会在下方「白名单公开参考来源」卡片中逐条展示每条记录的监管局、文号、企业名、实测值、标准限值与原文链接。"
+            "因此上方摘要**严禁逐条复述单条明细**（不要按“一、二、三”把每条的企业、文号、检出值再重抄一遍）。\n"
+            "2. 只用 1 段简洁自然的中文（80～160 字）做跨条目横向归纳：\n"
+            "   - 第一句写清检出条数、时间范围与记录性质（如“共检出 3 条 2025 年 8～9 月的酱油抽检不合格通报”）；\n"
+            "   - 第二句概括这些记录反映的主要共性不合格项或问题类型（如氨基酸态氮/全氮不达标、菌落总数超标等）及监管处置动向；\n"
+            "   - 末尾一句指引查看下方来源卡片核对具体企业与实测数据；若均属抽检通报而非最终行政处罚决定书，顺带说明核查行政处罚文书可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
+            "3. 严禁编造摘录中未出现的信息，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
         )
     else:
         system_prompt = (
-            "你是食品安全外部公开网页信息整理助手。请严格遵守以下规则：\n"
-            "1. 只能基于提供的公开白名单网页摘录整理客观参考要点，严禁编造摘录中未出现的具体限量数值、条款或 URL。\n"
-            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部参考A/B”或直接写出标准名称。\n"
-            "3. 页面卡片顶部已自带免责横幅，正文无需重复堆砌免责词；若目录页仅含标准编号、实施日期或状态摘要而无具体限量表，如实说明已查到的版本与状态并提示核对官方原文即可。\n"
-            "4. 输出简洁清晰（180～360字），2～4 条要点。"
+            "你是食品安全外部公开标准目录的摘要助手。请严格遵守以下规则：\n"
+            "1. 下方来源列表已展示每条标准的标题、摘要与链接，上方摘要用 1 段简洁中文（90～180 字）做核心归纳，避免逐条照抄原文。\n"
+            "2. 只能基于提供的公开摘录说明已查到的标准版本、实施日期或现行状态；若无具体限量数值表，简要提醒核对官方原文即可。\n"
+            "3. 严禁编造未出现的限量数值或 URL，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
         )
     user_payload = (
         f"脱敏检索词：{sanitized_query}\n"
+        f"记录概况：共 {meta['count']} 条，时间范围：{meta['period_hint'] or '见摘录'}，性质：{meta['record_kind']}\n"
         f"白名单公开网页摘录：\n"
         + "\n".join(
             f"- 外部来源{chr(64 + s['index'])}（{s['domain']}）：{s['title']}\n  摘要：{s['snippet']}\n  链接：{s['url']}"
@@ -997,7 +1047,7 @@ def _summarize_web_results_with_model(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_payload},
         ],
-        "max_tokens": 550,
+        "max_tokens": 360,
     }
     try:
         host = (urlsplit(base_url).hostname or "").lower()
@@ -1021,19 +1071,21 @@ def _summarize_web_results_with_model(
 
 
 def _build_deterministic_summary(sanitized_query: str, sources: list[dict], *, case_mode: bool = False) -> str:
+    meta = summarize_web_sources_meta(sources)
     if case_mode:
-        lines = [f"围绕脱敏词「{sanitized_query}」，从白名单公开通道检索到以下直接相关通报与抽检记录："]
-        for idx, item in enumerate(sources[:5], 1):
-            tag = chr(64 + idx)
-            lines.append(f"- **外部参考{tag}（{item['domain']}）**：{item['title']}。{item['snippet']}")
-        lines.append("如需核查具体行政处罚决定书，可前往国家企业信用信息公示系统或对应省级市场监管局官网查询。")
-        return "\n".join(lines)
-    lines = [f"围绕脱敏词「{sanitized_query}」，从白名单公开目录检索到以下条目："]
-    for idx, item in enumerate(sources[:5], 1):
-        tag = chr(64 + idx)
-        lines.append(f"- **外部参考{tag}（{item['domain']}）**：{item['title']}。{item['snippet']}")
-    lines.append("如需查阅具体限量条款，请核对官方正式标准文本并联系资料维护员补录进本地知识库。")
-    return "\n".join(lines)
+        period = f"{meta['period_hint']}的" if meta["period_hint"] else ""
+        tail = (
+            "以上为抽检不合格通报而非最终行政处罚决定书，各批次涉事企业、实测数值及原文详见下方列表；"
+            "如需核查行政处罚决定书，可前往国家企业信用信息公示系统或对应省级市场监管局官网。"
+            if meta["is_inspection_only"]
+            else "各条记录的具体细节与原文详见下方列表；如需核查具体行政处罚文书，可前往国家企业信用信息公示系统或省级市场监管局官网。"
+        )
+        return f"围绕「{sanitized_query}」，从白名单公开渠道检出 {meta['count']} 条{period}{meta['record_kind']}。{tail}"
+    titles = "、".join(item["title"][:48] for item in sources[:3] if item.get("title"))
+    return (
+        f"围绕「{sanitized_query}」，从白名单公开目录检出 {meta['count']} 条相关记录（{titles}）。"
+        "具体条目与链接详见下方列表，如需引用正式限量条款请核对官方文本并联系资料维护员补录进本地知识库。"
+    )
 
 
 def run_web_fallback(
@@ -1042,13 +1094,14 @@ def run_web_fallback(
     context_state: dict | None = None,
     allowed_domains: list[str] | None = None,
     model_cfg: tuple | None = None,
+    force_case_mode: bool = False,
 ) -> dict:
     """Execute sanitized, whitelist-only web lookup with graceful degradation and zero CAPTCHA bypass."""
     domains = list(allowed_domains) if allowed_domains is not None else web_fallback_domains()
     sanitized_info = sanitize_web_query(question, context_state=context_state)
     sanitized_query = sanitized_info["sanitized_query"]
     fetched_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    case_mode = is_case_lookup_question(question) and not sanitized_info["standards"]
+    case_mode = (bool(force_case_mode) or is_case_lookup_question(question)) and not sanitized_info["standards"]
 
     # Build targeted search terms: prefer exact standard no first, then food topic, then full sanitized query
     search_terms: list[str] = []
@@ -1131,6 +1184,7 @@ def run_web_fallback(
             "allowed_domains": domains,
             "summary": summary,
             "sources": safe_sources,
+            "sources_meta": summarize_web_sources_meta(safe_sources),
             "blocked_reasons": list(dict.fromkeys(blocked_reasons)),
             "fetched_at": fetched_at,
         }
