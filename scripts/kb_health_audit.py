@@ -22,6 +22,9 @@ def parse_args(argv=None):
     parser.add_argument("--publication", choices=("all", "published", "draft", "disabled"), default="all", help="按发布状态筛选。")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="标准输出格式。")
     parser.add_argument("--include-documents", action="store_true", help="在 JSON 输出中包含全量文档明细。")
+    parser.add_argument("--check-links", action="store_true", help="对库内所有外部来源网页链接（file_uri）执行低并发可达性巡检。")
+    parser.add_argument("--link-timeout", type=float, default=6.0, help="单条外链探测超时时间（秒），默认 6.0。")
+    parser.add_argument("--link-workers", type=int, default=4, help="外链巡检并发数（1～8），默认 4。")
     parser.add_argument("--json-out", type=Path, default=None, help="将 JSON 体检结果写入指定路径。")
     parser.add_argument("--md-out", type=Path, default=None, help="将 Markdown 体检报告写入指定路径。")
     return parser.parse_args(argv)
@@ -43,6 +46,9 @@ def main(argv=None):
             as_of,
             publication=args.publication,
             include_documents=args.include_documents,
+            check_links=args.check_links,
+            link_timeout=args.link_timeout,
+            link_workers=args.link_workers,
         )
 
     markdown = render_health_markdown(report)

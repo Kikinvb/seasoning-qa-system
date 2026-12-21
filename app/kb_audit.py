@@ -1,6 +1,10 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from .ingest import CATEGORY_GROUPS, CATEGORY_GROUP_SQL, DOCUMENT_KIND_SQL
 
@@ -164,11 +168,132 @@ def summarize_documents_health(rows, as_of: date, *, include_documents=False):
     return report
 
 
-def audit_knowledge_base(conn, as_of: date | None = None, *, publication: str | None = None, include_documents=False):
+LINK_CHECK_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def probe_external_url(url: str, *, timeout: float = 6.0, client: httpx.Client | None = None) -> dict:
+    """Low-impact HTTP reachability check (HEAD first, fallback to streaming GET on 400/403/405/501)."""
+    cleaned = (url or "").strip()
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return {"url": cleaned, "state": "broken", "status_code": None, "detail": "URL 格式无效"}
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return {"url": cleaned, "state": "broken", "status_code": None, "detail": "非公开 HTTP(S) 链接"}
+
+    own_client = client is None
+    http = client or httpx.Client(
+        timeout=timeout,
+        follow_redirects=True,
+        headers={"User-Agent": LINK_CHECK_USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9"},
+    )
+    try:
+        status_code = None
+        try:
+            resp = http.head(cleaned)
+            status_code = resp.status_code
+        except httpx.RequestError:
+            status_code = None
+
+        if status_code is None or status_code in {400, 403, 405, 501}:
+            with http.stream("GET", cleaned) as resp:
+                status_code = resp.status_code
+
+        if status_code in {404, 410}:
+            return {"url": cleaned, "state": "broken", "status_code": status_code, "detail": f"HTTP {status_code} 死链"}
+        if 200 <= status_code < 400:
+            return {"url": cleaned, "state": "ok", "status_code": status_code, "detail": f"HTTP {status_code}"}
+        return {"url": cleaned, "state": "error", "status_code": status_code, "detail": f"HTTP {status_code} 异常或受限"}
+    except httpx.TimeoutException:
+        return {"url": cleaned, "state": "error", "status_code": None, "detail": "请求超时"}
+    except httpx.RequestError as exc:
+        return {"url": cleaned, "state": "error", "status_code": None, "detail": f"网络错误：{type(exc).__name__}"}
+    finally:
+        if own_client:
+            http.close()
+
+
+def check_document_links(rows, *, timeout: float = 6.0, max_workers: int = 4, prober=probe_external_url) -> dict:
+    """Concurrently probe unique external file_uri links across documents with bounded concurrency."""
+    url_to_docs: dict[str, list[dict]] = {}
+    for row in rows:
+        uri = (row.get("file_uri") or "").strip()
+        if not uri or not uri.lower().startswith(("http://", "https://")):
+            continue
+        url_to_docs.setdefault(uri, []).append({
+            "id": str(row.get("id") or ""),
+            "standard_no": row.get("standard_no"),
+            "title": row.get("title") or "",
+            "category_group": row.get("category_group") or "",
+        })
+
+    results_by_url: dict[str, dict] = {}
+    workers = max(1, min(int(max_workers or 4), 8))
+    if url_to_docs:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(prober, uri, timeout=timeout): uri for uri in url_to_docs}
+            for fut in as_completed(futures):
+                uri = futures[fut]
+                try:
+                    results_by_url[uri] = fut.result()
+                except Exception as exc:
+                    results_by_url[uri] = {
+                        "url": uri,
+                        "state": "error",
+                        "status_code": None,
+                        "detail": f"探测异常：{type(exc).__name__}",
+                    }
+
+    ok_count = 0
+    broken_items = []
+    error_items = []
+    for uri, docs in sorted(url_to_docs.items()):
+        probe = results_by_url.get(uri, {"url": uri, "state": "error", "status_code": None, "detail": "未探测"})
+        state = probe.get("state")
+        if state == "ok":
+            ok_count += 1
+        else:
+            entry = {
+                "url": uri,
+                "status_code": probe.get("status_code"),
+                "detail": probe.get("detail") or "",
+                "documents": docs,
+            }
+            if state == "broken":
+                broken_items.append(entry)
+            else:
+                error_items.append(entry)
+
+    return {
+        "checked_urls": len(url_to_docs),
+        "ok_count": ok_count,
+        "broken_count": len(broken_items),
+        "error_count": len(error_items),
+        "broken_items": broken_items,
+        "error_items": error_items,
+    }
+
+
+def audit_knowledge_base(
+    conn,
+    as_of: date | None = None,
+    *,
+    publication: str | None = None,
+    include_documents=False,
+    check_links: bool = False,
+    link_timeout: float = 6.0,
+    link_workers: int = 4,
+):
     target_date = as_of or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     pub_filter = None if publication in (None, "", "all") else publication
     rows = conn.execute(HEALTH_QUERY, (pub_filter, pub_filter)).fetchall()
-    return summarize_documents_health(rows, target_date, include_documents=include_documents)
+    report = summarize_documents_health(rows, target_date, include_documents=include_documents)
+    if check_links:
+        report["link_check"] = check_document_links(rows, timeout=link_timeout, max_workers=link_workers)
+    return report
 
 
 ISSUE_LABELS = {
@@ -230,5 +355,45 @@ def render_health_markdown(report):
             lines.append(
                 f"| **{item['grade']}** | {item['category_group']} | {std} | {title} | {item['status']} | {dates} | {issues} |"
             )
+
+    if link_check := report.get("link_check"):
+        lines.extend([
+            "",
+            "## 四、外部来源链接巡检结果",
+            "",
+            f"- **巡检外链总数**：`{link_check['checked_urls']}` 条（正常 `{link_check['ok_count']}` / 404或410死链 `{link_check['broken_count']}` / 超时或受限 `{link_check['error_count']}`）",
+            "",
+        ])
+        if not link_check["broken_items"] and not link_check["error_items"]:
+            lines.append("全部外部来源链接均返回正常可达状态。")
+        else:
+            if link_check["broken_items"]:
+                lines.extend([
+                    "### 确认失效链接（404 / 410）",
+                    "",
+                    "| 状态 | 涉及文档 | 失效链接 |",
+                    "| --- | --- | --- |",
+                ])
+                for item in link_check["broken_items"]:
+                    doc_labels = "；".join(
+                        f"{(d.get('standard_no') or '').strip()} {d.get('title') or ''}".strip()
+                        for d in item["documents"]
+                    ).replace("|", r"\|")
+                    lines.append(f"| {item['detail']} | {doc_labels} | {item['url']} |")
+                lines.append("")
+            if link_check["error_items"]:
+                lines.extend([
+                    "### 访问超时或受限链接（待人工抽检）",
+                    "",
+                    "| 状态 | 涉及文档 | 链接 |",
+                    "| --- | --- | --- |",
+                ])
+                for item in link_check["error_items"]:
+                    doc_labels = "；".join(
+                        f"{(d.get('standard_no') or '').strip()} {d.get('title') or ''}".strip()
+                        for d in item["documents"]
+                    ).replace("|", r"\|")
+                    lines.append(f"| {item['detail']} | {doc_labels} | {item['url']} |")
+
     lines.append("")
     return "\n".join(lines)
