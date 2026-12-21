@@ -99,7 +99,16 @@ async def warning_ui(asset: str, request: Request):
 
 
 _CASE_SIGNAL_RE = re.compile(r"处罚|罚款|没收|销毁|停用|查处|典型案例|案例|抽检|不合格|通报|通告|退运|召回|曝光|违规|违法")
-_SEASONING_HINT_RE = re.compile(r"调味|酱油|食醋|醋|盐|酱|辣|耗油|蚝油|料酒|味精|鸡精|花椒|八角|香辛料|胡椒|豆瓣|汤底|腐乳")
+_SEASONING_HINT_RE = re.compile(
+    r"调味|酱油|生抽|老抽|食醋|陈醋|香醋|米醋|白醋|熏醋|甜醋|食盐|食用盐|低钠盐|加碘盐|"
+    r"酱|辣|耗油|蚝油|料酒|味精|鸡精|鸡粉|花椒|八角|香辛料|胡椒|豆瓣|汤底|腐乳|火锅底料"
+)
+_ALERT_SUBJECT_ALIASES: dict[str, tuple[str, ...]] = {
+    "酱油": ("酱油", "生抽", "老抽"),
+    "食醋": ("食醋", "陈醋", "香醋", "米醋", "白醋", "熏醋", "甜醋"),
+    "食盐": ("食盐", "食用盐", "低钠盐", "加碘盐"),
+    "食用盐": ("食用盐", "食盐", "低钠盐", "加碘盐"),
+}
 
 
 def _summarize_alert_for_qa(item: dict, match_level: str) -> dict:
@@ -118,6 +127,14 @@ def _summarize_alert_for_qa(item: dict, match_level: str) -> dict:
         "seasoning": bool(payload.get("seasoning")),
         "match_level": match_level,
     }
+
+
+def _alert_matches_subjects(item_text: str, subjects: list[str]) -> bool:
+    for subj in subjects:
+        aliases = _ALERT_SUBJECT_ALIASES.get(subj, (subj,))
+        if any(term and term in item_text for term in aliases):
+            return True
+    return False
 
 
 def fetch_recent_warning_alerts(
@@ -155,7 +172,6 @@ def fetch_recent_warning_alerts(
 
     clean_subjects = [s.strip() for s in (subjects or []) if isinstance(s, str) and s.strip()]
     specific_subjects = [s for s in clean_subjects if s not in {"调味品", "调味料", "复合调味料"}]
-    wants_penalty_case = bool(re.search(r"处罚|案例|查处|没收|罚款|曝光|违法|违规", question or ""))
 
     exact_scored: list[tuple[int, dict]] = []
     related_scored: list[tuple[int, dict]] = []
@@ -164,35 +180,35 @@ def fetch_recent_warning_alerts(
         if not isinstance(item, dict) or item.get("withdrawn"):
             continue
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-        haystack = " ".join(
-            str(part or "")
-            for part in (
-                item.get("title"),
-                payload.get("food"),
-                payload.get("factor"),
-                payload.get("impact"),
-                payload.get("evidence"),
-                payload.get("summary"),
-            )
-        )
-        has_case_signal = bool(_CASE_SIGNAL_RE.search(haystack))
-        is_seasoning = bool(payload.get("seasoning")) or bool(_SEASONING_HINT_RE.search(haystack))
+        food_text = (payload.get("food") or "").strip()
+        # Use object-specific fields for subject/seasoning matching so sibling alerts from one roundup never cross-contaminate
+        item_parts = [food_text, payload.get("factor"), payload.get("impact"), payload.get("evidence")]
+        if not food_text:
+            item_parts.append(item.get("title"))
+        item_text = " ".join(str(part or "") for part in item_parts).strip()
+        context_text = f"{item.get('title') or ''} {item_text}".strip()
+
+        has_case_signal = bool(_CASE_SIGNAL_RE.search(context_text))
+        raw_seasoning_flag = payload.get("seasoning")
+        if isinstance(raw_seasoning_flag, bool):
+            is_seasoning = raw_seasoning_flag
+        else:
+            is_seasoning = bool(_SEASONING_HINT_RE.search(food_text or item_text))
         is_formal = (item.get("alert_tier") or payload.get("alertTier") or "formal") == "formal"
-        is_domestic_enforcement = bool(re.search(r"市场监管|典型案例|处罚|没收|抽检不合格|专项整治", haystack))
+        is_domestic_enforcement = bool(re.search(r"市场监管|典型案例|处罚|没收|抽检不合格|专项整治", context_text))
 
         base_score = (20 if is_formal else 5) + (15 if is_domestic_enforcement else 0) + (8 if has_case_signal else 0) + (6 if is_seasoning else 0)
 
         if specific_subjects:
-            if any(subj in haystack for subj in specific_subjects):
+            if _alert_matches_subjects(item_text, specific_subjects):
                 exact_scored.append((base_score + 50, _summarize_alert_for_qa(item, "exact")))
-            elif is_seasoning or (wants_penalty_case and is_domestic_enforcement):
-                related_scored.append((base_score, _summarize_alert_for_qa(item, "related_seasoning" if is_seasoning else "related_enforcement")))
+            elif is_seasoning:
+                # Only surface other seasoning alerts as brief secondary reference; never mix in non-seasoning foods (e.g. 煎炸用油)
+                related_scored.append((base_score, _summarize_alert_for_qa(item, "related_seasoning")))
         elif clean_subjects:
             # Generic 调味品/调味料 subject
             if is_seasoning:
                 exact_scored.append((base_score + 30, _summarize_alert_for_qa(item, "exact")))
-            elif has_case_signal:
-                related_scored.append((base_score, _summarize_alert_for_qa(item, "related_enforcement")))
         else:
             # General question with no specific food subject: prioritize domestic enforcement/penalty & seasoning cases
             if is_domestic_enforcement or (has_case_signal and is_seasoning):
@@ -202,11 +218,12 @@ def fetch_recent_warning_alerts(
 
     exact_scored.sort(key=lambda pair: (-pair[0], -(pair[1].get("id") or 0)))
     related_scored.sort(key=lambda pair: (-pair[0], -(pair[1].get("id") or 0)))
+    related_cap = min(limit, 2) if specific_subjects else min(limit, 3)
 
     return {
         "available": True,
         "queried_subjects": clean_subjects,
         "exact_matches": [item for _, item in exact_scored[:limit]],
-        "related_matches": [item for _, item in related_scored[: min(limit, 3)]],
+        "related_matches": [item for _, item in related_scored[:related_cap]],
         "total_alerts": len(raw_items),
     }

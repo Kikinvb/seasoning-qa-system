@@ -54,11 +54,17 @@ CATALOG_EXCLUDE_SIGNALS = re.compile(
 PENALTY_QUESTION = re.compile(
     r"处罚|怎么罚|如何罚|罚款|没收|吊销.{0,6}许可证|法律责任|违法.{0,10}(?:责任|后果|处理|处罚)|行政处罚|追责|赔偿"
 )
+STATUTORY_PENALTY_RULE_RE = re.compile(
+    r"怎么罚|如何罚|怎么处罚|如何处罚|罚多少|罚款多少|处罚标准|处罚依据|适用哪[条个]|法律责任|货值|十倍|三倍|赔偿"
+)
+EXPLICIT_CASE_NOUN_RE = re.compile(
+    r"案例|实例|案件|通报|通告|曝光|黑榜|上黑榜|抽检记录|抽检结果|不合格记录|翻车|出过?事|点名|爆雷|召回|例子|被罚过|被查处过|被通报过|被曝光过"
+)
 CASE_LOOKUP_QUESTION = re.compile(
-    r"(?:处罚|违法|违规|抽检|不合格|监管|食安|食品安全|典型).{0,8}(?:案例|实例|案件|通报|通告|曝光|事件)|"
-    r"(?:典型案例|处罚案例|抽检通报|不合格通报|曝光案例)|"
-    r"有没有.{0,12}(?:被处罚|处罚|抽检|不合格|召回|曝光|查处|违规).{0,8}(?:案例|实例|案件|事件|通报|通告|新闻|记录|吗|呢)?|"
-    r"(?:最近|近期|今年|本月|上周|近来).{0,10}(?:被处罚|处罚|抽检|不合格|查处|曝光|召回|通报|违规|出事)"
+    r"(?:处罚|违法|违规|抽检|不合格|监管|食安|食品安全|典型|执法|查处|召回|下架).{0,8}(?:案例|实例|案件|通报|通告|曝光|事件|记录|情况|结果|名单|黑榜)|"
+    r"(?:典型案例|处罚案例|抽检通报|不合格通报|曝光案例|黑榜|上黑榜|抽检结果|抽检记录|不合格记录)|"
+    r"(?:有没有|有无|有哪些|查查|看看|市面上|国内|全国).{0,14}(?:被处罚|被罚|处罚|抽检|不合格|召回|曝光|查处|点名|翻车|出过?事|爆雷|违规).{0,8}(?:案例|实例|案件|事件|通报|通告|新闻|记录|例子|吗|呢|的)?|"
+    r"(?:最近|近期|今年|本月|上周|近来|市面上).{0,12}(?:被处罚|被罚|处罚|抽检|不合格|查处|曝光|召回|通报|违规|出过?事|翻车|上黑榜|点名|爆雷)"
 )
 INDICATOR_CHECK_QUESTION = re.compile(
     r"合格|达标|超标|符合|判定|判断|质量通则|等级|特级|一级|二级|三级|理化指标|食品安全指标|哪些.{0,6}指标|"
@@ -422,7 +428,7 @@ def _extract_measurements(text: str) -> list[str]:
 
 
 def _extract_verdict(question: str, answer: str) -> str | None:
-    if NONCOMPLIANCE_SIGNAL.search(question or ""):
+    if NONCOMPLIANCE_SIGNAL.search(question or "") and not is_case_lookup_question(question or ""):
         return "不合格（不符合食品安全国家标准）"
     ans = (answer or "").strip()
     if not ans:
@@ -595,7 +601,8 @@ def _call_lightweight_planner_llm(
         "你是调味品食品安全检索规划器。仅输出一行合法 JSON，不要额外解释。"
         "字段：intent（只能取 follow_up / topic_switch / hierarchical_overview / catalog_inventory / standard_lookup 之一），"
         "rewritten_query（补全省略主语后的简短中文检索词，不超过48字），"
-        "topic_switched（布尔值，明确切换至新食品或无关新主题时为 true）。"
+        "topic_switched（布尔值，明确切换至新食品或无关新主题时为 true），"
+        "case_lookup（布尔值，用户询问现实中近期有没有处罚案例、抽检不合格记录、曝光/翻车/黑榜通报等外部事实时为 true；仅询问法条怎么罚或标准限量时为 false）。"
     )
     user_payload = json.dumps(
         {
@@ -643,10 +650,12 @@ def _call_lightweight_planner_llm(
             return None, "invalid_intent"
         rewritten = str(parsed.get("rewritten_query") or "").strip()[:120] or rule_plan["rewritten_query"]
         switched = bool(parsed.get("topic_switched")) or (intent == "topic_switch")
+        llm_case_lookup = bool(parsed.get("case_lookup"))
         return {
             "intent": intent,
             "rewritten_query": rewritten,
             "topic_switched": switched,
+            "case_lookup": llm_case_lookup,
         }, None
     except httpx.TimeoutException:
         return None, "timeout"
@@ -779,6 +788,7 @@ def plan_query(question: str, history=None, context_state: dict | None = None, m
         "topic_switched": topic_switched,
         "reset_context": reset_context,
         "catalog_scope": catalog_scope,
+        "case_lookup": is_case_lookup_question(q),
         "used_llm": False,
         "llm_fallback_reason": None,
         "confidence": confidence,
@@ -793,6 +803,8 @@ def plan_query(question: str, history=None, context_state: dict | None = None, m
             rule_plan["used_llm"] = True
             rule_plan["intent"] = llm_override["intent"]
             rule_plan["rewritten_query"] = llm_override["rewritten_query"]
+            if llm_override.get("case_lookup") and not wants_statutory_penalty_rules(q):
+                rule_plan["case_lookup"] = True
             if llm_override["topic_switched"]:
                 rule_plan["topic_switched"] = True
                 rule_plan["reset_context"] = True
@@ -854,7 +866,7 @@ def extract_session_context(question, prior, context_state=None, plan=None):
     prior_metrics = []
     prior_standards = []
     prior_measurements = []
-    noncompliance = bool(NONCOMPLIANCE_SIGNAL.search(question))
+    noncompliance = bool(NONCOMPLIANCE_SIGNAL.search(question)) and not is_case_lookup_question(question)
 
     # Hydrate persistent slots from context_state card (survives 10-20+ turns beyond LIMIT 10)
     for m_entry in (ctx_state.get("measurements") or []):
@@ -882,8 +894,13 @@ def extract_session_context(question, prior, context_state=None, plan=None):
             cleaned = re.sub(r"\s+", " ", u.strip())
             if cleaned not in prior_measurements:
                 prior_measurements.append(cleaned)
-        if NONCOMPLIANCE_SIGNAL.search(text):
-            noncompliance = True
+        if msg["role"] == "user":
+            if NONCOMPLIANCE_SIGNAL.search(text) and not is_case_lookup_question(text):
+                noncompliance = True
+        else:
+            verdict_from_reply = _extract_verdict("", text)
+            if verdict_from_reply and NONCOMPLIANCE_SIGNAL.search(verdict_from_reply):
+                noncompliance = True
 
     return {
         "subjects": subjects,
@@ -1028,8 +1045,17 @@ def is_penalty_question(question):
     return bool(PENALTY_QUESTION.search(question))
 
 
+def wants_statutory_penalty_rules(question):
+    return bool(STATUTORY_PENALTY_RULE_RE.search((question or "").strip()))
+
+
 def is_case_lookup_question(question):
-    return bool(CASE_LOOKUP_QUESTION.search((question or "").strip()))
+    q = (question or "").strip()
+    if not q:
+        return False
+    if STATUTORY_PENALTY_RULE_RE.search(q) and not EXPLICIT_CASE_NOUN_RE.search(q):
+        return False
+    return bool(CASE_LOOKUP_QUESTION.search(q))
 
 
 def is_catalog_inventory_question(question):
@@ -1596,7 +1622,9 @@ def retrieve(conn, question, prior, as_of, historical, *, context_state=None, pl
     user_turns = [msg["content"] for msg in history if msg["role"] == "user"]
     previous_question = user_turns[-1] if user_turns else ""
     session_ctx = extract_session_context(question, history, effective_context_state, query_plan)
-    penalty_mode = is_penalty_question(question)
+    case_mode = (bool(query_plan.get("case_lookup")) or is_case_lookup_question(question)) and not STANDARD.search(question)
+    wants_rule = wants_statutory_penalty_rules(question)
+    penalty_mode = is_penalty_question(question) and (not case_mode or wants_rule)
     overview_mode = (query_plan.get("intent") == "hierarchical_overview") or is_hierarchical_overview_question(question)
     colloquial_exp = query_plan.get("colloquial_expansions") or []
 
@@ -1717,9 +1745,12 @@ def retrieve(conn, question, prior, as_of, historical, *, context_state=None, pl
                 combined.append(item)
             return rerank_candidates(question, combined, top_k=10)
 
-    if not terms and INDICATOR_CHECK_QUESTION.search(question):
+    if not terms and INDICATOR_CHECK_QUESTION.search(question) and not case_mode:
         merged = expand_indicator_table_chunks(conn, merged, question, session_ctx, as_of, historical)
         return rerank_candidates(question, merged, top_k=12)
+
+    if case_mode and not wants_rule:
+        return rerank_candidates(question, merged, top_k=3)
 
     return rerank_candidates(question, merged, top_k=8)
 

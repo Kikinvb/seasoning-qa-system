@@ -268,10 +268,25 @@ def sanitize_web_query(question: str, context_state: dict | None = None) -> dict
 
 
 def _strip_html(html_text: str) -> str:
-    text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html_text, flags=re.I | re.S)
+    text = re.sub(r"<!--.*?-->", " ", html_text, flags=re.S)
+    text = re.sub(r"<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>", " ", text, flags=re.I | re.S)
     text = re.sub(r"<[^>]+>", " ", text)
     text = unescape(text)
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _visible_html_sample(body: str, limit: int = 4000) -> str:
+    """Extract visible title + body text after removing script/style/comments for block detection."""
+    if not body:
+        return ""
+    title_m = re.search(r"<title\b[^>]*>(.*?)</title>", body[:16000], flags=re.I | re.S)
+    title_text = _strip_html(title_m.group(1)) if title_m else ""
+    visible = _strip_html(body[:40000])
+    if title_text and not visible.startswith(title_text):
+        combined = f"{title_text} {visible}".strip()
+    else:
+        combined = visible or title_text
+    return combined[:limit]
 
 
 def _detect_block_reason(status_code: int, body: str) -> str | None:
@@ -283,7 +298,7 @@ def _detect_block_reason(status_code: int, body: str) -> str | None:
         return "HTTP 429 请求频率受限"
     if status_code >= 500:
         return f"HTTP {status_code} 远端服务暂不可用"
-    sample = body[:4000]
+    sample = _visible_html_sample(body, limit=4000)
     if _CAPTCHA_OR_BLOCK_RE.search(sample):
         return "目标页面触发验证码或登录/反爬校验（系统遵循零绕过原则已跳过）"
     return None
@@ -453,6 +468,265 @@ def _search_openstd_samr(client: httpx.Client, terms: list[str], allowed_domains
 _CASE_HEADLINE_RE = re.compile(
     r"处罚|罚款|没收|查处|典型案例|案例|曝光|抽检|不合格|通报|通告|召回|退运|违法|违规|整治|幽灵外卖|行政处罚"
 )
+_GENERIC_SEASONING_SUBJECTS = frozenset({"调味品", "调味料", "复合调味料"})
+_SEASONING_CASE_RE = re.compile(
+    r"调味|酱油|生抽|老抽|食醋|陈醋|香醋|米醋|白醋|熏醋|甜醋|食盐|食用盐|低钠盐|加碘盐|"
+    r"蚝油|料酒|味精|鸡精|鸡粉|豆瓣酱|辣椒酱|甜面酱|黄豆酱|芝麻酱|花生酱|番茄酱|"
+    r"腐乳|鱼露|虾油|花椒|八角|胡椒|香辛料|火锅底料|汤底|糍粑辣|芥末酱"
+)
+_CASE_FOOD_ALIASES: dict[str, tuple[str, ...]] = {
+    "酱油": ("酱油", "生抽", "老抽"),
+    "食醋": ("食醋", "陈醋", "香醋", "米醋", "白醋", "熏醋", "甜醋", "酿造醋"),
+    "陈醋": ("陈醋", "食醋"),
+    "香醋": ("香醋", "食醋"),
+    "米醋": ("米醋", "食醋"),
+    "白醋": ("白醋", "食醋"),
+    "熏醋": ("熏醋", "食醋"),
+    "甜醋": ("甜醋", "食醋"),
+    "食盐": ("食盐", "食用盐", "低钠盐", "加碘盐", "盐及代盐制品"),
+    "食用盐": ("食用盐", "食盐", "低钠盐", "加碘盐", "盐及代盐制品"),
+}
+
+
+def _specific_case_foods(foods: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for item in foods or []:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in _GENERIC_SEASONING_SUBJECTS and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _case_subject_match_score(text: str, foods: list[str] | None) -> tuple[bool, int]:
+    """Enforce strict food-subject relevance in case mode so unrelated articles never pad results."""
+    hay = (text or "").strip()
+    if not hay:
+        return False, 0
+    clean_foods = [str(item or "").strip() for item in (foods or []) if str(item or "").strip()]
+    specific = _specific_case_foods(clean_foods)
+    if specific:
+        exact_hits = sum(1 for food in specific if food in hay)
+        alias_terms = list(
+            dict.fromkeys(
+                alias
+                for food in specific
+                for alias in _CASE_FOOD_ALIASES.get(food, (food,))
+                if alias not in specific
+            )
+        )
+        alias_hits = sum(1 for alias in alias_terms if alias in hay)
+        if exact_hits == 0 and alias_hits == 0:
+            return False, 0
+        return True, (exact_hits * 50) if exact_hits else (alias_hits * 35)
+    if clean_foods:
+        if not _SEASONING_CASE_RE.search(hay):
+            return False, 0
+        return True, 30
+    return True, 10
+
+
+def _extract_tr_cells(tr_html: str) -> list[str]:
+    """Split HTML table row cells resiliently even when upstream leaves <td> unclosed."""
+    parts = re.split(r"<td\b[^>]*>", tr_html, flags=re.I)
+    if len(parts) <= 1:
+        return []
+    return [_strip_html(part) for part in parts[1:]]
+
+
+def _fetch_foodmate_choujian_detail(client: httpx.Client, url: str, allowed_domains: list[str]) -> dict:
+    try:
+        resp, err = _safe_get(client, url, allowed_domains)
+        if err or resp is None or resp.status_code != 200:
+            return {}
+        html = _decode_html_bytes(resp)
+        if _detect_block_reason(resp.status_code, html):
+            return {}
+        fields: dict[str, list[str]] = {}
+        for tr in re.findall(r"<tr\b[^>]*>.*?</tr>", html, flags=re.I | re.S):
+            cells = _extract_tr_cells(tr)
+            if len(cells) < 2:
+                continue
+            label = cells[0].strip().rstrip("：:")
+            vals = [v.strip() for v in cells[1:] if v.strip() and v.strip() not in {"/", "--", "-"}]
+            if label and vals:
+                fields[label] = vals
+        return fields
+    except Exception:
+        return {}
+
+
+_FOODMATE_CHOUJIAN_CATIDS: dict[str, str] = {
+    "酱油": "1805",
+    "食醋": "1806",
+    "陈醋": "1806",
+    "香醋": "1806",
+    "米醋": "1806",
+    "白醋": "1806",
+    "熏醋": "1806",
+    "甜醋": "1806",
+    "味精": "1807",
+    "鸡精": "1808",
+    "鸡粉": "1808",
+    "鸡汁": "1808",
+    "食盐": "1809",
+    "食用盐": "1809",
+    "低钠盐": "1809",
+    "加碘盐": "1809",
+    "茶卡盐": "1809",
+    "豆瓣酱": "1810",
+    "辣椒酱": "1810",
+    "甜面酱": "1810",
+    "黄豆酱": "1810",
+    "芝麻酱": "1810",
+    "花生酱": "1810",
+    "番茄酱": "1810",
+    "腐乳": "1810",
+    "调味酱": "1810",
+    "复合调味酱": "1810",
+    "蚝油": "1811",
+    "火锅底料": "1811",
+    "调味粉": "1811",
+    "香辛料": "1812",
+    "花椒": "1812",
+    "八角": "1812",
+    "胡椒": "1812",
+    "孜然": "1812",
+    "桂皮": "1812",
+    "料酒": "14143",
+}
+
+
+def _search_foodmate_choujian(
+    client: httpx.Client,
+    sanitized_info: dict,
+    allowed_domains: list[str],
+) -> tuple[list[dict], list[str]]:
+    """Query Foodmate's open, zero-CAPTCHA domestic food inspection database for specific unqualified products."""
+    if not is_allowed_web_domain("https://db.foodmate.net/", allowed_domains):
+        return [], []
+    specific_foods = _specific_case_foods(sanitized_info.get("foods"))
+    if not specific_foods:
+        return [], []
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    timebegin_indexed = f"{max(2025, today.year - 1)}-01-01"
+    timebegin_narrow = f"{max(2025, today.year - 1)}-07-01"
+
+    results: list[dict] = []
+    blocked_reasons: list[str] = []
+    seen_urls: set[str] = set()
+    seen_groups: set[tuple[str, str, str]] = set()
+
+    for food in specific_foods[:1]:
+        catid = _FOODMATE_CHOUJIAN_CATIDS.get(food, "")
+        query_kw = "盐" if (catid == "1809" and food in {"食盐", "食用盐"}) else food
+        timebegin = timebegin_indexed if catid else timebegin_narrow
+        cat_param = f"&catidname={catid}" if catid else ""
+        url = (
+            "https://db.foodmate.net/choujian/"
+            f"?kw={quote(query_kw)}{cat_param}&hege=2&timebegin={timebegin}"
+        )
+        try:
+            resp, err = _safe_get(client, url, allowed_domains)
+            if err:
+                blocked_reasons.append(f"db.foodmate.net：{err}")
+                continue
+            if resp is None:
+                continue
+            html = _decode_html_bytes(resp)
+            block_reason = _detect_block_reason(resp.status_code, html)
+            if block_reason:
+                blocked_reasons.append(f"db.foodmate.net：{block_reason}")
+                break
+            if resp.status_code != 200:
+                blocked_reasons.append(f"db.foodmate.net：HTTP {resp.status_code}")
+                continue
+
+            row_candidates: list[tuple[int, str, dict]] = []
+            for tr in re.findall(r"<tr\b[^>]*>.*?</tr>", html, flags=re.I | re.S):
+                if "gncj_show.php" not in tr or "不合格" not in tr:
+                    continue
+                link_m = re.search(r'href=["\']([^"\']*gncj_show\.php\?id=\d+)["\']', tr, flags=re.I)
+                if not link_m:
+                    continue
+                detail_url = urljoin("https://db.foodmate.net/choujian/", link_m.group(1))
+                if not is_allowed_web_domain(detail_url, allowed_domains) or detail_url in seen_urls:
+                    continue
+                cells = _extract_tr_cells(tr)
+                if len(cells) < 6:
+                    continue
+                category, product_name, sampled_org, regulator, result_flag, notice_date = cells[:6]
+                if "不合格" not in result_flag:
+                    continue
+                subj_ok, subj_score = _case_subject_match_score(f"{category} {product_name}", [food])
+                if not subj_ok:
+                    continue
+                seasoning_bonus = 25 if "调味品" in category else 0
+                row_candidates.append((
+                    subj_score + seasoning_bonus,
+                    notice_date,
+                    {
+                        "category": category,
+                        "product_name": product_name,
+                        "sampled_org": sampled_org,
+                        "regulator": regulator,
+                        "notice_date": notice_date,
+                        "url": detail_url,
+                    },
+                ))
+
+            # Sort by score desc, then notice_date desc
+            row_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+            for _, _, row in row_candidates:
+                group_key = (row["regulator"], row["notice_date"], row["product_name"][:4])
+                if group_key in seen_groups:
+                    continue
+                seen_groups.add(group_key)
+                seen_urls.add(row["url"])
+
+                detail = _fetch_foodmate_choujian_detail(client, row["url"], allowed_domains)
+                notice_no = (detail.get("通报文号") or [""])[0]
+                producer = (detail.get("生产企业名称") or [""])[0]
+                reasons = detail.get("不合格原因") or []
+                measured = detail.get("检测结果") or []
+                limits = detail.get("标准/法规限值") or []
+                measure_note = (detail.get("措施") or [""])[0]
+
+                defect_parts = []
+                for idx, item_name in enumerate(reasons[:3]):
+                    val = measured[idx] if idx < len(measured) else ""
+                    lim = limits[idx] if idx < len(limits) else ""
+                    if val and lim:
+                        defect_parts.append(f"{item_name}（检出 {val}，标准 {lim}）")
+                    elif val:
+                        defect_parts.append(f"{item_name}（检出 {val}）")
+                    else:
+                        defect_parts.append(item_name)
+
+                title_head = f"{row['regulator']}{' ' + notice_no if notice_no else ''}"
+                title = f"{title_head}：{row['product_name']} 抽检不合格（{row['notice_date']}）"
+                snippet_bits = [f"通报时间：{row['notice_date']}", f"分类：{row['category']}"]
+                if defect_parts:
+                    snippet_bits.append("不合格项目：" + "、".join(defect_parts))
+                if producer:
+                    snippet_bits.append(f"标称生产企业：{producer}")
+                if row["sampled_org"] and row["sampled_org"] != producer:
+                    snippet_bits.append(f"被抽样单位：{row['sampled_org']}")
+                if measure_note:
+                    snippet_bits.append("处置进展：市场监管部门已依法启动核查处置")
+                results.append({
+                    "title": title[:160],
+                    "url": row["url"],
+                    "domain": "db.foodmate.net",
+                    "snippet": "；".join(snippet_bits)[:360],
+                })
+                if len(results) >= 3:
+                    break
+        except httpx.TimeoutException:
+            blocked_reasons.append("db.foodmate.net：查询超时")
+        except httpx.RequestError:
+            blocked_reasons.append("db.foodmate.net：网络连接受限")
+    return results, blocked_reasons
 
 
 def _decode_html_bytes(resp: httpx.Response) -> str:
@@ -543,12 +817,12 @@ def _search_foodmate_cases(
                 if len(title) < 8:
                     continue
                 has_case = bool(_CASE_HEADLINE_RE.search(title))
-                food_hits = sum(1 for f in foods if f and f in title)
+                subj_ok, subj_score = _case_subject_match_score(title, foods)
                 metric_hits = sum(1 for m in metrics if m and m in title)
-                if not has_case and not food_hits:
+                if not has_case or not subj_ok:
                     continue
                 seen_urls.add(abs_url)
-                score = food_hits * 40 + metric_hits * 20 + (20 if has_case else 0) + (8 if "industry_7" in col_url else 4)
+                score = subj_score + metric_hits * 20 + 20 + (8 if "industry_7" in col_url else 4)
                 candidates.append((score, {
                     "title": title[:160],
                     "url": abs_url,
@@ -652,12 +926,12 @@ def _search_cfsn_cases(
                 if len(title) < 8:
                     continue
                 has_case = bool(_CASE_HEADLINE_RE.search(full_text))
-                food_hits = sum(1 for f in foods if f and f in full_text)
+                subj_ok, subj_score = _case_subject_match_score(full_text, foods)
                 metric_hits = sum(1 for m in metrics if m and m in full_text)
-                if not has_case and not food_hits:
+                if not has_case or not subj_ok:
                     continue
                 seen_urls.add(abs_url)
-                score = food_hits * 40 + metric_hits * 20 + (22 if has_case else 0) + (6 if "2430" in col_url else 2)
+                score = subj_score + metric_hits * 20 + 22 + (6 if "2430" in col_url else 2)
                 candidates.append((score, {
                     "title": title,
                     "url": abs_url,
@@ -673,6 +947,52 @@ def _search_cfsn_cases(
     return [item for _, item in candidates[:3]], blocked_reasons
 
 
+def summarize_web_sources_meta(sources: list[dict]) -> dict:
+    """Extract factual time span and record type across retrieved external sources."""
+    dates: list[str] = []
+    choujian_cnt = 0
+    enforcement_cnt = 0
+    for item in (sources or []):
+        title = str(item.get("title") or "")
+        snippet = str(item.get("snippet") or "")
+        domain = str(item.get("domain") or "").lower()
+        combined = f"{title} {snippet}"
+        for d in re.findall(r"(20\d{2}-\d{2}-\d{2})", combined):
+            if d not in dates:
+                dates.append(d)
+        if domain == "db.foodmate.net" or ("抽检不合格" in combined and "行政处罚决定书" not in combined):
+            choujian_cnt += 1
+        else:
+            enforcement_cnt += 1
+
+    period_hint = ""
+    if dates:
+        dates.sort()
+        d_min, d_max = dates[0], dates[-1]
+        y1, m1 = int(d_min[:4]), int(d_min[5:7])
+        y2, m2 = int(d_max[:4]), int(d_max[5:7])
+        if (y1, m1) == (y2, m2):
+            period_hint = f"{y1}年{m1}月"
+        elif y1 == y2:
+            period_hint = f"{y1}年{m1}月～{m2}月"
+        else:
+            period_hint = f"{y1}年{m1}月～{y2}年{m2}月"
+
+    if choujian_cnt and not enforcement_cnt:
+        record_kind = "市场监管部门抽检不合格通报"
+    elif choujian_cnt and enforcement_cnt:
+        record_kind = "公开抽检不合格与监管执法通报"
+    else:
+        record_kind = "公开监管与执法通报"
+
+    return {
+        "count": len(sources or []),
+        "period_hint": period_hint,
+        "record_kind": record_kind,
+        "is_inspection_only": bool(choujian_cnt and not enforcement_cnt),
+    }
+
+
 def _summarize_web_results_with_model(
     sanitized_query: str,
     sources: list[dict],
@@ -683,6 +1003,7 @@ def _summarize_web_results_with_model(
     key, base_url, model = model_cfg
     if not key or not sources:
         return None
+    meta = summarize_web_sources_meta(sources)
     prompt_sources = [
         {
             "index": idx,
@@ -695,22 +1016,23 @@ def _summarize_web_results_with_model(
     ]
     if case_mode:
         system_prompt = (
-            "你是食品安全外部公开通报与案例整理助手。请严格遵守以下规则：\n"
-            "1. 只能基于提供的白名单公开通报/新闻摘录客观整理参考要点，严禁编造摘录中未出现的企业名、批次、罚款金额、标准限值或 URL。\n"
-            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部来源A/B”或直接写出通报标题。\n"
-            "3. 若当前公开栏目返回的是近期食品安全综合执法/抽检典型案例，并未直接点名用户检索的具体细分食品，请如实说明“公开栏目近期暂未见该细分品类的专项通报，以下为近期食品安全监管典型案例参考”，并提醒如需按企业/地区精确检索可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
-            "4. 输出自然简洁（180～380字），包含 2～4 条要点。"
+            "你是食品安全外部公开通报与抽检记录整理助手。请严格遵守以下规则：\n"
+            "1. 页面下方来源区仅展示精简标题与外链（不展开长摘录），因此请你把关键干货清晰地整理在正文中：\n"
+            "   - 第一句用一句话交代检出条数、时间范围与记录性质（如“检出 3 条 2025 年 8～9 月市场监管部门酱油抽检不合格通报，均已启动核查处置：”）；\n"
+            "   - 接着用无序列表，每条占 1 行，写清：地区与日期、涉事产品与标称企业、核心不合格项及实测值/标准限值（直接提取摘录中的准确数值与单位，简洁明了）；\n"
+            "   - 末尾用 1 句说明：若均属抽检不合格通报而非最终行政处罚决定书，提示如需核查行政处罚文书可前往国家企业信用信息公示系统或省级市场监管局官网。\n"
+            "2. 严禁编造摘录中未出现的企业名、批次、罚款金额、限值或 URL；严禁使用 [1]、[2] 方括号编号；不要重复卡片顶部已有的免责横幅套话。\n"
+            "3. 整体紧凑清晰（180～340 字），让读者一眼看清每条案例的核心事实。"
         )
     else:
         system_prompt = (
-            "你是食品安全外部公开网页信息整理助手。请严格遵守以下规则：\n"
-            "1. 只能基于提供的公开白名单网页摘录整理客观参考要点，严禁编造摘录中未出现的具体限量数值、条款或 URL。\n"
-            "2. 严禁使用 [1]、[2] 等方括号数字引用格式（避免与本地核准知识库引用混淆），可用“外部来源A/B”或直接写出标准名称。\n"
-            "3. 如果公开目录页只包含标准编号、实施日期、状态或适用范围摘要，未给出具体限量数值表，请如实说明已检索到的对应标准版本与实施状态，并提醒用户参考官方原文或待管理员补录进本地知识库。\n"
-            "4. 输出简洁清晰（200～420字），包含 2～4 条要点。"
+            "你是食品安全外部公开标准目录整理助手。请严格遵守以下规则：\n"
+            "1. 页面下方来源区仅展示精简标题与外链，请在正文中清晰列出已查到的标准编号、版本名称、发布/实施日期与现行状态等关键要点（2～4 条，140～280 字）；若目录页无具体限量数值表，末尾一句提醒核对官方原文即可。\n"
+            "2. 严禁编造未出现的限量数值或 URL，严禁使用 [1]、[2] 方括号编号，不要重复卡片顶部已有的免责横幅套话。"
         )
     user_payload = (
         f"脱敏检索词：{sanitized_query}\n"
+        f"记录概况：共 {meta['count']} 条，时间范围：{meta['period_hint'] or '见摘录'}，性质：{meta['record_kind']}\n"
         f"白名单公开网页摘录：\n"
         + "\n".join(
             f"- 外部来源{chr(64 + s['index'])}（{s['domain']}）：{s['title']}\n  摘要：{s['snippet']}\n  链接：{s['url']}"
@@ -723,7 +1045,7 @@ def _summarize_web_results_with_model(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_payload},
         ],
-        "max_tokens": 550,
+        "max_tokens": 520,
     }
     try:
         host = (urlsplit(base_url).hostname or "").lower()
@@ -747,18 +1069,27 @@ def _summarize_web_results_with_model(
 
 
 def _build_deterministic_summary(sanitized_query: str, sources: list[dict], *, case_mode: bool = False) -> str:
+    meta = summarize_web_sources_meta(sources)
     if case_mode:
-        lines = [f"围绕脱敏检索词「{sanitized_query}」，从权威白名单公开监管与食安资讯栏目检索到以下近期通报与典型案例线索："]
+        period = f"{meta['period_hint']}的" if meta["period_hint"] else ""
+        lines = [f"检出 {meta['count']} 条{period}{meta['record_kind']}（围绕「{sanitized_query}」）："]
         for idx, item in enumerate(sources[:5], 1):
             tag = chr(64 + idx)
-            lines.append(f"- **外部来源{tag}（{item['domain']}）**：{item['title']}。{item['snippet']}")
-        lines.append("说明：以上为外部公开网页摘录，仅作线索参考；如需核查特定企业或地区的行政处罚文书，请以市场监管部门官网或国家企业信用信息公示系统公布为准。")
+            snippet = (item.get("snippet") or "").strip()
+            lines.append(f"- **外部参考{tag}**：{item['title']}" + (f" — {snippet}" if snippet else ""))
+        tail = (
+            "以上为抽检不合格通报而非最终行政处罚决定书；如需核查行政处罚文书，可前往国家企业信用信息公示系统或对应省级市场监管局官网。"
+            if meta["is_inspection_only"]
+            else "如需核查具体行政处罚文书，可前往国家企业信用信息公示系统或省级市场监管局官网。"
+        )
+        lines.append(tail)
         return "\n".join(lines)
-    lines = [f"围绕脱敏检索词「{sanitized_query}」，从权威白名单公开目录检索到以下参考线索："]
+    lines = [f"围绕「{sanitized_query}」，从白名单公开目录检出 {meta['count']} 条相关记录："]
     for idx, item in enumerate(sources[:5], 1):
         tag = chr(64 + idx)
-        lines.append(f"- **外部来源{tag}（{item['domain']}）**：{item['title']}。{item['snippet']}")
-    lines.append("说明：以上公开目录摘录仅作线索参考，如需具体指标限量或用于合规判定，请核对官方正式标准文本并联系管理员补录至本地知识库。")
+        snippet = (item.get("snippet") or "").strip()
+        lines.append(f"- **外部参考{tag}**：{item['title']}" + (f" — {snippet}" if snippet else ""))
+    lines.append("如需引用正式限量条款，请核对官方标准文本并联系资料维护员补录进本地知识库。")
     return "\n".join(lines)
 
 
@@ -768,13 +1099,14 @@ def run_web_fallback(
     context_state: dict | None = None,
     allowed_domains: list[str] | None = None,
     model_cfg: tuple | None = None,
+    force_case_mode: bool = False,
 ) -> dict:
     """Execute sanitized, whitelist-only web lookup with graceful degradation and zero CAPTCHA bypass."""
     domains = list(allowed_domains) if allowed_domains is not None else web_fallback_domains()
     sanitized_info = sanitize_web_query(question, context_state=context_state)
     sanitized_query = sanitized_info["sanitized_query"]
     fetched_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    case_mode = is_case_lookup_question(question) and not sanitized_info["standards"]
+    case_mode = (bool(force_case_mode) or is_case_lookup_question(question)) and not sanitized_info["standards"]
 
     # Build targeted search terms: prefer exact standard no first, then food topic, then full sanitized query
     search_terms: list[str] = []
@@ -792,7 +1124,7 @@ def run_web_fallback(
 
     try:
         with httpx.Client(
-            timeout=6.0,
+            timeout=httpx.Timeout(8.0, connect=4.0),
             follow_redirects=False,
             headers={"User-Agent": _BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
         ) as client:
@@ -804,6 +1136,10 @@ def run_web_fallback(
                 cfsn_cases, cfsn_blocks = _search_cfsn_cases(client, sanitized_info, domains)
                 sources.extend(cfsn_cases)
                 blocked_reasons.extend(cfsn_blocks)
+
+                cj_cases, cj_blocks = _search_foodmate_choujian(client, sanitized_info, domains)
+                sources.extend(cj_cases)
+                blocked_reasons.extend(cj_blocks)
             else:
                 fm_items, fm_blocks = _search_foodmate(client, search_terms, domains)
                 sources.extend(fm_items)
@@ -816,19 +1152,23 @@ def run_web_fallback(
         log.warning("Controlled web fallback client error", exc_info=True)
         blocked_reasons.append("外部网络请求异常")
 
-    # Enforce strict whitelist filter on every returned source URL
+    # Enforce strict whitelist filter (and subject relevance in case mode) on every returned source URL
     safe_sources = []
     seen_urls = set()
     for item in sources:
         url = (item.get("url") or "").strip()
         if not is_allowed_web_domain(url, domains) or url in seen_urls:
             continue
+        title = (item.get("title") or "").strip()[:180]
+        snippet = (item.get("snippet") or "").strip()[:380]
+        if case_mode and not _case_subject_match_score(f"{title} {snippet}", sanitized_info.get("foods"))[0]:
+            continue
         seen_urls.add(url)
         safe_sources.append({
-            "title": (item.get("title") or "").strip()[:180],
+            "title": title,
             "url": url,
             "domain": (urlsplit(url).hostname or item.get("domain") or "").lower(),
-            "snippet": (item.get("snippet") or "").strip()[:380],
+            "snippet": snippet,
         })
     safe_sources = safe_sources[:5]
 
@@ -849,16 +1189,32 @@ def run_web_fallback(
             "allowed_domains": domains,
             "summary": summary,
             "sources": safe_sources,
+            "sources_meta": summarize_web_sources_meta(safe_sources),
             "blocked_reasons": list(dict.fromkeys(blocked_reasons)),
             "fetched_at": fetched_at,
         }
 
-    reason_text = "；".join(dict.fromkeys(blocked_reasons)) if blocked_reasons else "白名单公开栏目未返回匹配条目或当前外网受限"
-    degraded_summary = (
-        f"外部白名单站点暂不可访问或未返回公开可解析结果（{reason_text}）。\n"
-        f"本次仅使用了脱敏检索词「{sanitized_query}」，且系统已自动将该知识缺口登记至后台「待补书单」，"
-        "建议联系资料维护员核对官方原文后补录进本地知识库。"
-    )
+    unique_blocks = list(dict.fromkeys(blocked_reasons))
+    reason_text = "；".join(unique_blocks) if unique_blocks else "白名单公开栏目暂未检出直接匹配的公开条目"
+    if case_mode:
+        specific_foods = _specific_case_foods(sanitized_info.get("foods"))
+        subject_label = "、".join(specific_foods) if specific_foods else sanitized_query
+        if unique_blocks:
+            lead = f"白名单公开通报与抽检通道暂未检出与「{subject_label}」直接相关的记录（{reason_text}）。"
+        else:
+            lead = f"白名单公开通报与抽检通道近期暂未检出与「{subject_label}」直接相关的不合格或处罚案例。"
+        degraded_summary = (
+            f"{lead}\n"
+            "如需按企业、地区或决定书文号精确核查，建议直接前往国家企业信用信息公示系统、"
+            "国家市场监管总局「食品安全抽检公布结果查询系统」（spcjsac.gsxt.gov.cn）或各省级市场监管局官网查询；"
+            "本需求已同步记入后台「待补书单」。"
+        )
+    else:
+        degraded_summary = (
+            f"外部白名单站点暂不可访问或未返回公开可解析结果（{reason_text}）。\n"
+            f"本次仅使用了脱敏检索词「{sanitized_query}」，且系统已自动将该知识缺口登记至后台「待补书单」，"
+            "建议联系资料维护员核对官方原文后补录进本地知识库。"
+        )
     return {
         "status": "degraded",
         "mode": "case" if case_mode else "standard",
