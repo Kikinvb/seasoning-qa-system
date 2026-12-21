@@ -6,7 +6,7 @@
 
 - `/opt/seasoning-qa/qa`：本仓库源码。
 - `/opt/seasoning-qa/venv`：Python 3.12 环境，安装根目录 `requirements.txt`；Torch 使用 CPU 版本。
-- `/opt/seasoning-qa/warning`：从 README 指定提交的预警源码生成的独立构建目录。
+- `/opt/seasoning-qa/warning`：由仓库内 `warning-system/` 源码生成的独立构建目录。
 - `/etc/seasoning`：实际环境配置和随机生成的服务间密钥，只允许部署人员及服务账号读取。
 - `/var/lib/seasoning/warning`：预警 SQLite；`/var/cache/seasoning/models`：中文模型缓存。
 - PostgreSQL 16 + pgvector、Node.js 24、Nginx；扫描 PDF 另需 Tesseract 和中英文语言包。
@@ -24,8 +24,8 @@ npm ci --prefix frontend
 npm run build --prefix frontend -- --base=/food/
 ```
 
-预警先按主 README 获取指定版本的 `warning-system`。以下命令使用**新建的空构建目录**，
-不修改上游预警源码，不覆盖正在运行服务的数据或环境文件：
+预警源码已直接包含在仓库根目录的 `warning-system/`。以下命令使用**新建的空构建目录**，
+不直接改写仓库源码，不覆盖正在运行服务的数据或环境文件：
 
 ```sh
 repo=/opt/seasoning-qa/qa
