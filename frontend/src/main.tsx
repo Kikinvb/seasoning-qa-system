@@ -183,15 +183,20 @@ type WarningKbReference = {
   content: string
 }
 type WarningRisk = {category: string; subtype: string; note: string}
+type WarningAlertTier = 'formal' | 'advisory'
 type WarningAlertItem = {
   id: number
   news_id: number
   published_at: string
   is_read?: number
   withdrawn?: number
+  alert_tier?: WarningAlertTier
+  advisory_reason?: string
   title?: string
   sources?: {url: string; title: string; source_name?: string}[]
   payload: {
+    alertTier?: WarningAlertTier
+    advisoryReason?: string
     food: string
     region: string
     company: string
@@ -210,6 +215,8 @@ type WarningAlertItem = {
 type AskAlertEventPayload = {
   id?: number
   title?: string
+  alertTier?: WarningAlertTier
+  advisoryReason?: string
   food: string
   region?: string
   company?: string
@@ -220,6 +227,21 @@ type AskAlertEventPayload = {
   seasoning?: boolean
   kbBasis?: string
   kbReferences?: WarningKbReference[]
+}
+
+function resolveWarningTier(item: {alert_tier?: WarningAlertTier; payload?: {alertTier?: WarningAlertTier}}): WarningAlertTier {
+  return item.alert_tier === 'advisory' || item.payload?.alertTier === 'advisory' ? 'advisory' : 'formal'
+}
+
+function resolveAdvisoryReason(item: {advisory_reason?: string; payload?: {advisoryReason?: string}}): string {
+  return String(item.advisory_reason || item.payload?.advisoryReason || '').trim()
+}
+
+function sortWarningItemsByTier(items: WarningAlertItem[]): WarningAlertItem[] {
+  return [...items].sort((a, b) => {
+    const diff = (resolveWarningTier(a) === 'advisory' ? 1 : 0) - (resolveWarningTier(b) === 'advisory' ? 1 : 0)
+    return diff !== 0 ? diff : b.id - a.id
+  })
 }
 
 const warningRiskLabels: Record<string, string> = {
@@ -241,6 +263,24 @@ function formatWarningTime(value?: string | null) {
 }
 
 function buildAlertFollowupQuestion(info: AskAlertEventPayload): string {
+  const tier: WarningAlertTier = info.alertTier === 'advisory' ? 'advisory' : 'formal'
+  if (tier === 'advisory') {
+    const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}风险参考线索`
+    const lines = [
+      '以下为黄色参考提醒（尚未获官方抽检实锤），请重点分析可能涉及的原料风险因素、对应国标控制指标与企业预防排查建议：',
+      `- 线索标题：${headline}`,
+      `- 涉及原料/品类：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
+      info.region ? `- 涉及地区/产区：${info.region}` : '',
+      info.company ? `- 提及主体：${info.company}` : '',
+      info.batch ? `- 提及范围：${info.batch}` : '',
+      `- 风险线索：${info.factor}`,
+      info.advisoryReason ? `- 风险影响提示：${info.advisoryReason}` : '',
+      info.summary ? `- 事件摘要：${info.summary}` : '',
+      `- 原文证据摘录：「${info.evidence}」`,
+      '请结合我国现行食品安全国家标准与规范，重点说明：1）该线索可能涉及的原料安全风险因素（如霉菌毒素、农残、重金属、微生物或理化变质等）；2）对应的现行国标标准号及关键控制指标；3）生产企业在原料采购验收、贮存与过程管控方面的具体预防排查建议。',
+    ].filter(Boolean)
+    return lines.join('\n')
+  }
   const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}食品安全风险事件`
   const lines = [
     '请结合我国现行食品安全法律法规、部门规章与食品安全标准，针对以下风险预警事件进行分析：',
@@ -571,7 +611,16 @@ function App({user}: {user: User}) {
   const [model, setModel] = useState<{model: string; configured: boolean; allow_web_fallback?: boolean; web_fallback_domains?: string[]}>()
   const [webFallbackBusyIndex, setWebFallbackBusyIndex] = useState<number>()
   const [citation, setCitation] = useState<Citation>()
-  const [warningFeed, setWarningFeed] = useState<{items: WarningAlertItem[]; unread: number; loaded: boolean}>({items: [], unread: 0, loaded: false})
+  const [warningFeed, setWarningFeed] = useState<{
+    items: WarningAlertItem[]
+    unread: number
+    formalCount: number
+    advisoryCount: number
+    formalUnread: number
+    advisoryUnread: number
+    loaded: boolean
+  }>({items: [], unread: 0, formalCount: 0, advisoryCount: 0, formalUnread: 0, advisoryUnread: 0, loaded: false})
+  const [warningTierFilter, setWarningTierFilter] = useState<'all' | WarningAlertTier>('all')
   const [warningDetail, setWarningDetail] = useState<WarningAlertItem>()
   const [warningAutoScroll, setWarningAutoScroll] = useState(true)
   const warningTrackRef = useRef<HTMLDivElement>(null)
@@ -737,8 +786,27 @@ function App({user}: {user: User}) {
 
   const refreshWarningBanner = async () => {
     try {
-      const feed = await api<{items: WarningAlertItem[]; unread?: number}>('/warning/alerts')
-      setWarningFeed({items: Array.isArray(feed.items) ? feed.items.slice(0, 18) : [], unread: feed.unread ?? 0, loaded: true})
+      const feed = await api<{
+        items: WarningAlertItem[]
+        unread?: number
+        counts?: {total?: number; formal?: number; advisory?: number}
+        tierCounts?: {total?: number; formal?: number; advisory?: number}
+        tierUnread?: {total?: number; formal?: number; advisory?: number}
+      }>('/warning/alerts')
+      const sorted = sortWarningItemsByTier(Array.isArray(feed.items) ? feed.items : [])
+      const formalCount = feed.tierCounts?.formal ?? feed.counts?.formal ?? sorted.filter(i => resolveWarningTier(i) === 'formal').length
+      const advisoryCount = feed.tierCounts?.advisory ?? feed.counts?.advisory ?? sorted.filter(i => resolveWarningTier(i) === 'advisory').length
+      const formalUnread = feed.tierUnread?.formal ?? sorted.filter(i => resolveWarningTier(i) === 'formal' && !i.is_read).length
+      const advisoryUnread = feed.tierUnread?.advisory ?? sorted.filter(i => resolveWarningTier(i) === 'advisory' && !i.is_read).length
+      setWarningFeed({
+        items: sorted.slice(0, 30),
+        unread: feed.unread ?? formalUnread + advisoryUnread,
+        formalCount,
+        advisoryCount,
+        formalUnread,
+        advisoryUnread,
+        loaded: true,
+      })
     } catch {
       setWarningFeed(prev => ({...prev, loaded: true}))
     }
@@ -748,10 +816,14 @@ function App({user}: {user: User}) {
     try {
       const detailData = await api<WarningAlertItem>('/warning/alerts/' + item.id)
       void api('/warning/alerts/' + item.id + '/read', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => undefined)
+      const tier = resolveWarningTier(item)
+      const dec = item.is_read ? 0 : 1
       setWarningDetail(detailData)
       setWarningFeed(prev => ({
         ...prev,
-        unread: Math.max(0, prev.unread - (item.is_read ? 0 : 1)),
+        unread: Math.max(0, prev.unread - dec),
+        formalUnread: Math.max(0, prev.formalUnread - (tier === 'formal' ? dec : 0)),
+        advisoryUnread: Math.max(0, prev.advisoryUnread - (tier === 'advisory' ? dec : 0)),
         items: prev.items.map(entry => entry.id === item.id ? {...entry, is_read: 1} : entry),
       }))
     } catch {
@@ -793,8 +865,12 @@ function App({user}: {user: User}) {
     return () => window.clearInterval(timer)
   }, [page])
 
+  const visibleWarningItems = warningTierFilter === 'all'
+    ? warningFeed.items
+    : warningFeed.items.filter(item => resolveWarningTier(item) === warningTierFilter)
+
   useEffect(() => {
-    if (page !== 'chat' || !warningAutoScroll || warningFeed.items.length <= 1) return
+    if (page !== 'chat' || !warningAutoScroll || visibleWarningItems.length <= 1) return
     const timer = window.setInterval(() => {
       const track = warningTrackRef.current
       if (!track || warningPausedRef.current || document.hidden || warningDetail) return
@@ -806,7 +882,7 @@ function App({user}: {user: User}) {
       })
     }, 6500)
     return () => window.clearInterval(timer)
-  }, [page, warningAutoScroll, warningFeed.items.length, warningDetail])
+  }, [page, warningAutoScroll, visibleWarningItems.length, warningDetail])
 
   async function deleteChat(chat: Chat) {
     if (busy || !window.confirm('删除这段会话及其全部消息？')) return
@@ -1030,13 +1106,52 @@ function App({user}: {user: User}) {
               <div className="mini-warning-title">
                 <span className="mini-warning-pulse" aria-hidden="true" />
                 <strong>近期食品安全风险预警</strong>
-                <span className="mini-warning-count">
-                  {warningFeed.items.length ? `${warningFeed.items.length} 条动态` : '实时监测'}
-                  {warningFeed.unread > 0 ? ` · ${warningFeed.unread} 未读` : ''}
+                <span className="mini-warning-tier-stat formal">
+                  红色正式 {warningFeed.formalCount}
+                  {warningFeed.formalUnread > 0 ? ` · ${warningFeed.formalUnread}未读` : ''}
+                </span>
+                <span className="mini-warning-tier-stat advisory">
+                  黄色提醒 {warningFeed.advisoryCount}
+                  {warningFeed.advisoryUnread > 0 ? ` · ${warningFeed.advisoryUnread}未读` : ''}
                 </span>
               </div>
               <div className="mini-warning-controls">
-                {warningFeed.items.length > 1 && (
+                <div className="mini-warning-tier-tabs" role="group" aria-label="切换风险预警档位">
+                  <button
+                    type="button"
+                    className={warningTierFilter === 'all' ? 'active' : ''}
+                    aria-pressed={warningTierFilter === 'all'}
+                    onClick={() => {
+                      setWarningTierFilter('all')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    全部
+                  </button>
+                  <button
+                    type="button"
+                    className={'formal' + (warningTierFilter === 'formal' ? ' active' : '')}
+                    aria-pressed={warningTierFilter === 'formal'}
+                    onClick={() => {
+                      setWarningTierFilter('formal')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    红色正式预警
+                  </button>
+                  <button
+                    type="button"
+                    className={'advisory' + (warningTierFilter === 'advisory' ? ' active' : '')}
+                    aria-pressed={warningTierFilter === 'advisory'}
+                    onClick={() => {
+                      setWarningTierFilter('advisory')
+                      warningTrackRef.current?.scrollTo({left: 0})
+                    }}
+                  >
+                    黄色参考提醒
+                  </button>
+                </div>
+                {visibleWarningItems.length > 1 && (
                   <>
                     <button
                       type="button"
@@ -1069,67 +1184,87 @@ function App({user}: {user: User}) {
                 </button>
               </div>
             </div>
-            {warningFeed.items.length > 0 ? (
+            {visibleWarningItems.length > 0 ? (
               <div className="mini-warning-track" ref={warningTrackRef}>
-                {warningFeed.items.map(item => (
-                  <article
-                    key={item.id}
-                    className={'mini-warning-card' + (!item.is_read ? ' is-unread' : '')}
-                    onClick={() => void openWarningAlertDetail(item)}
-                  >
-                    <div className="mini-warning-card-top">
-                      <span className={'mini-warning-tag ' + (item.payload.seasoning ? 'seasoning' : 'general')}>
-                        {item.payload.seasoning ? '调味品相关' : '食品安全'}
-                      </span>
-                      <time className="mini-warning-time">{formatWarningTime(item.published_at)}</time>
-                    </div>
-                    <h3 className="mini-warning-food">
-                      {item.payload.region ? `${item.payload.region} · ` : ''}{item.payload.food}
-                    </h3>
-                    <p className="mini-warning-factor">{item.payload.factor}</p>
-                    <div className="mini-warning-card-actions">
-                      <button
-                        type="button"
-                        className="mini-warning-detail-btn"
-                        onClick={e => {
-                          e.stopPropagation()
-                          void openWarningAlertDetail(item)
-                        }}
-                      >
-                        查看详情
-                      </button>
-                      <button
-                        type="button"
-                        className="mini-warning-ask-btn"
-                        disabled={busy}
-                        onClick={e => {
-                          e.stopPropagation()
-                          askFromWarningAlert({
-                            id: item.id,
-                            title: item.title,
-                            food: item.payload.food,
-                            region: item.payload.region,
-                            company: item.payload.company,
-                            batch: item.payload.batch,
-                            factor: item.payload.factor,
-                            summary: item.payload.summary,
-                            evidence: item.payload.evidence,
-                            seasoning: item.payload.seasoning,
-                            kbBasis: item.payload.kbBasis,
-                            kbReferences: item.payload.kbReferences,
-                          })
-                        }}
-                      >
-                        围绕此事件提问
-                      </button>
-                    </div>
-                  </article>
-                ))}
+                {visibleWarningItems.map(item => {
+                  const tier = resolveWarningTier(item)
+                  const isAdvisory = tier === 'advisory'
+                  const advisoryReason = resolveAdvisoryReason(item)
+                  return (
+                    <article
+                      key={item.id}
+                      className={'mini-warning-card ' + (isAdvisory ? 'is-advisory' : 'is-formal') + (!item.is_read ? ' is-unread' : '')}
+                      onClick={() => void openWarningAlertDetail(item)}
+                    >
+                      <div className="mini-warning-card-top">
+                        <div className="mini-warning-badges">
+                          <span className={'mini-warning-tier-badge ' + tier}>
+                            {isAdvisory ? '黄色参考提醒' : '红色正式预警'}
+                          </span>
+                          {isAdvisory ? (
+                            <span className="mini-warning-unverified">待核实</span>
+                          ) : (
+                            item.payload.seasoning && <span className="mini-warning-tag seasoning">调味品</span>
+                          )}
+                        </div>
+                        <time className="mini-warning-time">{formatWarningTime(item.published_at)}</time>
+                      </div>
+                      <h3 className="mini-warning-food">
+                        {item.payload.region ? `${item.payload.region} · ` : ''}{item.payload.food}
+                      </h3>
+                      <p className="mini-warning-factor">
+                        {isAdvisory && advisoryReason ? advisoryReason : item.payload.factor}
+                      </p>
+                      <div className="mini-warning-card-actions">
+                        <button
+                          type="button"
+                          className="mini-warning-detail-btn"
+                          onClick={e => {
+                            e.stopPropagation()
+                            void openWarningAlertDetail(item)
+                          }}
+                        >
+                          查看详情
+                        </button>
+                        <button
+                          type="button"
+                          className={'mini-warning-ask-btn' + (isAdvisory ? ' advisory' : '')}
+                          disabled={busy}
+                          onClick={e => {
+                            e.stopPropagation()
+                            askFromWarningAlert({
+                              id: item.id,
+                              title: item.title,
+                              alertTier: tier,
+                              advisoryReason,
+                              food: item.payload.food,
+                              region: item.payload.region,
+                              company: item.payload.company,
+                              batch: item.payload.batch,
+                              factor: item.payload.factor,
+                              summary: item.payload.summary,
+                              evidence: item.payload.evidence,
+                              seasoning: item.payload.seasoning,
+                              kbBasis: item.payload.kbBasis,
+                              kbReferences: item.payload.kbReferences,
+                            })
+                          }}
+                        >
+                          {isAdvisory ? '围绕此线索提问' : '围绕此事件提问'}
+                        </button>
+                      </div>
+                    </article>
+                  )
+                })}
               </div>
             ) : (
               <p className="mini-warning-empty">
                 {warningFeed.loaded
-                  ? '暂无已发布的近期食品安全风险预警，后台采集分析后将在此滚动展示。'
+                  ? warningTierFilter === 'advisory'
+                    ? '当前暂无黄色参考提醒线索，可切换查看红色正式预警或全部动态。'
+                    : warningTierFilter === 'formal'
+                    ? '当前暂无红色正式预警，可切换查看黄色参考提醒或全部动态。'
+                    : '暂无已发布的近期食品安全风险预警，后台采集分析后将在此滚动展示。'
                   : '正在同步近期食品安全风险预警…'}
               </p>
             )}
@@ -1572,12 +1707,23 @@ function App({user}: {user: User}) {
         }}
       />
     </ResourceModal>}
-    {warningDetail && <ResourceModal label="食品安全风险预警详情" onClose={() => setWarningDetail(undefined)}>
+    {warningDetail && (() => {
+      const detailTier = resolveWarningTier(warningDetail)
+      const detailIsAdvisory = detailTier === 'advisory'
+      const detailAdvisoryReason = resolveAdvisoryReason(warningDetail)
+      return <ResourceModal label={detailIsAdvisory ? '黄色参考提醒详情' : '食品安全风险预警详情'} onClose={() => setWarningDetail(undefined)}>
       <section className="resource-panel warning-detail-modal">
         <div className="resource-panel-head">
           <div>
             <div className="resource-badges">
-              <span data-chunk-state="review">食品风险关注</span>
+              {detailIsAdvisory ? (
+                <>
+                  <span className="warning-tier-badge advisory">黄色参考提醒</span>
+                  <span className="warning-tier-unverified">参考提醒·待核实</span>
+                </>
+              ) : (
+                <span className="warning-tier-badge formal">红色正式预警</span>
+              )}
               {warningDetail.payload.seasoning && <span data-state="published">调味品相关</span>}
               <span>发布于 {formatWarningTime(warningDetail.published_at)}</span>
             </div>
@@ -1587,10 +1733,16 @@ function App({user}: {user: User}) {
           <button type="button" className="quiet-button" onClick={() => setWarningDetail(undefined)}>关闭 ×</button>
         </div>
         <div className="resource-panel-body">
+          {detailIsAdvisory && detailAdvisoryReason && (
+            <div className="warning-advisory-banner" role="note" aria-label="黄色参考提醒风险影响提示">
+              <strong>参考提醒·待核实 · 风险影响提示</strong>
+              <p>{detailAdvisoryReason}</p>
+            </div>
+          )}
           <dl className="citation-details">
             <div><dt>事件摘要</dt><dd>{warningDetail.payload.summary}</dd></div>
-            <div><dt>涉及企业</dt><dd>{warningDetail.payload.company || '原文未明确'}</dd></div>
-            <div><dt>涉及批次 / 范围</dt><dd>{warningDetail.payload.batch || '以新闻描述的涉事产品为限'}</dd></div>
+            <div><dt>涉及企业</dt><dd>{warningDetail.payload.company || (detailIsAdvisory ? '早期线索暂未明确（待核实）' : '原文未明确')}</dd></div>
+            <div><dt>涉及批次 / 范围</dt><dd>{warningDetail.payload.batch || (detailIsAdvisory ? '尚无官方抽检批次（以原文线索范围为准）' : '以新闻描述的涉事产品为限')}</dd></div>
             <div><dt>风险因素</dt><dd>{warningDetail.payload.factor}</dd></div>
             {warningDetail.payload.risks && warningDetail.payload.risks.length > 0 && (
               <div>
@@ -1603,7 +1755,7 @@ function App({user}: {user: User}) {
               </div>
             )}
             <div><dt>可能影响</dt><dd>{warningDetail.payload.impact || '原文未明确'}</dd></div>
-            <div><dt>关注事项</dt><dd>{warningDetail.payload.advice || '关注后续监管通报及涉事产品信息'}</dd></div>
+            <div><dt>关注事项</dt><dd>{warningDetail.payload.advice || (detailIsAdvisory ? '建议结合对应国标控制指标提前开展原料预防排查，并关注后续官方通报' : '关注后续监管通报及涉事产品信息')}</dd></div>
           </dl>
           <h3>原文证据摘录</h3>
           <div className="excerpt">{warningDetail.payload.evidence}</div>
@@ -1636,17 +1788,23 @@ function App({user}: {user: User}) {
           )}
         </div>
         <div className="resource-panel-footer">
-          <span>一键带入事件背景查核标准限量与《食品安全法》处置依据</span>
+          <span>
+            {detailIsAdvisory
+              ? '尚未实锤 · 带入线索分析原料风险、对应国标与预防排查建议'
+              : '一键带入事件背景查核标准限量与《食品安全法》处置依据'}
+          </span>
           <div className="actions">
             <button type="button" onClick={() => setWarningDetail(undefined)}>关闭</button>
             <button
               type="button"
-              className="primary"
+              className={'primary' + (detailIsAdvisory ? ' advisory-ask-primary' : '')}
               disabled={busy}
               onClick={() =>
                 askFromWarningAlert({
                   id: warningDetail.id,
                   title: warningDetail.title,
+                  alertTier: detailTier,
+                  advisoryReason: detailAdvisoryReason,
                   food: warningDetail.payload.food,
                   region: warningDetail.payload.region,
                   company: warningDetail.payload.company,
@@ -1660,12 +1818,13 @@ function App({user}: {user: User}) {
                 })
               }
             >
-              围绕此事件向问答系统提问
+              {detailIsAdvisory ? '围绕此线索向问答系统提问' : '围绕此事件向问答系统提问'}
             </button>
           </div>
         </div>
       </section>
-    </ResourceModal>}
+    </ResourceModal>
+    })()}
     {historyOpen && <ResourceModal label="搜索会话历史" onClose={() => setHistoryOpen(false)}><ChatHistory onClose={() => setHistoryOpen(false)} onOpen={id => {setHistoryOpen(false); void openChat(id)}}/></ResourceModal>}
     {recoveryOpen && <ResourceModal label="账号恢复码" onClose={()=>setRecoveryOpen(false)}><RecoveryForm close={()=>setRecoveryOpen(false)}/></ResourceModal>}
     {passwordOpen && <ResourceModal label="修改密码" onClose={() => setPasswordOpen(false)}><PasswordForm /></ResourceModal>}

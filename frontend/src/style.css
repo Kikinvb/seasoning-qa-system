@@ -436,3 +436,36 @@ button.health-pill.grade-c.actionable:hover {background:#ffe3da}
 .web-source-link-hint {font-size:.74rem;font-weight:600;color:#9b590c;white-space:nowrap}
 .web-fallback-foot {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:.55rem .95rem;background:#fbf1dc;border-top:1px solid #eed7aa;font-size:.74rem;color:#7e5a2b}
 @media(max-width:760px) {.web-fallback-sources a {grid-template-columns:1fr}.web-source-link-hint {justify-self:start}}
+
+/* V2 预警红/黄两档分级滚动栏与详情弹窗样式 */
+.mini-warning-tier-stat {font-size:.73rem;font-weight:650;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.mini-warning-tier-stat.formal {background:#fdeceb;color:#b42318;border:1px solid #f5c2be}
+.mini-warning-tier-stat.advisory {background:#fff6dc;color:#9a5b08;border:1px solid #f0cf80}
+.mini-warning-tier-tabs {display:inline-flex;align-items:center;gap:3px;padding:2px;border-radius:8px;background:#edf4ef;border:1px solid #d5e4db}
+.mini-warning-tier-tabs button {padding:2px 8px;font-size:.74rem;border-radius:6px;border:0;background:transparent;color:#4a6658;font-weight:500}
+.mini-warning-tier-tabs button.active {background:#fff;color:#1d573f;font-weight:650;box-shadow:0 1px 3px #163e3314}
+.mini-warning-tier-tabs button.formal.active {background:#fdf0ef;color:#b42318}
+.mini-warning-tier-tabs button.advisory.active {background:#fff8e6;color:#9a5b08}
+.mini-warning-badges {display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
+.mini-warning-tier-badge {font-size:.7rem;font-weight:650;padding:2px 6px;border-radius:5px;white-space:nowrap}
+.mini-warning-tier-badge.formal {background:#fdeceb;color:#b42318;border:1px solid #f5c2be}
+.mini-warning-tier-badge.advisory {background:#fff6dc;color:#9a5b08;border:1px solid #f0cf80}
+.mini-warning-unverified {font-size:.69rem;padding:1px 5px;border-radius:4px;background:#fef9ec;color:#7a5414;border:1px dashed #e1ba66;white-space:nowrap}
+.mini-warning-card.is-formal {border-top:2px solid #d1433b}
+.mini-warning-card.is-formal.is-unread::before {background:#c8322b}
+.mini-warning-card.is-advisory {background:linear-gradient(180deg,#fffdf5 0%,#fff 48%);border-color:#ebd7a4;border-top:2px solid #d98b16}
+.mini-warning-card.is-advisory:hover {border-color:#d9a644;box-shadow:0 4px 14px #9a5b0816}
+.mini-warning-card.is-advisory.is-unread::before {background:#d98b16}
+.mini-warning-ask-btn.advisory {background:#b86c08;border-color:#b86c08}
+.mini-warning-ask-btn.advisory:hover:not(:disabled) {background:#995805}
+.warning-tier-badge {font-weight:650 !important;padding:2px 9px !important;border-radius:999px !important}
+.warning-tier-badge.formal {background:#fdeceb !important;color:#b42318 !important;border:1px solid #f5c2be !important}
+.warning-tier-badge.advisory {background:#fff6dc !important;color:#9a5b08 !important;border:1px solid #f0cf80 !important}
+.warning-tier-unverified {background:#fef9ec !important;color:#7a5414 !important;border:1px dashed #e1ba66 !important;border-radius:999px !important}
+.warning-advisory-banner {margin:0 0 14px;padding:11px 14px;border-radius:8px;border:1px solid #f0d494;border-left:4px solid #d98b16;background:#fff9e8;color:#5c3d0d}
+.warning-advisory-banner strong {display:block;font-size:.86rem;color:#935607;margin-bottom:4px}
+.warning-advisory-banner p {margin:0;font-size:.85rem;line-height:1.65}
+.advisory-ask-primary {background:#b86c08 !important;border-color:#b86c08 !important}
+.advisory-ask-primary:hover:not(:disabled) {background:#995805 !important}
+.warning-detail-modal .resource-panel-footer {flex-wrap:nowrap;gap:12px}
+.warning-detail-modal .resource-panel-footer .actions {flex:none;flex-wrap:nowrap;white-space:nowrap}
