@@ -130,6 +130,9 @@ CREATE TABLE IF NOT EXISTS qa_model_prompt (
 ALTER TABLE chat_session ADD COLUMN IF NOT EXISTS updated_at timestamptz;
 UPDATE chat_session SET updated_at=created_at WHERE updated_at IS NULL;
 ALTER TABLE chat_session ALTER COLUMN updated_at SET DEFAULT now();
+ALTER TABLE chat_session ADD COLUMN IF NOT EXISTS context_state jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS fallback_eligible boolean NOT NULL DEFAULT false;
+ALTER TABLE chat_message ADD COLUMN IF NOT EXISTS web_fallback jsonb;
 
 CREATE TABLE IF NOT EXISTS kb_gap_log (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

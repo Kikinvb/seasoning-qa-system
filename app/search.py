@@ -1,7 +1,9 @@
+import json
 import logging
 import os
 import re
 from itertools import zip_longest
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -32,6 +34,23 @@ HIERARCHICAL_OVERVIEW_QUESTION = re.compile(
     r"效力层级|按.{0,6}层级|分层.{0,6}(?:梳理|说明|列出|组织)|法规.{0,6}标准.{0,6}体系|"
     r"(?:有哪些|哪些|涉及哪些).{0,20}(?:法律法规|法律|法规).{0,16}(?:规章|标准)"
 )
+NATURAL_HIERARCHICAL_QUESTION = re.compile(
+    r"(?:生产|经营|做|办|开|加工|制造|监管|合规).{0,10}(?:要|需|需要|应当|必须|应该)?(?:遵守|满足|符合|执行|遵循|注意).{0,8}(?:哪些|什么).{0,10}(?:规定|要求|法规|标准|制度|规范|条例)|"
+    r"(?:管|管理|监管|规范).{0,10}(?:要求|规定|法规|制度|规范).{0,4}(?:有哪些|有什么|是什么)|"
+    r"(?:哪些|什么).{0,6}(?:规定|要求|规范|法规).{0,6}(?:管|约束|适用于).{0,10}(?:生产|经营|酱油|食醋|食盐|调味品|调味料)"
+)
+CATALOG_INVENTORY_QUESTION = re.compile(
+    r"(?:我国|国内|中国|目前|现在|当前|系统|知识库|库里|库内|本库|已收录|已有).{0,12}"
+    r"(?:食品|食品安全|调味品|调味料|酱油|食醋|食盐|食用盐|蚝油|料酒|味精|鸡精|豆瓣酱|香辛料)?(?:的)?"
+    r"(?:国家|行业|地方|企业|强制性|推荐性)?(?:标准|国标|行标|地标|企标|法规|法律法规|规章|资料|文档)(?:都|主要|总共|一共)?(?:有哪些|有什么|清单|列表|目录|全览|盘点|汇总|一共多少|有多少)|"
+    r"(?:目前|现在|当前|系统|知识库|库里|库内|本库).{0,8}(?:收录|入库|已有|存有|包含|有哪些).{0,14}"
+    r"(?:标准|国家标准|国标|行业标准|地方标准|企业标准|法规|规章|资料|文档)|"
+    r"^(?:我国|中国|国内)?(?:的)?(?:食品|食品安全|调味品|酱油|食醋|食盐|食用盐)?(?:的)?(?:国家|行业|地方|企业)?标准(?:都)?有哪些[？?]?$|"
+    r"(?:列出|列举|盘点|汇总|查看).{0,12}(?:全部|所有|库内|库里|现行|已收录).{0,10}(?:标准|法规|规章|文档|资料)"
+)
+CATALOG_EXCLUDE_SIGNALS = re.compile(
+    r"指标|限量|合格|达标|超标|处罚|罚款|没收|检验方法|怎么规定|如何规定|遵守|效力层级|按.{0,4}层级|分层|技术要求|生产经营|实测"
+)
 PENALTY_QUESTION = re.compile(
     r"处罚|怎么罚|如何罚|罚款|没收|吊销.{0,6}许可证|法律责任|违法.{0,10}(?:责任|后果|处理|处罚)|行政处罚|追责|赔偿"
 )
@@ -54,12 +73,104 @@ PRODUCT_TOPIC = re.compile(
     r"腐乳|鱼露|虾油|花椒|八角|胡椒|孜然|桂皮|复合调味料|复合调味酱|调味料|调味粉|调味酱|调味油"
 )
 METRIC_TOPIC = re.compile(
-    r"氨基酸态氮|可溶性无盐固形物|全氮|铵盐|总酸|不挥发酸|游离矿酸|氯化钾|氯化钠|碘|"
+    r"氨基酸态氮|可溶性无盐固形物|全氮|铵盐|总酸|不挥发酸|游离矿酸|冰乙酸|氯化钾|氯化钠|碘|"
     r"水分|总灰分|酸不溶性灰分|净含量|感官|菌落总数|大肠菌群|沙门氏菌|金黄色葡萄球菌|副溶血性弧菌|致病菌|"
     r"苯并\s*[\[［]a[\]］]\s*芘|苯并芘|黄曲霉毒素|脱氧雪腐镰刀菌烯醇|T-2毒素|铅|总砷|无机砷|镉|总汞|"
-    r"谷氨酸钠|呈味核苷酸二钠|三氯丙醇|乙二胺四乙酸铁钠|食品添加剂|防腐剂|苯甲酸|山梨酸|甜味剂",
+    r"谷氨酸钠|呈味核苷酸二钠|3-氯-1,2-丙二醇|三氯丙醇|乙二胺四乙酸铁钠|食品添加剂|防腐剂|"
+    r"苯甲酸及其钠盐|苯甲酸钠|苯甲酸|山梨酸及其钾盐|山梨酸钾|山梨酸|脱氢乙酸钠|脱氢乙酸|"
+    r"甜味剂|三氯蔗糖|安赛蜜|糖精钠|甜蜜素|阿斯巴甜|焦糖色|柠檬黄|日落黄|二氧化硫|"
+    r"特丁基对苯二酚|TBHQ|黄原胶|农药残留|兽药残留|邻苯二甲酸酯|过氧化值|酸价",
     re.I,
 )
+COLLOQUIAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "防腐剂": ("苯甲酸及其钠盐", "山梨酸及其钾盐", "脱氢乙酸", "食品添加剂"),
+    "提鲜剂": ("谷氨酸钠", "呈味核苷酸二钠", "氨基酸态氮", "增味剂"),
+    "增鲜剂": ("谷氨酸钠", "呈味核苷酸二钠", "氨基酸态氮", "增味剂"),
+    "鲜味剂": ("谷氨酸钠", "呈味核苷酸二钠", "氨基酸态氮", "增味剂"),
+    "甜味剂": ("三氯蔗糖", "安赛蜜", "糖精钠", "甜蜜素"),
+    "代糖": ("三氯蔗糖", "安赛蜜", "糖精钠", "甜味剂"),
+    "重金属": ("铅", "总砷", "无机砷", "镉", "总汞"),
+    "霉菌毒素": ("黄曲霉毒素", "脱氧雪腐镰刀菌烯醇", "T-2毒素", "真菌毒素"),
+    "真菌毒素": ("黄曲霉毒素", "脱氧雪腐镰刀菌烯醇", "T-2毒素"),
+    "微生物": ("菌落总数", "大肠菌群", "沙门氏菌", "致病菌"),
+    "细菌": ("菌落总数", "大肠菌群", "沙门氏菌", "致病菌"),
+    "致病菌": ("沙门氏菌", "金黄色葡萄球菌", "副溶血性弧菌"),
+    "勾兑醋": ("冰乙酸", "游离矿酸", "配制食醋", "食醋"),
+    "色素": ("焦糖色", "柠檬黄", "日落黄", "着色剂"),
+    "着色剂": ("焦糖色", "柠檬黄", "日落黄"),
+    "漂白剂": ("二氧化硫", "亚硫酸盐", "焦亚硫酸钠"),
+    "抗氧化剂": ("特丁基对苯二酚", "TBHQ", "丁基羟基茴香醚"),
+    "增稠剂": ("黄原胶", "羧甲基纤维素钠", "瓜尔胶"),
+    "农残": ("农药残留", "最大残留限量"),
+    "兽残": ("兽药残留", "最大残留限量"),
+    "塑化剂": ("邻苯二甲酸酯", "DEHP", "DBP"),
+    "氯丙醇": ("3-氯-1,2-丙二醇", "三氯丙醇", "3-MCPD"),
+    "鲜度": ("氨基酸态氮", "全氮", "谷氨酸钠"),
+    "鲜味": ("氨基酸态氮", "谷氨酸钠", "呈味核苷酸二钠"),
+    "酸度": ("总酸", "不挥发酸", "游离矿酸"),
+    "盐分": ("氯化钠", "钠", "食盐"),
+    "咸度": ("氯化钠", "钠", "食盐"),
+    "固形物": ("可溶性无盐固形物", "总固形物"),
+    "酸败": ("过氧化值", "酸价"),
+    "哈喇味": ("过氧化值", "酸价"),
+    "标签": ("预包装食品标签", "配料表", "营养标签", "GB 7718"),
+    "配料表": ("预包装食品标签", "复合配料", "食品添加剂", "GB 7718"),
+    "保质期": ("保质期", "生产日期", "贮存条件"),
+    "过期": ("超过保质期", "保质期", "生产日期"),
+    "召回": ("食品召回", "不安全食品", "停止经营"),
+    "下架": ("食品召回", "停止经营", "不安全食品"),
+    "罚款": ("没收违法所得", "罚款", "货值金额", "法律责任"),
+    "处罚": ("没收违法所得", "罚款", "货值金额", "法律责任"),
+}
+FOOD_FAMILY_MAP = {
+    "熏醋": "食醋", "陈醋": "食醋", "甜醋": "食醋", "香醋": "食醋", "米醋": "食醋", "白醋": "食醋", "食醋": "食醋",
+    "低钠盐": "食盐", "茶卡盐": "食盐", "加碘盐": "食盐", "食用盐": "食盐", "食盐": "食盐",
+    "鸡精": "鸡精调味料", "鸡粉": "鸡精调味料", "鸡汁": "鸡精调味料",
+}
+INDEPENDENT_TOPIC_RE = re.compile(
+    r"预包装食品标签|食品标签|营养标签|配料表|标签通则|GB\s*7718|GB\s*28050|"
+    r"抽样检验管理办法|食品召回管理办法|委托生产|生产许可",
+    re.I,
+)
+JUMP_FOLLOW_UP_RE = re.compile(
+    r"(?:那|那么|如果|要是|假如|换成|改为)?.*?"
+    r"(?:出口|进口|欧盟|美国|日本|韩国|港澳|海外|国外|境外|线上|网售|电商|散装|餐饮|儿童|有机|零添加|"
+    r"特级|一级|二级|三级|低盐固态|高盐稀态|当时|那批|这批|该批|上述|刚才)"
+    r".{0,16}(?:呢|吗|么|怎么|如何|要求|标准|限量|规定|合格|达标|行吗|可以吗|怎么办|咋办|适用)[？?]?$"
+)
+EXPORT_JUMP_RE = re.compile(r"出口|欧盟|美国|日本|韩国|港澳|海外|国外|境外|进口国")
+PROCESS_GRADE_RE = re.compile(
+    r"高盐稀态发酵酱油|高盐稀态|低盐固态发酵酱油|低盐固态|固稀发酵|固态发酵|液态发酵|"
+    r"酿造酱油|酿造食醋|配制酱油|配制食醋|特级|一级|二级|三级"
+)
+PRODUCT_DATE_BEFORE_RE = re.compile(
+    r"(?:(?<!截至)(?<!截止)(?<!查阅日期))"
+    r"((?:19|20)\d{2})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?\s*"
+    r"(?:生产|出厂|制造|灌装|抽检|检验|采样|购进|批次)"
+)
+PRODUCT_DATE_AFTER_RE = re.compile(
+    r"(?:生产日期|出厂日期|抽检日期|检验日期|批次日期|生产于|出厂于|生产时间)[：:\s为是]*"
+    r"((?:19|20)\d{2})\s*[-/年.]\s*(\d{1,2})\s*[-/月.]\s*(\d{1,2})\s*日?"
+)
+GOODS_VALUE_RE = re.compile(
+    r"(?:货值金额|货值|涉案金额|案值|销售额)[：:\s为是约达]*(\d+(?:\.\d+)?\s*(?:万?元|块))"
+)
+METRIC_MEASUREMENT_RE = re.compile(
+    r"(氨基酸态氮|可溶性无盐固形物|全氮|铵盐|总酸|不挥发酸|游离矿酸|氯化钾|氯化钠|碘|"
+    r"水分|总灰分|菌落总数|大肠菌群|沙门氏菌|铅|总砷|无机砷|镉|总汞|苯甲酸(?:及其钠盐)?|山梨酸(?:及其钾盐)?|"
+    r"脱氢乙酸|谷氨酸钠|呈味核苷酸二钠|三氯丙醇|黄曲霉毒素|苯并\s*[\[［]a[\]］]\s*芘|苯并芘)"
+    r"[^\n，。；！？]{0,12}?"
+    r"(\d+(?:\.\d+)?\s*(?:g/100\s*mL|g/100\s*g|mg/kg|μg/kg|ug/kg|g/kg|CFU/mL|CFU/g|%|克/100毫升|克/100克|毫克/千克|微克/千克)?)",
+    re.I,
+)
+PLANNER_LLM_TIMEOUT_SECONDS = 3.0
+PLANNER_VALID_INTENTS = frozenset({
+    "follow_up",
+    "topic_switch",
+    "hierarchical_overview",
+    "catalog_inventory",
+    "standard_lookup",
+})
 UNIT_PATTERN = re.compile(
     r"\d+(?:\.\d+)?\s*(?:g/100\s*mL|g/100\s*g|mg/kg|μg/kg|ug/kg|g/kg|CFU/mL|CFU/g|%|克/100毫升|克/100克|毫克/千克|微克/千克)",
     re.I,
@@ -251,24 +362,484 @@ def operational_context(question, previous_question=""):
     return subjects, topics
 
 
-def extract_session_context(question, prior):
+def expand_colloquial_terms(question: str) -> tuple[list[str], dict[str, list[str]]]:
+    text = (question or "").strip()
+    if not text:
+        return [], {}
+    matched: dict[str, list[str]] = {}
+    expansions: list[str] = []
+    for colloquial, formal_terms in COLLOQUIAL_SYNONYMS.items():
+        if colloquial in text:
+            picked = list(formal_terms[:4])
+            matched[colloquial] = picked
+            for term in picked:
+                if term not in expansions and term != colloquial:
+                    expansions.append(term)
+    return expansions[:12], matched
+
+
+def food_family_key(food: str) -> str:
+    cleaned = (food or "").strip()
+    return FOOD_FAMILY_MAP.get(cleaned, cleaned)
+
+
+def _extract_product_date(text: str) -> str | None:
+    from datetime import date as _date
+
+    for pattern in (PRODUCT_DATE_AFTER_RE, PRODUCT_DATE_BEFORE_RE):
+        match = pattern.search(text or "")
+        if not match:
+            continue
+        year, month, day = (int(part) for part in match.groups())
+        try:
+            return _date(year, month, day).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_measurements(text: str) -> list[str]:
+    cleaned = STANDARD.sub(" ", text or "")
+    found = []
+    for metric, value in METRIC_MEASUREMENT_RE.findall(cleaned):
+        cleaned_val = re.sub(r"\s+", " ", value.strip())
+        if not cleaned_val:
+            continue
+        item = f"{metric.strip()} {cleaned_val}".strip()
+        if item not in found:
+            found.append(item)
+    if re.search(r"菌落总数.{0,12}(?:超标|超过|不合格)", cleaned) and not any("菌落总数" in x for x in found):
+        found.append("菌落总数超标")
+    if re.search(r"大肠菌群.{0,12}(?:超标|超过|不合格)", cleaned) and not any("大肠菌群" in x for x in found):
+        found.append("大肠菌群超标")
+    return found[:6]
+
+
+def _extract_verdict(question: str, answer: str) -> str | None:
+    if NONCOMPLIANCE_SIGNAL.search(question or ""):
+        return "不合格（不符合食品安全国家标准）"
+    ans = (answer or "").strip()
+    if not ans:
+        return None
+    # Check conclusion sentences without mistaking conditional "若/如果...则不合格" sentences
+    for sentence in re.split(r"[。！？\n]", ans):
+        s = sentence.strip()
+        if not s or re.search(r"^(?:如果|若|假如|假设|当)", s):
+            continue
+        if re.search(r"(?:该批|这批|此批|本批|涉事|该产品|该酱油|该食醋).{0,16}(?:判定为?|属于|为)?(?:不合格|不符合食品安全国家标准|超标)", s):
+            return "不合格（不符合食品安全国家标准）"
+        if re.search(r"(?:判定为?|结论为?)[：:\s]*(?:不合格|不符合食品安全国家标准)", s):
+            return "不合格（不符合食品安全国家标准）"
+        if re.search(r"(?:尚不能|无法直接|暂无法).{0,8}(?:判定|确定).{0,6}(?:合格|达标)", s):
+            return "待补充工艺或质量等级后判定"
+        if re.search(r"(?:该批|这批|此批|本批).{0,14}(?:判定为?|属于|为)(?:合格|达标)(?:[，。；！]|$)", s):
+            return "合格（符合对应标准要求）"
+    return None
+
+
+def update_context_state(
+    prev_state: dict | None,
+    question: str,
+    answer: str = "",
+    citations: list[dict] | None = None,
+    *,
+    plan: dict | None = None,
+    topic_anchor_message_id: int | None = None,
+) -> dict:
+    """Update persistent session context_state card across multi-turn conversations."""
+    reset = bool(plan and plan.get("reset_context"))
+    state = {} if reset else dict(prev_state or {})
+    q = (question or "").strip()
+
+    # 1) Food subject(s)
+    direct_foods = list(dict.fromkeys(PRODUCT_TOPIC.findall(q)))
+    if direct_foods:
+        state["food"] = direct_foods[:3]
+    elif reset:
+        state.pop("food", None)
+    elif plan and plan.get("active_food") and not state.get("food"):
+        state["food"] = list(dict.fromkeys(plan["active_food"]))[:3]
+
+    # 2) Process & quality grade (e.g. 高盐稀态, 二级)
+    found_pg = list(dict.fromkeys(PROCESS_GRADE_RE.findall(q)))
+    if found_pg:
+        existing_pg = list(state.get("process_grade") or [])
+        grade_set = {"特级", "一级", "二级", "三级"}
+        craft_set = {
+            "高盐稀态发酵酱油", "高盐稀态", "低盐固态发酵酱油", "低盐固态",
+            "固稀发酵", "固态发酵", "液态发酵", "酿造酱油", "酿造食醋", "配制酱油", "配制食醋",
+        }
+        new_grades = [x for x in found_pg if x in grade_set]
+        new_crafts = [x for x in found_pg if x in craft_set]
+        if new_grades:
+            existing_pg = [x for x in existing_pg if x not in grade_set]
+        if new_crafts:
+            existing_pg = [x for x in existing_pg if x not in craft_set]
+        for item in found_pg:
+            if item not in existing_pg:
+                existing_pg.append(item)
+        state["process_grade"] = existing_pg[-6:]
+
+    # 3) Product / sampling date mentioned by user (independent from query as_of date)
+    pdate = _extract_product_date(q)
+    if pdate:
+        state["product_date"] = pdate
+
+    # 4) Measurements
+    new_measurements = _extract_measurements(q)
+    if new_measurements:
+        existing_meas = list(state.get("measurements") or [])
+        for m in new_measurements:
+            if m not in existing_meas:
+                existing_meas.append(m)
+        state["measurements"] = existing_meas[-8:]
+
+    # 5) Goods value
+    gv_match = GOODS_VALUE_RE.search(q)
+    if gv_match:
+        state["goods_value"] = re.sub(r"\s+", "", gv_match.group(1))
+
+    # 6) Verdict
+    verdict = _extract_verdict(q, answer)
+    if verdict:
+        state["verdict"] = verdict
+
+    # 7) Core standards referenced in question or citations
+    existing_stds = list(state.get("standards") or [])
+    new_stds = []
+    for m in STANDARD.finditer(q):
+        val = re.sub(r"\s+", " ", m.group().strip())
+        if val not in new_stds:
+            new_stds.append(val)
+    for cite in (citations or []):
+        std_no = (cite.get("standard_no") or "").strip() if isinstance(cite, dict) else ""
+        if std_no and cite.get("authority_level") != "文献资料" and std_no not in new_stds:
+            new_stds.append(std_no)
+    for s in new_stds:
+        if s not in existing_stds:
+            existing_stds.append(s)
+    if existing_stds:
+        state["standards"] = existing_stds[-6:]
+
+    # 8) Topic domain & anchor
+    if state.get("food"):
+        state["topic_domain"] = state["food"][0]
+    elif (topic_m := INDEPENDENT_TOPIC_RE.search(q)):
+        state["topic_domain"] = topic_m.group().strip()
+    elif reset:
+        state.pop("topic_domain", None)
+
+    if topic_anchor_message_id is not None and (reset or not state.get("topic_anchor_message_id")):
+        state["topic_anchor_message_id"] = int(topic_anchor_message_id)
+
+    state["turn_count"] = 1 if reset else int(state.get("turn_count") or 0) + 1
+    return state
+
+
+def _prev_foods_from_state_or_history(history: list[dict], context_state: dict | None) -> list[str]:
+    if isinstance(context_state, dict):
+        ctx_foods = context_state.get("food")
+        if isinstance(ctx_foods, list) and ctx_foods:
+            return [str(x).strip() for x in ctx_foods if str(x).strip()]
+        if isinstance(ctx_foods, str) and ctx_foods.strip():
+            return [ctx_foods.strip()]
+    for msg in reversed(history):
+        if msg["role"] == "user":
+            found = operational_subjects(msg["content"])
+            if found:
+                return found
+    for msg in reversed(history):
+        if msg["role"] == "assistant":
+            found = list(dict.fromkeys(PRODUCT_TOPIC.findall(msg["content"])))
+            if found:
+                return found[:2]
+    return []
+
+
+def _prev_standards_from_state_or_history(history: list[dict], context_state: dict | None) -> list[str]:
+    stds = []
+    if isinstance(context_state, dict):
+        for s in (context_state.get("standards") or []):
+            k = standard_key(str(s))
+            if k and k not in stds:
+                stds.append(k)
+    for msg in reversed(history):
+        for s in standard_references(msg["content"]):
+            if s not in stds:
+                stds.append(s)
+    return stds[:6]
+
+
+def _call_lightweight_planner_llm(
+    question: str,
+    history: list[dict],
+    context_state: dict | None,
+    model_cfg: tuple,
+    rule_plan: dict,
+) -> tuple[dict | None, str | None]:
+    """Optional low-latency LLM query rewriter with strict 3-second timeout and instant fallback."""
+    key, base_url, model = model_cfg
+    if not key or not base_url or not model:
+        return None, "model_unconfigured"
+    recent_turns = [
+        {"role": m["role"], "content": m["content"][:180]}
+        for m in history[-4:]
+    ]
+    system_prompt = (
+        "你是调味品食品安全检索规划器。仅输出一行合法 JSON，不要额外解释。"
+        "字段：intent（只能取 follow_up / topic_switch / hierarchical_overview / catalog_inventory / standard_lookup 之一），"
+        "rewritten_query（补全省略主语后的简短中文检索词，不超过48字），"
+        "topic_switched（布尔值，明确切换至新食品或无关新主题时为 true）。"
+    )
+    user_payload = json.dumps(
+        {
+            "question": question,
+            "context_state": context_state or {},
+            "recent_turns": recent_turns,
+            "rule_hint": {
+                "intent": rule_plan["intent"],
+                "rewritten_query": rule_plan["rewritten_query"],
+            },
+        },
+        ensure_ascii=False,
+    )
+    payload: dict = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_payload},
+        ],
+        "max_tokens": 160,
+    }
+    try:
+        host = (urlsplit(base_url).hostname or "").lower()
+        if host == "api.deepseek.com":
+            payload["thinking"] = {"type": "disabled"}
+    except ValueError:
+        pass
+    try:
+        with httpx.Client(timeout=PLANNER_LLM_TIMEOUT_SECONDS) as client:
+            resp = client.post(
+                base_url.rstrip("/") + "/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            raw_content = (resp.json().get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+        if not raw_content:
+            return None, "empty_response"
+        m = re.search(r"\{.*\}", raw_content, re.S)
+        parsed = json.loads(m.group(0) if m else raw_content)
+        if not isinstance(parsed, dict):
+            return None, "invalid_json"
+        intent = str(parsed.get("intent") or "").strip()
+        if intent not in PLANNER_VALID_INTENTS:
+            return None, "invalid_intent"
+        rewritten = str(parsed.get("rewritten_query") or "").strip()[:120] or rule_plan["rewritten_query"]
+        switched = bool(parsed.get("topic_switched")) or (intent == "topic_switch")
+        return {
+            "intent": intent,
+            "rewritten_query": rewritten,
+            "topic_switched": switched,
+        }, None
+    except httpx.TimeoutException:
+        return None, "timeout"
+    except Exception as exc:
+        log.warning("Lightweight query planner LLM fallback triggered: %s", type(exc).__name__)
+        return None, type(exc).__name__
+
+
+def plan_query(question: str, history=None, context_state: dict | None = None, model_cfg=None) -> dict:
+    """Unified pre-retrieval intent classifier and query rewriter (rule-first, <=3s LLM assist on ambiguity)."""
+    q = (question or "").strip()
+    norm_history = normalize_history(history)
+    ctx_state = context_state if isinstance(context_state, dict) else {}
+    has_prior = bool(norm_history or ctx_state.get("food") or ctx_state.get("standards") or ctx_state.get("topic_domain"))
+
+    direct_foods = list(dict.fromkeys(PRODUCT_TOPIC.findall(q)))
+    direct_regions = PROVINCE.findall(q) if re.search(r"当地|地方|监管|通知", q) else []
+    direct_subjects = direct_regions or direct_foods
+    direct_standards = standard_references(q)
+    direct_metrics = list(dict.fromkeys(METRIC_TOPIC.findall(q)))
+    colloquial_exp, colloquial_matches = expand_colloquial_terms(q)
+
+    prev_foods = _prev_foods_from_state_or_history(norm_history, ctx_state) if has_prior else []
+    prev_standards = _prev_standards_from_state_or_history(norm_history, ctx_state) if has_prior else []
+    prev_domain = str(ctx_state.get("topic_domain") or "").strip()
+
+    has_referential_pronoun = bool(re.search(
+        r"这批|该批|那批|上述|刚才|前[面文]|上一[轮问]|这款|该款|这个产品|该产品|它|同批|按当时|最开始|前面说",
+        q,
+    ))
+
+    # 1) Detect topic_switch (strictly prevent cross-topic bleed in the same chat session)
+    topic_switched = False
+    if has_prior:
+        if direct_foods and prev_foods:
+            cur_families = {food_family_key(f) for f in direct_foods}
+            prev_families = {food_family_key(f) for f in prev_foods}
+            if cur_families.isdisjoint(prev_families):
+                topic_switched = True
+        elif not direct_foods and not has_referential_pronoun:
+            indep_m = INDEPENDENT_TOPIC_RE.search(q)
+            if indep_m:
+                cur_indep = indep_m.group().strip()
+                prev_is_same_indep = bool(prev_domain and (cur_indep in prev_domain or prev_domain in cur_indep))
+                if not prev_is_same_indep and not is_penalty_question(q):
+                    topic_switched = True
+            elif direct_standards and prev_standards and set(direct_standards).isdisjoint(set(prev_standards)):
+                if not FOLLOW_UP.search(q) and not is_penalty_question(q):
+                    topic_switched = True
+
+    # 2) Determine primary intent among the 5 core intents
+    catalog_scope = None
+    confidence = 0.90
+    if is_catalog_inventory_question(q):
+        intent = "catalog_inventory"
+        catalog_scope = catalog_inventory_scope(q)
+        confidence = 0.95
+    elif is_hierarchical_overview_question(q):
+        intent = "hierarchical_overview"
+        confidence = 0.93
+    elif topic_switched:
+        intent = "topic_switch"
+        confidence = 0.94
+    elif has_prior and (
+        FOLLOW_UP.search(q)
+        or CONTINUATION_INTENT.search(q)
+        or JUMP_FOLLOW_UP_RE.search(q)
+        or is_penalty_question(q)
+        or (not direct_subjects and not direct_standards and len(q) <= 28)
+        or (
+            direct_foods and prev_foods
+            and not {food_family_key(f) for f in direct_foods}.isdisjoint({food_family_key(f) for f in prev_foods})
+        )
+    ):
+        intent = "follow_up"
+        # Short vague follow-ups without explicit markers get slightly lower confidence so optional LLM can refine
+        explicit_signal = bool(
+            FOLLOW_UP.search(q) or CONTINUATION_INTENT.search(q) or JUMP_FOLLOW_UP_RE.search(q)
+            or direct_foods or direct_metrics or direct_standards or is_penalty_question(q)
+        )
+        confidence = 0.92 if explicit_signal else 0.65
+    else:
+        intent = "standard_lookup"
+        confidence = 0.90 if (direct_subjects or direct_standards or direct_metrics or colloquial_exp) else (0.68 if has_prior and len(q) <= 24 else 0.85)
+
+    reset_context = bool(topic_switched)
+    inherited_food: list[str] = []
+    active_food: list[str] = list(direct_subjects)
+
+    if intent == "follow_up" and not topic_switched:
+        if not active_food and prev_foods:
+            inherited_food = prev_foods[:2]
+            active_food = list(inherited_food)
+    elif topic_switched:
+        inherited_food = []
+        active_food = list(direct_subjects)
+
+    # 3) Build rewritten_query (subject completion for jump follow-ups + colloquial expansions + card slots)
+    rewritten_parts: list[str] = []
+    if intent == "follow_up" and inherited_food:
+        core = re.sub(r"^(?:那|那么|如果|要是|假如)[，、\s]*", "", q).strip()
+        core = re.sub(r"(?:的)?[呢吗么？?]+$", "", core).strip() or q
+        rewritten_parts.append(" ".join(inherited_food))
+        rewritten_parts.append(core)
+        if EXPORT_JUMP_RE.search(q):
+            rewritten_parts.append("出口食品 进口国 标准 限量 合同要求")
+        else:
+            rewritten_parts.append("标准 要求")
+        if ctx_state.get("process_grade") and (
+            INDICATOR_CHECK_QUESTION.search(q) or re.search(r"工艺|等级|当时|最低|限值|标准|合格|达标", q)
+        ):
+            rewritten_parts.append(" ".join(ctx_state["process_grade"][:3]))
+    else:
+        rewritten_parts.append(q)
+
+    if colloquial_exp:
+        rewritten_parts.append(" ".join(colloquial_exp[:8]))
+
+    rewritten_query = re.sub(r"\s+", " ", " ".join(part for part in rewritten_parts if part)).strip()
+
+    rule_plan = {
+        "intent": intent,
+        "rewritten_query": rewritten_query,
+        "colloquial_expansions": colloquial_exp,
+        "colloquial_matches": colloquial_matches,
+        "active_food": active_food,
+        "inherited_food": inherited_food,
+        "topic_switched": topic_switched,
+        "reset_context": reset_context,
+        "catalog_scope": catalog_scope,
+        "used_llm": False,
+        "llm_fallback_reason": None,
+        "confidence": confidence,
+    }
+
+    # 4) Optional lightweight LLM assist ONLY when rule confidence is low (< 0.75) and model_cfg is supplied
+    if confidence < 0.75 and model_cfg and has_prior:
+        llm_override, fallback_reason = _call_lightweight_planner_llm(
+            q, norm_history, ctx_state, model_cfg, rule_plan
+        )
+        if llm_override:
+            rule_plan["used_llm"] = True
+            rule_plan["intent"] = llm_override["intent"]
+            rule_plan["rewritten_query"] = llm_override["rewritten_query"]
+            if llm_override["topic_switched"]:
+                rule_plan["topic_switched"] = True
+                rule_plan["reset_context"] = True
+                rule_plan["inherited_food"] = []
+                rule_plan["active_food"] = list(direct_subjects)
+            if rule_plan["intent"] == "catalog_inventory" and not rule_plan["catalog_scope"]:
+                rule_plan["catalog_scope"] = catalog_inventory_scope(q)
+        else:
+            rule_plan["llm_fallback_reason"] = fallback_reason
+
+    return rule_plan
+
+
+def extract_session_context(question, prior, context_state=None, plan=None):
     history = normalize_history(prior)
+    ctx_state = context_state if isinstance(context_state, dict) else {}
+    topic_switched = bool(plan and plan.get("topic_switched"))
     direct_subjects = operational_subjects(question)
+
+    if topic_switched:
+        return {
+            "subjects": direct_subjects,
+            "inherited_subjects": [],
+            "metrics": list(dict.fromkeys(METRIC_TOPIC.findall(question))),
+            "prior_metrics": [],
+            "prior_standards": [],
+            "prior_measurements": [],
+            "noncompliance": bool(NONCOMPLIANCE_SIGNAL.search(question)),
+            "context_card": {},
+            "topic_switched": True,
+        }
+
     inherited_subjects = []
-    if not direct_subjects and history and (FOLLOW_UP.search(question) or CONTINUATION_INTENT.search(question)):
-        for msg in reversed(history):
-            if msg["role"] == "user":
-                found = operational_subjects(msg["content"])
-                if found:
-                    inherited_subjects = found
-                    break
-        if not inherited_subjects:
-            for msg in reversed(history):
-                if msg["role"] == "assistant":
-                    found = list(dict.fromkeys(PRODUCT_TOPIC.findall(msg["content"])))
-                    if found:
-                        inherited_subjects = found[:2]
-                        break
+    if not direct_subjects:
+        if plan and plan.get("inherited_food"):
+            inherited_subjects = list(plan["inherited_food"])
+        elif (history or ctx_state.get("food")) and (
+            FOLLOW_UP.search(question) or CONTINUATION_INTENT.search(question) or JUMP_FOLLOW_UP_RE.search(question)
+        ):
+            if ctx_state.get("food"):
+                inherited_subjects = list(ctx_state["food"])[:2]
+            else:
+                for msg in reversed(history):
+                    if msg["role"] == "user":
+                        found = operational_subjects(msg["content"])
+                        if found:
+                            inherited_subjects = found
+                            break
+                if not inherited_subjects:
+                    for msg in reversed(history):
+                        if msg["role"] == "assistant":
+                            found = list(dict.fromkeys(PRODUCT_TOPIC.findall(msg["content"])))
+                            if found:
+                                inherited_subjects = found[:2]
+                                break
 
     subjects = direct_subjects or inherited_subjects
     metrics = list(dict.fromkeys(METRIC_TOPIC.findall(question)))
@@ -276,6 +847,20 @@ def extract_session_context(question, prior):
     prior_standards = []
     prior_measurements = []
     noncompliance = bool(NONCOMPLIANCE_SIGNAL.search(question))
+
+    # Hydrate persistent slots from context_state card (survives 10-20+ turns beyond LIMIT 10)
+    for m_entry in (ctx_state.get("measurements") or []):
+        for m in METRIC_TOPIC.findall(str(m_entry)):
+            if m not in metrics and m not in prior_metrics:
+                prior_metrics.append(m)
+        if str(m_entry) not in prior_measurements:
+            prior_measurements.append(str(m_entry))
+    for s in (ctx_state.get("standards") or []):
+        sk = standard_key(str(s))
+        if sk and sk not in prior_standards:
+            prior_standards.append(sk)
+    if ctx_state.get("verdict") and NONCOMPLIANCE_SIGNAL.search(str(ctx_state.get("verdict"))):
+        noncompliance = True
 
     for msg in reversed(history):
         text = msg["content"]
@@ -300,6 +885,8 @@ def extract_session_context(question, prior):
         "prior_standards": prior_standards[:4],
         "prior_measurements": prior_measurements[:5],
         "noncompliance": noncompliance,
+        "context_card": ctx_state,
+        "topic_switched": False,
     }
 
 
@@ -433,11 +1020,249 @@ def is_penalty_question(question):
     return bool(PENALTY_QUESTION.search(question))
 
 
+def is_catalog_inventory_question(question):
+    q = (question or "").strip()
+    if not q or STANDARD.search(q):
+        return False
+    if CATALOG_EXCLUDE_SIGNALS.search(q):
+        return False
+    return bool(CATALOG_INVENTORY_QUESTION.search(q))
+
+
+def catalog_inventory_scope(question: str) -> dict:
+    q = (question or "").strip()
+    wants_law = bool(re.search(r"法律法规|法律|行政法规|法规", q))
+    wants_reg = bool(re.search(r"部门规章|规章", q))
+    wants_std = bool(re.search(r"标准|国标|行标|地标|企标", q))
+    wants_all_docs = bool(re.search(r"全部资料|所有资料|哪些资料|哪些文档|全部文档", q)) and not wants_std
+
+    groups: list[str] = []
+    if wants_all_docs:
+        groups = ["法律法规", "部门规章", "国家标准", "行业标准", "地方标准", "企业标准"]
+    else:
+        if wants_law:
+            groups.append("法律法规")
+        if wants_reg:
+            groups.append("部门规章")
+        if wants_std or not groups:
+            specific_std_groups = []
+            if re.search(r"国家标准|国标", q):
+                specific_std_groups.append("国家标准")
+            if re.search(r"行业标准|行标", q):
+                specific_std_groups.append("行业标准")
+            if re.search(r"地方标准|地标", q):
+                specific_std_groups.append("地方标准")
+            if re.search(r"企业标准|企标", q):
+                specific_std_groups.append("企业标准")
+            if specific_std_groups:
+                for g in specific_std_groups:
+                    if g not in groups:
+                        groups.append(g)
+            else:
+                for g in ("国家标准", "行业标准", "地方标准", "企业标准"):
+                    if g not in groups:
+                        groups.append(g)
+
+    raw_foods = list(dict.fromkeys(PRODUCT_TOPIC.findall(q)))
+    generic_foods = {"调味品", "调味料", "复合调味料"}
+    subjects = [f for f in raw_foods if f not in generic_foods]
+    return {
+        "groups": groups,
+        "subjects": subjects,
+        "include_literature_count": wants_all_docs,
+    }
+
+
+def retrieve_catalog_inventory(conn, question: str, as_of, subjects: list[str] | None = None, scope: dict | None = None) -> dict:
+    """Directly query published kb_document catalog for inventory questions (excludes literature from standards)."""
+    resolved_scope = scope or catalog_inventory_scope(question)
+    groups = resolved_scope["groups"]
+    subject_terms = list(subjects) if subjects is not None else list(resolved_scope["subjects"])
+
+    rows = conn.execute(
+        f"""SELECT d.id, d.title, d.standard_no, d.version_label, d.scope_text, d.status,
+                   d.publish_date, d.effective_date, d.withdrawn_date, d.file_uri,
+                   d.authority_level, d.category,
+                   s.filename, s.id AS source_id, s.source_type,
+                   d.extra->>'issuer' AS issuer,
+                   {DOCUMENT_KIND_SQL} AS document_kind,
+                   d.extra->>'data_issue' AS data_issue,
+                   {CATEGORY_GROUP_SQL} AS category_group
+            FROM kb_document d
+            JOIN kb_source s ON s.id = d.source_id
+            WHERE s.parse_status = 'ok'
+              AND s.publication = 'published'
+              AND s.archived_at IS NULL
+              AND NOT (s.source_type = 'foodmate' AND d.external_doc_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM kb_document split
+                  JOIN kb_source split_source ON split_source.id = split.source_id
+                  WHERE split.external_doc_id = 'classified:' || d.external_doc_id
+                    AND split_source.parse_status = 'ok'
+                    AND split_source.archived_at IS NULL
+              ))
+              AND ({CATEGORY_GROUP_SQL}) = ANY(%(groups)s)
+              AND coalesce(d.authority_level, '') <> '文献资料'
+              AND d.status <> '参考信息（非规范文件）'
+              AND (cardinality(%(subjects)s::text[]) = 0 OR EXISTS (
+                  SELECT 1 FROM unnest(%(subjects)s::text[]) AS s_term(term)
+                  WHERE strpos(d.title, s_term.term) > 0
+                     OR strpos(coalesce(d.scope_text, ''), s_term.term) > 0
+              ))
+            ORDER BY CASE ({CATEGORY_GROUP_SQL})
+                WHEN '法律法规' THEN 1
+                WHEN '部门规章' THEN 2
+                WHEN '国家标准' THEN 3
+                WHEN '行业标准' THEN 4
+                WHEN '地方标准' THEN 5
+                WHEN '企业标准' THEN 6
+                ELSE 7 END,
+                COALESCE(NULLIF(d.standard_no, ''), d.title), d.id""",
+        {"groups": groups, "subjects": subject_terms},
+    ).fetchall()
+
+    status_rank = {"现行有效": 0, "即将实施": 1, "页面未明示": 2, "已废止/失效": 3}
+    normalized_items = []
+    for row in rows:
+        dyn_status = normalize_document_status(
+            row.get("status"), row.get("effective_date"), row.get("withdrawn_date"), as_of
+        )
+        normalized_items.append({**row, "status": dyn_status})
+
+    group_order = {name: idx for idx, name in enumerate(groups)}
+    normalized_items.sort(
+        key=lambda item: (
+            group_order.get(item.get("category_group"), 99),
+            status_rank.get(item.get("status"), 9),
+            (item.get("standard_no") or item.get("title") or ""),
+        )
+    )
+
+    citations = []
+    for item in normalized_items:
+        meta_parts = [f"分类：{item.get('category_group')}", f"状态：{item.get('status')}"]
+        if item.get("publish_date"):
+            meta_parts.append(f"发布日期：{item['publish_date']}")
+        if item.get("effective_date"):
+            meta_parts.append(f"实施日期：{item['effective_date']}")
+        if item.get("withdrawn_date"):
+            meta_parts.append(f"废止日期：{item['withdrawn_date']}")
+        if item.get("scope_text"):
+            meta_parts.append(f"适用范围：{str(item['scope_text'])[:180]}")
+        citations.append({
+            "id": item["id"],
+            "title": item["title"],
+            "standard_no": item.get("standard_no"),
+            "version_label": item.get("version_label"),
+            "position": "知识库文档目录",
+            "status": item["status"],
+            "publish_date": item.get("publish_date"),
+            "effective_date": item.get("effective_date"),
+            "withdrawn_date": item.get("withdrawn_date"),
+            "file_uri": item.get("file_uri"),
+            "source_id": item.get("source_id"),
+            "source_type": item.get("source_type"),
+            "authority_level": item.get("authority_level"),
+            "document_kind": item.get("document_kind"),
+            "issuer": item.get("issuer"),
+            "data_issue": item.get("data_issue"),
+            "heading_path": item.get("category_group"),
+            "scope_text": item.get("scope_text"),
+            "content": "；".join(meta_parts),
+        })
+
+    by_status = {"现行有效": 0, "即将实施": 0, "已废止/失效": 0, "页面未明示": 0}
+    for item in normalized_items:
+        st = item.get("status") or "页面未明示"
+        by_status[st] = by_status.get(st, 0) + 1
+
+    return {
+        "groups": groups,
+        "subjects": subject_terms,
+        "total": len(normalized_items),
+        "by_status": by_status,
+        "items": normalized_items,
+        "citations": citations,
+    }
+
+
+def format_catalog_inventory_answer(inventory: dict, as_of, date_source: str = "default") -> str:
+    groups = inventory["groups"]
+    subjects = inventory["subjects"]
+    items = inventory["items"]
+    by_status = inventory["by_status"]
+    subject_label = f"「{'、'.join(subjects)}」相关" if subjects else ""
+    date_prefix = f"按你在问题中指定的日期 {as_of}" if date_source == "question" else f"本次按 {as_of} 查询"
+
+    if not items:
+        scope_text = "、".join(groups)
+        return (
+            f"{date_prefix}，本地已发布知识库中暂未收录符合{subject_label}条件的{scope_text}文档。"
+            "建议通过下方「联网补充参考」查询权威公开目录，或由资料维护员在后台补录后发布。"
+        )
+
+    lines = [
+        f"{date_prefix}，本地已发布知识库共收录 **{len(items)}** 份{subject_label}规范类文档"
+        f"（其中现行有效 **{by_status.get('现行有效', 0)}** 份、即将实施 **{by_status.get('即将实施', 0)}** 份、"
+        f"已废止/失效 **{by_status.get('已废止/失效', 0)}** 份"
+        + (f"、页面未明示 **{by_status.get('页面未明示', 0)}** 份" if by_status.get("页面未明示", 0) else "")
+        + "；已排除文献资料等非规范性技术参考文件）。",
+        "",
+    ]
+
+    index_map = {item["id"]: idx for idx, item in enumerate(items, 1)}
+    for group in groups:
+        group_items = [item for item in items if item.get("category_group") == group]
+        lines.append(f"### {group}（共 {len(group_items)} 份）")
+        if not group_items:
+            lines.append(f"- 当前本地知识库暂未收录{subject_label}{group}。")
+            lines.append("")
+            continue
+        active_items = [i for i in group_items if i.get("status") == "现行有效"]
+        upcoming_items = [i for i in group_items if i.get("status") == "即将实施"]
+        other_items = [i for i in group_items if i.get("status") not in {"现行有效", "即将实施"}]
+
+        for label, bucket in (("现行有效", active_items), ("即将实施", upcoming_items), ("已废止/失效及其他", other_items)):
+            if not bucket:
+                continue
+            if len(group_items) > 3 and (active_items and (upcoming_items or other_items)):
+                lines.append(f"**{label}（{len(bucket)} 份）**")
+            for item in bucket:
+                num = index_map[item["id"]]
+                std_no = (item.get("standard_no") or "").strip()
+                title = (item.get("title") or "").strip()
+                display = title if (not std_no or std_no in title) else f"{std_no} {title}"
+                dates = []
+                if item.get("effective_date"):
+                    dates.append(f"实施：{item['effective_date']}")
+                if item.get("withdrawn_date"):
+                    dates.append(f"废止：{item['withdrawn_date']}")
+                date_str = f"（{'，'.join(dates)}）" if dates else ""
+                lines.append(f"- **{display}** — {item['status']}{date_str} [{num}]")
+        lines.append("")
+
+    lines.append(
+        "> 提示：如需按文号、效力状态、适用范围筛选或查阅全部明细与原文件，请前往后台 **「开发者工作台 → 知识库维护 → 知识目录」**。"
+    )
+    return "\n".join(lines).strip()
+
+
 def is_hierarchical_overview_question(question):
     if STANDARD.search(question):
         return False
     if HIERARCHICAL_OVERVIEW_QUESTION.search(question):
         return True
+    if NATURAL_HIERARCHICAL_QUESTION.search(question):
+        narrow_signals = (
+            METRIC_TOPIC.search(question)
+            or is_penalty_question(question)
+            or UNIT_PATTERN.search(question)
+            or PROCESS_TOPIC.search(question)
+            or SAMPLING_FREQUENCY.search(question)
+            or EXPORT_JUMP_RE.search(question)
+            or bool(re.search(r"合格|达标|超标|防腐剂|添加剂|标签|配料表", question))
+        )
+        if not narrow_signals:
+            return True
     tier_mentions = sum((
         bool(re.search(r"法律法规|法律|行政法规|法规", question)),
         bool(re.search(r"部门规章|规章|管理办法|监督管理规定", question)),
@@ -480,6 +1305,27 @@ def penalty_expansion_terms(question, session_ctx):
     if re.search(r"非食品原料|化学物质|病死|毒死", combined):
         terms.extend(["第一百二十三条"])
     return " ".join(terms)
+
+
+def retrieve_export_evidence(conn, embedding, as_of, historical):
+    rows = conn.execute(
+        f"""{CHUNK_COLUMNS_SQL}
+            WHERE {ELIGIBLE_DOC_FILTER_SQL}
+              AND d.authority_level IN ('法律', '行政法规', '规章')
+              AND (
+                  (strpos(d.title, '中华人民共和国食品安全法') > 0 AND coalesce(c.clause_no, '') IN ('第九十九条', '第九十一条'))
+                  OR (strpos(d.title, '中华人民共和国标准化法') > 0 AND coalesce(c.clause_no, '') = '第二十六条')
+                  OR (strpos(d.title, '进出口商品检验法') > 0 AND coalesce(c.clause_no, '') IN ('第一条', '第五条'))
+              )
+            ORDER BY
+              (strpos(d.title, '中华人民共和国食品安全法') > 0 AND coalesce(c.clause_no, '') = '第九十九条') DESC,
+              (strpos(d.title, '中华人民共和国标准化法') > 0 AND coalesce(c.clause_no, '') = '第二十六条') DESC,
+              (c.embedding <=> %(embedding)s::vector) ASC,
+              c.id
+            LIMIT 4""",
+        {"as_of": as_of, "historical": historical, "embedding": embedding},
+    ).fetchall()
+    return [finalize_evidence_item(row, as_of) for row in rows]
 
 
 def retrieve_penalty_evidence(conn, embedding, as_of, historical, question, session_ctx):
@@ -569,7 +1415,6 @@ def retrieve_hierarchical_evidence(conn, question, subjects, embedding, as_of, h
               AND (cardinality(%(subjects)s::text[]) = 0 OR EXISTS (
                   SELECT 1 FROM unnest(%(subjects)s::text[]) AS s_term(term)
                   WHERE strpos(d.title, s_term.term) > 0
-                     OR strpos(coalesce(d.category, ''), s_term.term) > 0
                      OR strpos(coalesce(d.scope_text, ''), s_term.term) > 0
               ))
             ORDER BY
@@ -721,22 +1566,34 @@ def lexical_query_tokens(text):
     return (meaningful or raw)[:96]
 
 
-def retrieve(conn, question, prior, as_of, historical):
+def retrieve(conn, question, prior, as_of, historical, *, context_state=None, plan=None):
     if not conn.execute(
         "SELECT 1 FROM kb_source WHERE parse_status='ok' LIMIT 1"
     ).fetchone():
         return []
 
-    history = normalize_history(prior)
+    raw_history = normalize_history(prior)
+    query_plan = plan or plan_query(question, raw_history, context_state)
+    topic_switched = bool(query_plan.get("topic_switched"))
+    history = [] if topic_switched else raw_history
+    effective_context_state = {} if topic_switched else (context_state if isinstance(context_state, dict) else {})
+
     user_turns = [msg["content"] for msg in history if msg["role"] == "user"]
     previous_question = user_turns[-1] if user_turns else ""
-    session_ctx = extract_session_context(question, history)
+    session_ctx = extract_session_context(question, history, effective_context_state, query_plan)
     penalty_mode = is_penalty_question(question)
-    overview_mode = is_hierarchical_overview_question(question)
+    overview_mode = (query_plan.get("intent") == "hierarchical_overview") or is_hierarchical_overview_question(question)
+    colloquial_exp = query_plan.get("colloquial_expansions") or []
 
     lexical_parts = [question]
+    if query_plan.get("intent") == "follow_up" and query_plan.get("rewritten_query"):
+        lexical_parts.append(query_plan["rewritten_query"])
+    if colloquial_exp:
+        lexical_parts.append(" ".join(colloquial_exp))
     if session_ctx["inherited_subjects"]:
         lexical_parts.append(" ".join(session_ctx["inherited_subjects"]))
+    if query_plan.get("intent") == "follow_up" and EXPORT_JUMP_RE.search(question):
+        lexical_parts.append("出口食品 进口国 标准 合同要求 第九十九条 第二十六条 进出口商品检验")
     if penalty_mode:
         lexical_parts.append(penalty_expansion_terms(question, session_ctx))
         if session_ctx["metrics"]:
@@ -750,8 +1607,21 @@ def retrieve(conn, question, prior, as_of, historical):
     clause = CLAUSE.search(question)
     clause = clause.group() if clause else ""
 
-    semantic_turns = user_turns[-3:] + [question]
-    if session_ctx["inherited_subjects"] and not any(
+    # Strictly isolate embeddings on topic_switch; only concatenate recent turns in follow_up mode
+    if topic_switched:
+        semantic_turns = [question]
+    elif query_plan.get("intent") == "follow_up":
+        semantic_turns = user_turns[-3:] + [question]
+        if query_plan.get("rewritten_query") and query_plan["rewritten_query"] != question:
+            semantic_turns.append(query_plan["rewritten_query"])
+        if effective_context_state.get("process_grade"):
+            semantic_turns.append("工艺与等级：" + "、".join(effective_context_state["process_grade"][:3]))
+    else:
+        semantic_turns = [question]
+
+    if colloquial_exp:
+        semantic_turns.append("相关专业指标：" + "、".join(colloquial_exp[:8]))
+    if not topic_switched and session_ctx["inherited_subjects"] and not any(
         subj in question for subj in session_ctx["inherited_subjects"]
     ):
         semantic_turns.append("涉事食品：" + "、".join(session_ctx["inherited_subjects"]))
@@ -769,7 +1639,16 @@ def retrieve(conn, question, prior, as_of, historical):
 
     multi = len(patterns) > 1
     terms = focus_terms(question) if multi else []
-    subjects, topics = operational_context(question, history or previous_question) if not patterns else ([], [])
+    if not patterns:
+        if topic_switched:
+            subjects, topics = operational_context(question, [])
+        else:
+            subjects, topics = operational_context(question, history or previous_question)
+            if not subjects and session_ctx["inherited_subjects"]:
+                subjects = list(session_ctx["inherited_subjects"])
+    else:
+        subjects, topics = ([], [])
+
     dotted = {re.sub(r"\s", "", match) for match in DOTTED_CLAUSE.findall(question)}
     clause_pattern = ""
     if len(patterns) == len(dotted) == 1 and not re.search(r"比较|区别|对照|还有哪些|分别", question):
@@ -810,7 +1689,20 @@ def retrieve(conn, question, prior, as_of, historical):
             combined.append(item)
         return rerank_candidates(question, combined, top_k=10)
 
-    if not multi and INDICATOR_CHECK_QUESTION.search(question):
+    if EXPORT_JUMP_RE.search(question) and not patterns:
+        export_items = retrieve_export_evidence(conn, embedding, as_of, historical)
+        if export_items:
+            seen = set()
+            combined = []
+            for item in export_items + merged:
+                cid = item.get("id")
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                combined.append(item)
+            return rerank_candidates(question, combined, top_k=10)
+
+    if not terms and INDICATOR_CHECK_QUESTION.search(question):
         merged = expand_indicator_table_chunks(conn, merged, question, session_ctx, as_of, historical)
         return rerank_candidates(question, merged, top_k=12)
 

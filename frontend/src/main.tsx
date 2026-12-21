@@ -137,8 +137,43 @@ function CitationDetails({citation}: {citation: Citation}) {
     <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
   )}</dl> : null
 }
-type Message = {role: 'user' | 'assistant'; content: string; citations: Citation[]}
-type StreamEvent = {type: 'text' | 'error'; value: string} | {type: 'citations'; value: Citation[]} | {type: 'done'; value: true}
+type WebFallbackSource = {title: string; url: string; domain: string; snippet: string}
+type WebFallbackResult = {
+  status: 'ok' | 'degraded'
+  disclaimer: string
+  sanitized_query: string
+  stripped_categories?: string[]
+  allowed_domains?: string[]
+  summary: string
+  sources: WebFallbackSource[]
+  blocked_reasons?: string[]
+  fetched_at?: string
+}
+type MessageMetaEvent = {
+  message_id?: number | null
+  fallback_eligible?: boolean
+  allow_web_fallback?: boolean
+  sanitized_query_preview?: string
+  stripped_categories?: string[]
+  allowed_domains?: string[]
+  gap_id?: number | null
+  intent?: string | null
+}
+type Message = {
+  id?: number
+  role: 'user' | 'assistant'
+  content: string
+  citations: Citation[]
+  fallback_eligible?: boolean
+  web_fallback?: WebFallbackResult | null
+  sanitized_query_preview?: string
+  stripped_categories?: string[]
+}
+type StreamEvent =
+  | {type: 'text' | 'error'; value: string}
+  | {type: 'citations'; value: Citation[]}
+  | {type: 'meta'; value: MessageMetaEvent}
+  | {type: 'done'; value: true}
 type WarningKbReference = {
   title: string
   standard_no?: string | null
@@ -533,7 +568,8 @@ function App({user}: {user: User}) {
     ...localAttempts.filter(attempt => !confirmedAttempts.has(attempt.upload_request_id)),
   ].sort((left, right) => right.created_at.localeCompare(left.created_at))
   const detail = sources.find(s => s.id === detailId)
-  const [model, setModel] = useState<{model: string; configured: boolean}>()
+  const [model, setModel] = useState<{model: string; configured: boolean; allow_web_fallback?: boolean; web_fallback_domains?: string[]}>()
+  const [webFallbackBusyIndex, setWebFallbackBusyIndex] = useState<number>()
   const [citation, setCitation] = useState<Citation>()
   const [warningFeed, setWarningFeed] = useState<{items: WarningAlertItem[]; unread: number; loaded: boolean}>({items: [], unread: 0, loaded: false})
   const [warningDetail, setWarningDetail] = useState<WarningAlertItem>()
@@ -563,7 +599,7 @@ function App({user}: {user: User}) {
 
   useEffect(() => {
     void refreshChats().catch(showError)
-    void api<{model: string; configured: boolean}>('/status').then(setModel).catch(showError)
+    void api<{model: string; configured: boolean; allow_web_fallback?: boolean; web_fallback_domains?: string[]}>('/status').then(setModel).catch(showError)
   }, [])
   useEffect(() => {
     if (page !== 'maintenance' && page !== 'tasks') return
@@ -658,6 +694,12 @@ function App({user}: {user: User}) {
             if (event.type === 'error') throw new Error(event.value)
             if (event.type === 'text') answer.content += event.value
             if (event.type === 'citations') answer.citations = event.value
+            if (event.type === 'meta') {
+              if (typeof event.value.message_id === 'number') answer.id = event.value.message_id
+              answer.fallback_eligible = Boolean(event.value.fallback_eligible)
+              answer.sanitized_query_preview = event.value.sanitized_query_preview
+              answer.stripped_categories = event.value.stripped_categories
+            }
             if (event.type === 'done') complete = true
           }
           display()
@@ -670,6 +712,27 @@ function App({user}: {user: User}) {
       setDraft(question)
       showError(cause)
     } finally {setBusy(false)}
+  }
+
+  async function triggerWebFallback(messageIndex: number, targetMessage: Message) {
+    if (!session || busy || webFallbackBusyIndex !== undefined) return
+    setError('')
+    setNotice('')
+    setWebFallbackBusyIndex(messageIndex)
+    try {
+      const payload = typeof targetMessage.id === 'number' ? {message_id: targetMessage.id} : {}
+      const result = await api<{message_id: number; web_fallback: WebFallbackResult; gap_id?: number | null}>(
+        `/chats/${session}/web-fallback`,
+        json('POST', payload),
+      )
+      setMessages(previous => previous.map((item, idx) => idx === messageIndex
+        ? {...item, id: result.message_id, fallback_eligible: true, web_fallback: result.web_fallback}
+        : item))
+    } catch (cause) {
+      showError(cause)
+    } finally {
+      setWebFallbackBusyIndex(undefined)
+    }
   }
 
   const refreshWarningBanner = async () => {
@@ -1078,6 +1141,7 @@ function App({user}: {user: User}) {
           {messages.map((message, index) => <article key={index} className={'message ' + message.role}>
             <div className="speaker">{message.role === 'user' ? '你' : '知识库助手'}</div>
             {message.role === 'user' ? <div className="message-text">{message.content}</div> : (
+              <>
               <div className="answer-text">
                 {message.content ? <Markdown skipHtml remarkPlugins={[remarkGfm, [remarkCitations, message.citations.length]]} components={{
                   a: ({href, children}) => {
@@ -1111,6 +1175,72 @@ function App({user}: {user: User}) {
                   },
                 }}>{message.content}</Markdown> : busy && '正在准备回答…'}
               </div>
+              {!busy && message.fallback_eligible && !message.web_fallback && (model?.allow_web_fallback ?? true) && (
+                <div className="web-fallback-trigger" role="region" aria-label="受控联网补充参考">
+                  <div className="web-fallback-trigger-copy">
+                    <strong>本地核准知识库暂缺直接依据</strong>
+                    <span>已自动登记至后台待补书单。如需临时查阅权威公开目录，可点击右侧按钮（仅发送脱敏后的通用标准词）。</span>
+                    {message.sanitized_query_preview && (
+                      <small className="web-fallback-preview">预计外发脱敏词：<code>{message.sanitized_query_preview}</code></small>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="web-fallback-btn"
+                    disabled={webFallbackBusyIndex !== undefined}
+                    onClick={() => void triggerWebFallback(index, message)}
+                  >
+                    {webFallbackBusyIndex === index ? '正在检索权威白名单…' : '联网补充参考（仅搜脱敏标准词 · 权威白名单）'}
+                  </button>
+                </div>
+              )}
+              {message.web_fallback && (
+                <section className="web-fallback-card" aria-label="外部公开网页参考">
+                  <div className="web-fallback-banner" role="note">
+                    {message.web_fallback.disclaimer || '外部公开网页参考 · 未经内部审核 · 不作为法定强制性限量或行政处罚依据'}
+                  </div>
+                  <div className="web-fallback-meta">
+                    <span className="web-fallback-query">
+                      实际外发脱敏词：<code>{message.web_fallback.sanitized_query}</code>
+                    </span>
+                    {message.web_fallback.stripped_categories && message.web_fallback.stripped_categories.length > 0 && (
+                      <span className="web-fallback-badge stripped">
+                        已剥离：{message.web_fallback.stripped_categories.join('、')}
+                      </span>
+                    )}
+                    {message.web_fallback.status === 'degraded' && (
+                      <span className="web-fallback-badge degraded">站点受限 · 平稳降级</span>
+                    )}
+                  </div>
+                  <div className="web-fallback-body">
+                    <Markdown skipHtml remarkPlugins={[remarkGfm]}>{message.web_fallback.summary}</Markdown>
+                  </div>
+                  {message.web_fallback.sources && message.web_fallback.sources.length > 0 && (
+                    <div className="web-fallback-sources">
+                      <h4>白名单公开参考来源（非本地核准编号）</h4>
+                      <ul>
+                        {message.web_fallback.sources.map((src, sIdx) => (
+                          <li key={src.url}>
+                            <a href={src.url} target="_blank" rel="noreferrer">
+                              <span className="web-source-tag">外部参考 {String.fromCharCode(65 + sIdx)}</span>
+                              <span className="web-source-info">
+                                <strong>{src.title}</strong>
+                                <small>{src.domain}{src.snippet ? ` · ${src.snippet}` : ''}</small>
+                              </span>
+                              <span className="web-source-link-hint">打开外链 ↗</span>
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="web-fallback-foot">
+                    <span>仅限权威白名单域名：{(message.web_fallback.allowed_domains ?? model?.web_fallback_domains ?? []).join('、') || '官方标准白名单'}</span>
+                    <span>本缺口已同步记入后台「知识库维护 → 待补书单」</span>
+                  </div>
+                </section>
+              )}
+              </>
             )}
           </article>)}
           <div ref={end} />

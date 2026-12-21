@@ -34,10 +34,13 @@ from .ingest import (AUTHORITY_LEVELS, CATEGORY_GROUPS, CATEGORY_GROUP_SQL, CLAU
 from .kb_audit import audit_knowledge_base
 from .kb_gaps import (GAP_STATUS_LABELS, VALID_GAP_STATUSES, delete_kb_gap, list_kb_gaps,
                       normalize_gap_key, record_kb_gap, update_kb_gap_status)
-from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, METRIC_TOPIC, PRODUCT_TOPIC,
-                     extract_session_context, finalize_evidence_item, focus_terms, implementation_evidence,
-                     implementation_standard, is_hierarchical_overview_question, is_penalty_question,
-                     requires_standard_evidence, retrieve, standard_references)
+from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, EXPORT_JUMP_RE, METRIC_TOPIC, PRODUCT_TOPIC,
+                     extract_session_context, finalize_evidence_item, focus_terms, format_catalog_inventory_answer,
+                     implementation_evidence, implementation_standard, is_hierarchical_overview_question,
+                     is_penalty_question, plan_query, requires_standard_evidence, retrieve,
+                     retrieve_catalog_inventory, standard_references, update_context_state)
+from .web_fallback import (allow_web_fallback, is_allowed_web_domain, run_web_fallback,
+                           sanitize_web_query, web_fallback_domains)
 from .deployment import ALLOWED_HOSTS, COOKIE_PATH, COOKIE_SECURE, SESSION_COOKIE_NAME
 from .warning import router as warning_router, verify_internal_warning_signature
 
@@ -63,7 +66,10 @@ EVIDENCE_RULE = (
     "当用户询问跨层级法规、规章、标准与技术依据或要求按效力层级梳理时，严格按照‘一、食品法律法规 → 二、部门规章 → 三、标准（国家标准 → 行业标准 → 地方标准）→ 四、与调味品相关的文献资料’的四层级顺序分节组织回答并标注引用；"
     "若某一子层级（如行业标准）在本次 evidence 中无现行有效文件命中，如实说明本次未检索到该子层级现行文件，禁止虚构编号；若用户仅针对具体单项问题（如某标准指标、某批次是否超标或某违法行为如何处罚）提问，直接聚焦所问内容与命中依据作答，不必机械列出未涉及的空层级标题。"
     "凡 authority_level 为‘文献资料’或 status 为‘参考信息（非规范文件）’的调味品文献，仅可作为生产发酵工艺、风味机理与技术风险背景参考，回答中必须注明‘文献资料仅供工艺与技术参考，不作为法定强制性限量或行政处罚依据’。"
-    "多轮连续对话中，结合 conversation_history 与 inherited_context 自动承接前序轮次已明确的涉事食品主体（如酱油、食醋等）、关注检测指标与计量单位以及前序已判定的超标或不符合食品安全国家标准事实；"
+    "多轮连续对话中，结合 conversation_history、inherited_context 与 case_context_card（案情状态卡，包含早期轮次记录的涉事食品 food、生产/抽检日期 product_date、发酵工艺与质量等级 process_grade、历史实测指标 measurements、合格/不合格定性 verdict、货值金额 goods_value 及核心标准 standards）自动承接前序事实；"
+    "即使第 1 轮原文已滑出最近 5 轮原文窗口，仍必须稳定读取并准确承接 case_context_card 中的生产日期、工艺、等级与涉事食品，不得遗忘或编造。"
+    "当 query_plan.topic_switched 为 true 时，表示用户已在同一对话框切换至全新食品或独立新主题，必须彻底聚焦当前新问题与当前轮 evidence，严禁带回或提及旧话题的涉事食品、超标结论或旧标准。"
+    "若为跳题追问（例如聊完国内酱油后追问出口欧盟要求），结合 query_plan.rewritten_query 承接当前食品主体，优先引用我国《食品安全法》第九十九条、《标准化法》第二十六条等出口食品合规条款，同时如实说明本地知识库暂未收录欧盟具体法规限量。"
     "回答违法处罚问题时，明确写出承接的涉事食品名称与违法事实，结合《中华人民共和国食品安全法》第一百二十四条（及《实施条例》第六十七条等适用条款）和涉案货值金额准确说明处罚措施与罚款计算区间。"
     "判断产品是否合格/达标缺少必要条件（如食品细分类别、发酵/酿造工艺类别【如酱油的高盐稀态与低盐固态】、产品明示质量等级【特级/一级/二级/三级】、具体检测项目、实测数值或计量单位）时："
     "若已给出实测值但缺少发酵工艺或质量等级，先对照已检索标准列出安全底线及不同工艺、不同等级下的具体限值与达标差异，再主动请用户补充缺失的工艺类别与质量等级；"
@@ -263,7 +269,8 @@ async def audit_operations(request: Request, call_next):
         supplied_name = unquote(request.headers.get("x-upload-filename", "")[:4000])
         request.state.audit_target = Path(supplied_name.replace("\\", "/")).name.replace("\x00", "")[:255] or "未收到文件名"
     model_prompt = request.method == "PUT" and path in {"/api/admin/model", "/api/warning/admin/config"}
-    tracked = model_prompt or (
+    web_fallback_call = request.method == "POST" and bool(re.fullmatch(r"/api/chats/[^/]+/web-fallback", path))
+    tracked = model_prompt or web_fallback_call or (
         path != "/api/sources/check-duplicate"
         and request.method in {"POST", "PUT", "PATCH", "DELETE"}
         and (
@@ -317,6 +324,8 @@ async def audit_operations(request: Request, call_next):
             action = "导入采集快照"
         if model_prompt:
             action, target = ("保存问答提示词", "问答") if path == "/api/admin/model" else ("保存预警配置", "预警")
+        if web_fallback_call:
+            action = "触发受控联网补充参考"
         if request.method == "DELETE" and not path.startswith("/api/kb/gaps"):
             action = "删除资料"
         action = getattr(request.state, "audit_action", action)
@@ -537,7 +546,12 @@ def toggle_user(user_id: UUID, request: Request):
 @app.get("/api/status")
 def get_status():
     key, _, model = model_config()
-    return {"model": model, "configured": bool(key)}
+    return {
+        "model": model,
+        "configured": bool(key),
+        "allow_web_fallback": allow_web_fallback(),
+        "web_fallback_domains": web_fallback_domains(),
+    }
 
 
 GENERAL_RISK_KEYWORDS = re.compile(
@@ -1606,7 +1620,9 @@ def new_chat(request: Request):
 def history(session_id: UUID):
     with db() as conn:
         return conn.execute(
-            "SELECT role, content, citations FROM chat_message WHERE session_id=%s ORDER BY id", (session_id,)
+            """SELECT id, role, content, citations, fallback_eligible, web_fallback
+               FROM chat_message WHERE session_id=%s ORDER BY id""",
+            (session_id,),
         ).fetchall()
 
 
@@ -1633,6 +1649,96 @@ class Question(BaseModel):
     as_of: date | None = None
 
 
+class WebFallbackRequest(BaseModel):
+    message_id: int | None = None
+
+
+GAP_ANSWER_SIGNAL = re.compile(
+    r"(?:本地)?知识库.{0,10}(?:未收录|没有收录|暂未收录)|"
+    r"(?:未收录|暂未收录|未查到).{0,18}(?:GB\s*\d+|欧盟|具体法规|正文|具体限量|最大使用量)|"
+    r"无法(?:给出|确认|核实).{0,14}(?:准确|具体)?限[量值]"
+)
+
+
+def should_offer_web_fallback(question: str, answer: str, citations: list, check_citations: bool, query_plan: dict | None = None) -> bool:
+    if answer in {NO_STANDARD_EVIDENCE, "本次未检索到可核实的标准发布日期和实施日期。"}:
+        return True
+    intent = (query_plan or {}).get("intent")
+    if intent == "catalog_inventory":
+        return not citations
+    if intent == "hierarchical_overview" and citations:
+        return False
+    if is_penalty_question(question) and any(
+        isinstance(c, dict) and c.get("authority_level") in {"法律", "行政法规", "规章"}
+        for c in (citations or [])
+    ):
+        return False
+    has_domain_signal = bool(
+        STANDARD.search(question)
+        or PRODUCT_TOPIC.search(question)
+        or METRIC_TOPIC.search(question)
+        or EXPORT_JUMP_RE.search(question)
+        or check_citations
+    )
+    if not has_domain_signal:
+        return False
+    if not citations:
+        return True
+    # If the user named a specific standard number that is absent from all returned citations, treat as KB gap
+    requested_stds = standard_references(question)
+    if requested_stds:
+        cited_stds = {
+            standard_key(c.get("standard_no") or "")
+            for c in citations
+            if isinstance(c, dict) and c.get("standard_no")
+        }
+        if any(req not in cited_stds for req in requested_stds):
+            return True
+    if GAP_ANSWER_SIGNAL.search(answer or ""):
+        # Do not mistake a craft/grade clarification prompt for a missing standard in KB
+        if re.search(r"请.{0,8}(?:补充|提供|确认).{0,12}(?:工艺|等级)", answer or "") and not STANDARD.search(question):
+            return False
+        # Do not flag when normative standards are already cited and no missing-standard/export gap is present
+        has_normative_std = any(
+            isinstance(c, dict) and c.get("authority_level") == "标准"
+            for c in citations
+        )
+        if has_normative_std and not EXPORT_JUMP_RE.search(question) and not re.search(r"防腐剂|添加剂|2760|未收录", answer or ""):
+            return False
+        return True
+    return False
+
+
+def build_gap_payload(question: str, context_state: dict | None = None) -> tuple[str, str | None, str | None]:
+    sanitized = sanitize_web_query(question, context_state=context_state)
+    std = sanitized["standards"][0] if sanitized["standards"] else None
+    topic = "、".join(sanitized["foods"][:3]) if sanitized["foods"] else None
+    if sanitized["stripped_categories"]:
+        sample = sanitized["sanitized_query"]
+    else:
+        sample = re.sub(r"\s+", " ", (question or "").strip())[:500] or sanitized["sanitized_query"]
+    return sample, std, topic
+
+
+def record_missing_kb_gap(
+    conn,
+    question: str,
+    context_state: dict | None = None,
+    *,
+    web_fallback_used: bool = False,
+    increment_hit: bool = True,
+):
+    sample, std, topic = build_gap_payload(question, context_state=context_state)
+    return record_kb_gap(
+        conn,
+        sample,
+        standard_no=std,
+        product_topic=topic,
+        web_fallback_used=web_fallback_used,
+        increment_hit=increment_hit,
+    )
+
+
 def sanitize_history_for_prompt(history):
     cleaned = []
     for item in history:
@@ -1644,21 +1750,61 @@ def sanitize_history_for_prompt(history):
     return cleaned
 
 
-def search(session_id, question, as_of, historical):
+def search(session_id, question, as_of, historical, model_cfg=None):
     with db() as conn:
-        if not conn.execute("SELECT 1 FROM chat_session WHERE id=%s", (session_id,)).fetchone():
+        session_row = conn.execute(
+            "SELECT id, context_state FROM chat_session WHERE id=%s", (session_id,)
+        ).fetchone()
+        if not session_row:
             raise HTTPException(404, "会话不存在。")
-        prior_rows = conn.execute(
-            "SELECT role, content FROM chat_message WHERE session_id=%s ORDER BY id DESC LIMIT 6",
-            (session_id,),
-        ).fetchall()
+        raw_state = session_row.get("context_state")
+        context_state = dict(raw_state) if isinstance(raw_state, dict) else {}
+        anchor_id = context_state.get("topic_anchor_message_id")
+        if isinstance(anchor_id, int) and anchor_id > 0:
+            prior_rows = conn.execute(
+                """SELECT id, role, content FROM chat_message
+                   WHERE session_id=%s AND id >= %s ORDER BY id DESC LIMIT 10""",
+                (session_id, anchor_id),
+            ).fetchall()
+        else:
+            prior_rows = conn.execute(
+                "SELECT id, role, content FROM chat_message WHERE session_id=%s ORDER BY id DESC LIMIT 10",
+                (session_id,),
+            ).fetchall()
         conversation_history = [{"role": row["role"], "content": row["content"]} for row in reversed(prior_rows)]
+        query_plan = plan_query(question, conversation_history, context_state, model_cfg=model_cfg)
+        effective_history = [] if query_plan.get("topic_switched") else conversation_history
+        effective_state = {} if query_plan.get("topic_switched") else context_state
+
+        if query_plan.get("intent") == "catalog_inventory":
+            inventory = retrieve_catalog_inventory(
+                conn, question, as_of, scope=query_plan.get("catalog_scope")
+            )
+            return jsonable_encoder(inventory["citations"]), effective_history, effective_state, query_plan, inventory
+
         try:
-            results = retrieve(conn, question, conversation_history, as_of, historical)
+            results = retrieve(
+                conn,
+                question,
+                effective_history,
+                as_of,
+                historical,
+                context_state=effective_state,
+                plan=query_plan,
+            )
         except Exception:
             log.exception("Knowledge retrieval failed; continuing without evidence")
             results = []
-        return jsonable_encoder(results), conversation_history
+        return jsonable_encoder(results), effective_history, effective_state, query_plan, None
+
+
+def load_session_context_state(session_id):
+    with db() as conn:
+        row = conn.execute("SELECT context_state FROM chat_session WHERE id=%s", (session_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "会话不存在。")
+        raw = row.get("context_state")
+        return dict(raw) if isinstance(raw, dict) else {}
 
 
 def answer_implementation(standard, as_of):
@@ -1685,17 +1831,77 @@ def answer_implementation(standard, as_of):
     return answer, jsonable_encoder([evidence])
 
 
-def save_turn(session_id, question, answer, citations):
+def save_turn(
+    session_id,
+    question,
+    answer,
+    citations,
+    *,
+    prev_context_state=None,
+    query_plan=None,
+    fallback_eligible=False,
+    record_gap=False,
+):
     with db() as conn, conn.transaction():
-        conn.execute("UPDATE chat_session SET title=CASE WHEN title='新对话' THEN %s ELSE title END,updated_at=now() WHERE id=%s", (question[:24], session_id))
         conn.execute(
-            "INSERT INTO chat_message (session_id,role,content,citations) VALUES (%s,'user',%s,'[]'),(%s,'assistant',%s,%s)",
-            (session_id, question, session_id, answer, Jsonb(citations)),
+            "UPDATE chat_session SET title=CASE WHEN title='新对话' THEN %s ELSE title END,updated_at=now() WHERE id=%s",
+            (question[:24], session_id),
         )
+        user_row = conn.execute(
+            "INSERT INTO chat_message (session_id,role,content,citations) VALUES (%s,'user',%s,'[]') RETURNING id",
+            (session_id, question),
+        ).fetchone()
+        assistant_row = conn.execute(
+            """INSERT INTO chat_message (session_id,role,content,citations,fallback_eligible)
+               VALUES (%s,'assistant',%s,%s,%s) RETURNING id""",
+            (session_id, answer, Jsonb(citations), bool(fallback_eligible)),
+        ).fetchone()
+        user_msg_id = user_row["id"] if user_row else None
+        assistant_msg_id = assistant_row["id"] if assistant_row else None
+        next_state = update_context_state(
+            prev_context_state,
+            question,
+            answer,
+            citations,
+            plan=query_plan,
+            topic_anchor_message_id=user_msg_id,
+        )
+        conn.execute(
+            "UPDATE chat_session SET context_state=%s WHERE id=%s",
+            (Jsonb(next_state), session_id),
+        )
+        gap_row = None
+        if record_gap:
+            try:
+                gap_row = record_missing_kb_gap(
+                    conn, question, next_state, web_fallback_used=False, increment_hit=True
+                )
+            except Exception:
+                log.exception("Failed to record missing KB gap")
+    return {
+        "user_message_id": user_msg_id,
+        "assistant_message_id": assistant_msg_id,
+        "context_state": next_state,
+        "gap_id": gap_row["id"] if gap_row else None,
+    }
 
 
 def event(kind, value):
     return json.dumps({"type": kind, "value": value}, ensure_ascii=False) + "\n"
+
+
+def _build_meta_event_payload(question: str, saved: dict, *, fallback_eligible: bool, intent: str | None = None):
+    sanitized = sanitize_web_query(question, context_state=saved.get("context_state"))
+    return {
+        "message_id": saved.get("assistant_message_id"),
+        "fallback_eligible": bool(fallback_eligible),
+        "allow_web_fallback": allow_web_fallback(),
+        "sanitized_query_preview": sanitized["sanitized_query"],
+        "stripped_categories": sanitized["stripped_categories"],
+        "allowed_domains": web_fallback_domains(),
+        "gap_id": saved.get("gap_id"),
+        "intent": intent,
+    }
 
 
 @app.post("/api/chats/{session_id}/ask")
@@ -1723,20 +1929,69 @@ async def ask(session_id: UUID, request: Question):
         try:
             standard = implementation_standard(question)
             if standard:
+                prev_state = await asyncio.to_thread(load_session_context_state, session_id)
                 answer, citations = await asyncio.to_thread(answer_implementation, standard, as_of)
-                await asyncio.to_thread(save_turn, session_id, question, answer, citations)
+                fb_eligible = should_offer_web_fallback(question, answer, citations, True)
+                saved = await asyncio.to_thread(
+                    save_turn,
+                    session_id,
+                    question,
+                    answer,
+                    citations,
+                    prev_context_state=prev_state,
+                    fallback_eligible=fb_eligible,
+                    record_gap=fb_eligible,
+                )
                 if citations:
                     yield event("citations", citations)
                 yield event("text", answer)
+                yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="standard_lookup"))
                 yield event("done", True)
                 return
-            citations, prior = await asyncio.to_thread(search, session_id, question, as_of, as_of < today)
+
+            citations, prior, context_state, query_plan, inventory = await asyncio.to_thread(
+                search, session_id, question, as_of, as_of < today, (key, base_url, model) if key else None
+            )
+
+            if inventory is not None:
+                answer = format_catalog_inventory_answer(inventory, as_of, date_source)
+                fb_eligible = not citations
+                saved = await asyncio.to_thread(
+                    save_turn,
+                    session_id,
+                    question,
+                    answer,
+                    citations,
+                    prev_context_state=context_state,
+                    query_plan=query_plan,
+                    fallback_eligible=fb_eligible,
+                    record_gap=fb_eligible,
+                )
+                if citations:
+                    yield event("citations", citations)
+                yield event("text", answer)
+                yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="catalog_inventory"))
+                yield event("done", True)
+                return
+
             if not citations and check_citations:
                 answer = NO_STANDARD_EVIDENCE
-                await asyncio.to_thread(save_turn, session_id, question, answer, [])
+                saved = await asyncio.to_thread(
+                    save_turn,
+                    session_id,
+                    question,
+                    answer,
+                    [],
+                    prev_context_state=context_state,
+                    query_plan=query_plan,
+                    fallback_eligible=True,
+                    record_gap=True,
+                )
                 yield event("text", answer)
+                yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=True, intent=query_plan.get("intent")))
                 yield event("done", True)
                 return
+
             if not key:
                 raise HTTPException(503, "问答模型密钥尚未配置，请联系管理员。")
             evidence = [
@@ -1749,18 +2004,26 @@ async def ask(session_id: UUID, request: Question):
                  "number": index, "content": item["content"][:2400]}
                 for index, item in enumerate(citations, 1)
             ]
-            session_ctx = extract_session_context(question, prior)
+            session_ctx = extract_session_context(question, prior, context_state, query_plan)
             prior_questions = [item["content"] for item in prior if item.get("role") == "user"]
-            max_out_tokens = 2400 if (is_hierarchical_overview_question(question) or is_penalty_question(question)) else 1800
+            is_overview = query_plan.get("intent") == "hierarchical_overview" or is_hierarchical_overview_question(question)
+            max_out_tokens = 2400 if (is_overview or is_penalty_question(question)) else 1800
             messages = [
                 {"role": "system", "content": qa_prompt()["content"] + "\n" + EVIDENCE_RULE
                  + ("\n" + MULTI_EVIDENCE_RULE if multi_standard else "")},
                 {"role": "user", "content": json.dumps(
                     {
                         "question": question,
+                        "query_plan": {
+                            "intent": query_plan.get("intent"),
+                            "rewritten_query": query_plan.get("rewritten_query"),
+                            "topic_switched": bool(query_plan.get("topic_switched")),
+                            "colloquial_matches": query_plan.get("colloquial_matches") or {},
+                        },
                         "prior_question": prior_questions,
                         "conversation_history": sanitize_history_for_prompt(prior),
                         "inherited_context": session_ctx,
+                        "case_context_card": context_state,
                         "as_of": str(as_of),
                         "date_source": date_source,
                         "evidence": evidence,
@@ -1801,7 +2064,19 @@ async def ask(session_id: UUID, request: Question):
                 if citations:
                     yield event("citations", citations)
                 yield event("text", answer)
-            await asyncio.to_thread(save_turn, session_id, question, answer, citations)
+            fb_eligible = should_offer_web_fallback(question, answer, citations, check_citations, query_plan)
+            saved = await asyncio.to_thread(
+                save_turn,
+                session_id,
+                question,
+                answer,
+                citations,
+                prev_context_state=context_state,
+                query_plan=query_plan,
+                fallback_eligible=fb_eligible,
+                record_gap=fb_eligible,
+            )
+            yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent=query_plan.get("intent")))
             yield event("done", True)
         except HTTPException as exc:
             yield event("error", exc.detail)
@@ -1814,6 +2089,87 @@ async def ask(session_id: UUID, request: Question):
             active_sessions.discard(session_id)
 
     return StreamingResponse(answer_stream(), media_type="application/x-ndjson")
+
+
+def execute_chat_web_fallback(session_id: UUID, message_id: int | None, model_cfg: tuple | None):
+    with db() as conn:
+        session_row = conn.execute(
+            "SELECT id, context_state FROM chat_session WHERE id=%s", (session_id,)
+        ).fetchone()
+        if not session_row:
+            raise HTTPException(404, "会话不存在。")
+        context_state = dict(session_row["context_state"]) if isinstance(session_row.get("context_state"), dict) else {}
+        if message_id is not None:
+            target = conn.execute(
+                """SELECT id, role, content FROM chat_message
+                   WHERE id=%s AND session_id=%s AND role='assistant'""",
+                (message_id, session_id),
+            ).fetchone()
+        else:
+            target = conn.execute(
+                """SELECT id, role, content FROM chat_message
+                   WHERE session_id=%s AND role='assistant' ORDER BY id DESC LIMIT 1""",
+                (session_id,),
+            ).fetchone()
+        if not target:
+            raise HTTPException(404, "未找到对应的助手回复记录。")
+        user_msg = conn.execute(
+            """SELECT id, content FROM chat_message
+               WHERE session_id=%s AND role='user' AND id < %s ORDER BY id DESC LIMIT 1""",
+            (session_id, target["id"]),
+        ).fetchone()
+        if not user_msg:
+            raise HTTPException(400, "未找到对应的提问内容。")
+        user_question = user_msg["content"]
+
+    sanitized = sanitize_web_query(user_question, context_state=context_state)
+    result = run_web_fallback(
+        user_question,
+        context_state=context_state,
+        model_cfg=model_cfg,
+    )
+
+    with db() as conn, conn.transaction():
+        conn.execute(
+            """UPDATE chat_message
+               SET web_fallback=%s, fallback_eligible=true
+               WHERE id=%s AND session_id=%s""",
+            (Jsonb(result), target["id"], session_id),
+        )
+        gap_row = record_missing_kb_gap(
+            conn,
+            user_question,
+            context_state,
+            web_fallback_used=True,
+            increment_hit=False,
+        )
+
+    return {
+        "message_id": target["id"],
+        "sanitized_query": sanitized["sanitized_query"],
+        "web_fallback": result,
+        "gap_id": gap_row["id"] if gap_row else None,
+    }
+
+
+@app.post("/api/chats/{session_id}/web-fallback")
+async def chat_web_fallback(session_id: UUID, value: WebFallbackRequest, request: Request):
+    if not allow_web_fallback():
+        raise HTTPException(403, "管理员已关闭受控联网补充参考功能。")
+    key, base_url, model = model_config()
+    payload = await asyncio.to_thread(
+        execute_chat_web_fallback,
+        session_id,
+        value.message_id,
+        (key, base_url, model) if key else None,
+    )
+    request.state.audit_action = "触发受控联网补充参考"
+    request.state.audit_target = f"{payload['sanitized_query']} ({session_id})"
+    return {
+        "message_id": payload["message_id"],
+        "web_fallback": payload["web_fallback"],
+        "gap_id": payload["gap_id"],
+    }
 
 
 if DIST.is_dir():

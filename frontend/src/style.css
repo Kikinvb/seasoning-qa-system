@@ -401,3 +401,38 @@ button.health-pill.grade-c.actionable:hover {background:#ffe3da}
 .gap-status-badge.status-ignored {background:#f3f4f6 !important;color:#6b7280 !important}
 .gap-hit-badge {background:#e8f1fb !important;color:#24578e !important;font-weight:600}
 .gap-fallback-badge {background:#fff3dc !important;color:#89621f !important;font-weight:600}
+
+/* Controlled web fallback trigger & isolated amber disclaimer card */
+.web-fallback-trigger {margin-top:.95rem;padding:.8rem 1rem;border:1px dashed #dfae5c;border-radius:12px;background:#fffbf2;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.web-fallback-trigger-copy {display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.web-fallback-trigger-copy strong {font-size:.88rem;color:#7a440f}
+.web-fallback-trigger-copy span {font-size:.8rem;line-height:1.5;color:#7e5a2b}
+.web-fallback-preview {font-size:.77rem;color:#6c4c21}
+.web-fallback-preview code {padding:.1rem .35rem;border-radius:5px;background:#fef1d6;color:#7a440f;font-size:.76rem}
+.web-fallback-btn {flex:none;background:#c47a16;border-color:#b36d10;color:#fff;font-size:.82rem;font-weight:650;padding:.55rem .9rem;border-radius:9px}
+.web-fallback-btn:hover:not(:disabled) {background:#a9650d;border-color:#96590b}
+
+.web-fallback-card {margin-top:1rem;border:1.5px solid #e2b15d;border-radius:13px;background:#fffaf0;overflow:hidden;box-shadow:0 4px 16px #915a1112}
+.web-fallback-banner {padding:.62rem .95rem;background:#fce7be;border-bottom:1px solid #e7c079;color:#743c0a;font-size:.82rem;font-weight:700;letter-spacing:.01em;line-height:1.45}
+.web-fallback-meta {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:.7rem .95rem .25rem;font-size:.8rem;color:#6f4b1d}
+.web-fallback-query code {padding:.14rem .45rem;border-radius:6px;background:#feefd0;border:1px solid #ebd09d;color:#6d3909;font-weight:600}
+.web-fallback-badge {display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:.74rem;font-weight:600}
+.web-fallback-badge.stripped {background:#e9f4ee;color:#1f5e44;border:1px solid #bddac9}
+.web-fallback-badge.degraded {background:#fde8de;color:#8e371f;border:1px solid #eab7a2}
+.web-fallback-body {padding:.45rem .95rem .75rem;font-size:.9rem;line-height:1.72;color:#3d2b15}
+.web-fallback-body > :first-child {margin-top:0}
+.web-fallback-body > :last-child {margin-bottom:0}
+.web-fallback-body p {color:#3d2b15;margin:.55em 0}
+.web-fallback-body ul, .web-fallback-body ol {margin:.5em 0;padding-inline-start:1.35em}
+.web-fallback-sources {padding:0 .95rem .8rem}
+.web-fallback-sources h4 {margin:.2rem 0 .45rem;font-size:.82rem;color:#74410d}
+.web-fallback-sources ul {list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.web-fallback-sources a {display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;padding:.5rem .65rem;border-radius:8px;background:#fff4dd;border:1px solid #edd29d;color:inherit;text-decoration:none}
+.web-fallback-sources a:hover {background:#feebc4;border-color:#dca84d}
+.web-source-tag {padding:2px 7px;border-radius:6px;background:#b96f13;color:#fff;font-size:.72rem;font-weight:650;white-space:nowrap}
+.web-source-info {min-width:0;display:flex;flex-direction:column;gap:2px}
+.web-source-info strong {font-size:.83rem;color:#472909;overflow-wrap:anywhere}
+.web-source-info small {font-size:.74rem;color:#7b582a;overflow-wrap:anywhere}
+.web-source-link-hint {font-size:.74rem;font-weight:600;color:#9b590c;white-space:nowrap}
+.web-fallback-foot {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:.55rem .95rem;background:#fbf1dc;border-top:1px solid #eed7aa;font-size:.74rem;color:#7e5a2b}
+@media(max-width:760px) {.web-fallback-sources a {grid-template-columns:1fr}.web-source-link-hint {justify-self:start}}
