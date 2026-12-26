@@ -98,7 +98,7 @@ export function TaskSummary({ job }: { job: any }) {
   );
 }
 export function TaskCenter({ overview, busy, onCollect }: Props) {
-  const [jobs, setJobs] = useState<any>({ items: [], total: 0 });
+  const [jobs, setJobs] = useState<any>({ items: [], total: 0, pageSize: 6 });
   const [page, setPage] = useState(1);
   const [kind, setKind] = useState('');
   const [status, setStatus] = useState('');
@@ -191,7 +191,6 @@ export function TaskCenter({ overview, busy, onCollect }: Props) {
           </div>
         </div>
       </div>
-      <FailurePanel blocked={busy || overview?.busy}/>
       <section className="panel">
         <div className="section-heading">
           <h2>任务运行记录</h2>
@@ -281,17 +280,18 @@ export function TaskCenter({ overview, busy, onCollect }: Props) {
             上一页
           </button>
           <span>
-            第 {page} / {Math.max(1, Math.ceil(jobs.total / 20))} 页
+            第 {page} / {Math.max(1, Math.ceil(jobs.total / jobs.pageSize))} 页
           </span>
           <button
             className="button"
-            disabled={page * 20 >= jobs.total}
+            disabled={page * jobs.pageSize >= jobs.total}
             onClick={() => setPage((p) => p + 1)}
           >
             下一页
           </button>
         </div>
       </section>
+      <FailurePanel blocked={busy || overview?.busy}/>
       {selected && <TaskDetails id={selected} onClose={() => setSelected(undefined)} />}
     </>
   );

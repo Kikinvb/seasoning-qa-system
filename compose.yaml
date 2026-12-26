@@ -23,7 +23,7 @@ services:
       DATABASE_URL: postgresql://kb:kb_local@postgres:5432/food_kb
       HF_HOME: /models
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${APP_HOST_PORT:-8000}:8000"
     volumes:
       - models:/models
       - ./data/processed:/seed:ro

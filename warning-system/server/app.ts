@@ -324,7 +324,9 @@ export function createApp(db: DB, worker = new Worker(db)) {
       jobs: all(db, 'SELECT * FROM jobs ORDER BY id DESC LIMIT 30'),
     });
   });
+  const taskPageSize = 6;
   app.get('/api/admin/jobs', (req, res) => {
+    const pageSize = taskPageSize;
     const page = z.coerce.number().int().min(1).default(1).parse(req.query.page);
     const kind = z.string().max(40).optional().parse(req.query.kind);
     const status = z.string().max(40).optional().parse(req.query.status);
@@ -342,12 +344,14 @@ export function createApp(db: DB, worker = new Worker(db)) {
     res.json({
       items: all(
         db,
-        `SELECT * FROM jobs ${where} ORDER BY id DESC LIMIT 20 OFFSET ?`,
+        `SELECT * FROM jobs ${where} ORDER BY id DESC LIMIT ? OFFSET ?`,
         ...args,
-        (page - 1) * 20,
+        pageSize,
+        (page - 1) * pageSize,
       ),
       total: one(db, `SELECT COUNT(*) AS count FROM jobs ${where}`, ...args)!.count,
       page,
+      pageSize,
     });
   });
   app.get('/api/admin/jobs/:id', (req, res) => {
@@ -428,7 +432,7 @@ export function createApp(db: DB, worker = new Worker(db)) {
   });
   app.get('/api/admin/failures', (req,res)=>{
     const page=z.coerce.number().int().min(1).default(1).parse(req.query.page);
-    res.json({items:all(db,"SELECT p.id,p.title,p.published_at,p.error,p.attempts,p.model,p.prompt_id,p.updated_at,(SELECT url FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS url,(SELECT source_name FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS source_name FROM pipeline_items p WHERE status='failed' ORDER BY p.id LIMIT 30 OFFSET ?",(page-1)*30),total:one(db,"SELECT COUNT(*) AS count FROM pipeline_items WHERE status='failed'")!.count,page});
+    res.json({items:all(db,"SELECT p.id,p.title,p.published_at,p.error,p.attempts,p.model,p.prompt_id,p.updated_at,(SELECT url FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS url,(SELECT source_name FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS source_name FROM pipeline_items p WHERE status='failed' ORDER BY p.id LIMIT ? OFFSET ?",taskPageSize,(page-1)*taskPageSize),total:one(db,"SELECT COUNT(*) AS count FROM pipeline_items WHERE status='failed'")!.count,page,pageSize:taskPageSize});
   });
   app.post('/api/admin/failures/:id/retry',(req,res)=>{
     const id=parseId(req.params.id);

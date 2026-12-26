@@ -83,7 +83,7 @@ const KB_PROMPT_ADDENDUM = `
 2. 若 kbReferences 中没有任何条款与该涉事食品或风险直接相关，则将 "kbBasis" 填为 "未匹配到专项入库标准条款，仅依据新闻正文分析"。
 3. 严禁编造或引用 kbReferences 与新闻正文以外未提供的任何外部标准号、法规名或限值！同时 evidence、region、company、batch 仍必须严格逐字取自 news 新闻正文，禁止从 kbReferences 中截取作为新闻证据。`;
 
-export const modelName = () => process.env.MODEL_NAME || 'deepseek-v4.1-flash-1017';
+export const modelName = () => process.env.MODEL_NAME || 'deepseek-flash';
 export async function callModel(
   prompt: string,
   body: string,
@@ -93,7 +93,7 @@ export async function callModel(
   if (!process.env.MODEL_API_KEY) throw new Error('未配置 MODEL_API_KEY，请在服务端 .env 中设置');
   const base =
     process.env.MODEL_BASE_URL ||
-    'https://ws-8mjq4t0bsufiaamq.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+    'https://api.deepseek.com';
   const systemContent = kbReferences.length ? prompt + KB_PROMPT_ADDENDUM : prompt;
   const userPayload = kbReferences.length ? { news: body, kbReferences } : { news: body };
   const response = await fetcher(`${base.replace(/\/$/, '')}/chat/completions`, {
