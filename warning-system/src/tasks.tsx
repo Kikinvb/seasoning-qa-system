@@ -6,6 +6,7 @@ type Props = {
   overview: any;
   busy: boolean;
   onCollect: () => void;
+  onInitialize: (confirmation: string) => void;
 };
 const names: Record<string, string> = {
   idle: '空闲',
@@ -97,7 +98,10 @@ export function TaskSummary({ job }: { job: any }) {
     </div>
   );
 }
-export function TaskCenter({ overview, busy, onCollect }: Props) {
+export function TaskCenter({ overview, busy, onCollect, onInitialize }: Props) {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const [confirmation, setConfirmation] = useState('');
+  const blocked = busy || !overview || overview.initializationBlocked;
   const [jobs, setJobs] = useState<any>({ items: [], total: 0, pageSize: 6 });
   const [page, setPage] = useState(1);
   const [kind, setKind] = useState('');
@@ -133,7 +137,33 @@ export function TaskCenter({ overview, busy, onCollect }: Props) {
           <button className="button primary" disabled={busy || overview?.busy} onClick={onCollect}>
             立即采集
           </button>
+          <button type="button" className="button danger-outline" disabled={blocked}
+            onClick={() => { setConfirmation(''); dialog.current?.showModal(); }}>
+            初始化
+          </button>
+          {overview?.initializationBlocked && <small>任务执行期间无法初始化</small>}
         </div>
+        <dialog ref={dialog} className="initialize-dialog" aria-labelledby="initialize-title">
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (blocked || confirmation !== '初始化') return;
+            dialog.current?.close();
+            onInitialize(confirmation);
+          }}>
+            <h2 id="initialize-title">初始化任务、新闻和预警数据？</h2>
+            <p>将永久清空所有任务及失败记录、新闻及分析结果、预警及已读记录。此操作无法撤销。</p>
+            <p>采集配置保持不变。各来源的采集进度将重置，下次按首次采集范围执行。</p>
+            <label>输入“初始化”以确认
+              <input value={confirmation} onChange={e => setConfirmation(e.target.value)} autoComplete="off" />
+            </label>
+            <div className="task-actions">
+              <button type="button" className="button" onClick={() => dialog.current?.close()}>取消</button>
+              <button className="button danger" type="submit" disabled={blocked || confirmation !== '初始化'}>
+                确认清空
+              </button>
+            </div>
+          </form>
+        </dialog>
         <div className="task-schedule">
           <p>自动采集：每 24 小时 · 下次计划：{full(state?.nextRunAt)}</p>
           <p>

@@ -1360,6 +1360,7 @@ function CollectionSources({
 function Admin({ notify }: { notify: (s: string) => void }) {
   const [tab, setTab] = useState('overview');
   const [overview, setOverview] = useState<any>();
+  const [resetVersion, setResetVersion] = useState(0);
   const [news, setNews] = useState<any>({ items: [], total: 0 });
   const [newsView, setNewsView] = useState<'published' | 'no_warning'>('published');
   const [noWarnings, setNoWarnings] = useState<any>({ items: [], total: 0, sourceOptions: [] });
@@ -1489,8 +1490,22 @@ function Admin({ notify }: { notify: (s: string) => void }) {
       {error && <div className="error">{error}</div>}
       {tab === 'overview' && (
         <TaskCenter
+          key={resetVersion}
           overview={overview}
           busy={busy}
+          onInitialize={(confirmation) => action(async () => {
+            await send('/admin/initialize', { confirmation });
+            setResetVersion(v => v + 1);
+            setOverview(undefined);
+            setNews({ items: [], total: 0 });
+            setNoWarnings({ items: [], total: 0, sourceOptions: [] });
+            setAlerts([]);
+            setDetail(null);
+            setNoWarningDetail(null);
+            setPage(1);
+            setNoWarningPage(1);
+            setAlertPage(1);
+          }, '初始化完成，任务、新闻和预警已清空，采集配置已保留')}
           onCollect={() => action(() => send('/admin/collect'), '采集任务已提交')}
         />
       )}

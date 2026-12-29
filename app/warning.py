@@ -17,7 +17,7 @@ PUBLIC_API = {
     "GET": re.compile(r"me|alerts(?:/[0-9]+)?"),
     "POST": re.compile(r"alerts/[0-9]+/read|notifications/claim"),
 }
-ADMIN_API = re.compile(r"admin/(?:overview|jobs(?:/[0-9]+)?|news(?:/[0-9]+/retry)?|no-warnings|failures(?:/[0-9]+/retry)?|collect|alerts(?:/[0-9]+/withdraw)?|config|model/test)")
+ADMIN_API = re.compile(r"admin/(?:overview|initialize|jobs(?:/[0-9]+)?|news(?:/[0-9]+/retry)?|no-warnings|failures(?:/[0-9]+/retry)?|collect|alerts(?:/[0-9]+/withdraw)?|config|model/test)")
 ADMIN_VIEWS = {"overview", "news", "alerts", "settings"}
 
 

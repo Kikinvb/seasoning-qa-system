@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import { all, one, run, transaction, now, type DB } from './db.js';
 import { hashPassword, verifyPassword, sessionToken, tokenHash } from './auth.js';
-import { config, initialize, Worker, setSetting } from './service.js';
+import { config, initialize, Worker, setSetting, initializationBlocked, initializeWarningData } from './service.js';
 import { canonicalUrl } from './crawler.js';
 import { callModel, eventSummary, modelName } from './model.js';
 import { FACTOR_CATEGORIES, sourceCatalog, sourceFactorCategory, sourceName } from './source-registry.js';
@@ -303,8 +303,16 @@ export function createApp(db: DB, worker = new Worker(db)) {
   app.use('/api/admin', (req, res, next) =>
     req.user!.role === 'developer' ? next() : res.status(403).json({ error: '仅开发者可访问' }),
   );
+  app.post('/api/admin/initialize', (req, res) => {
+    if (req.body?.confirmation !== '初始化')
+      return res.status(400).json({ error: '请输入“初始化”确认清空数据' });
+    if (!initializeWarningData(db, worker))
+      return res.status(409).json({ error: '采集或分析正在执行，请等待任务结束后再初始化' });
+    res.json({ ok: true });
+  });
   app.get('/api/admin/overview', (_req, res) => {
     const failures = failureCounts(db);
+    const blocked = initializationBlocked(db, worker);
     res.json({
       news: one(db, 'SELECT COUNT(*) AS count FROM news')!.count,
       noWarnings: one(db, "SELECT COUNT(*) AS count FROM pipeline_items WHERE status='no_warning'")!.count,
@@ -313,10 +321,8 @@ export function createApp(db: DB, worker = new Worker(db)) {
       advisoryAlerts: one(db, "SELECT COUNT(*) AS count FROM alerts WHERE withdrawn=0 AND alert_tier='advisory'")!.count,
       failed: failures.collection + failures.analysis,
       users: one(db, 'SELECT COUNT(*) AS count FROM users WHERE active=1')!.count,
-      busy:
-        worker.busy ||
-        worker.hasUnfinishedTask() ||
-        !!one(db, "SELECT name FROM locks WHERE name='worker' AND expires_at>?", now()),
+      initializationBlocked: blocked,
+      busy: blocked || worker.hasUnfinishedTask(),
       modelFailed: failures.analysis,
       crawlFailed: failures.collection,
       crawlState: crawlState(db),

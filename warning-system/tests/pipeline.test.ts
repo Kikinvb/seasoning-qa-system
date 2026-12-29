@@ -12,7 +12,7 @@ import {createApp} from '../server/app.js';
 import {failureCounts} from '../server/failure-counts.js';
 import {failureTotals,failureLabel,collectionCounts} from '../src/failure-status.js';
 import {taskTitle,taskPhase,sourceCollectionMode} from '../src/task-labels.js';
-import {hashPassword} from '../server/auth.js';
+import {hashPassword,tokenHash} from '../server/auth.js';
 import * as XLSX from 'xlsx';
 const END='2026-11-04T12:00:00.000Z';
 const ROOT='https://news.foodmate.net/guonei/';
@@ -25,6 +25,58 @@ const list=(ids:number[])=>ids.map(id=>`<li class="catlist_li"><span>2026-11-04 
 function db(){const d=openDatabase(':memory:');initialize(d);setSetting(d,'crawler',{intervalHours:24,sources:[ROOT]});setSetting(d,'crawlState',{initialized:false,nextRunAt:END,lastRunAt:null,initialDays:3,scheduleVersion:2});return d;}
 async function idle(worker:Worker){for(let i=0;worker.busy&&i<1000;i++)await new Promise(r=>setTimeout(r,1));assert.equal(worker.busy,false);}
 const execute=(d:any,id:number,fetcher:any,analyzer:any)=>executeTask(d,id,{fetcher,analyzer,enrich:async a=>a,pause:async()=>{}});
+
+test('初始化仅允许管理员确认后执行，清空业务数据并保留采集配置、会话和计划', async () => {
+  const d = db();
+  const worker = new Worker(d);
+  const server = createApp(d,worker).listen(0,'127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening',resolve));
+  const url = `http://127.0.0.1:${(server.address() as any).port}/api/admin/initialize`;
+  const post = (role='developer', confirmation='初始化') => fetch(url,{
+    method:'POST', headers:{Cookie:'session='+role,'Content-Type':'application/json'},
+    body:JSON.stringify({confirmation}),
+  });
+  try {
+    for (const role of ['developer','user']) {
+      const user = run(d,'INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,?,?)',role,'',role,now());
+      run(d,'INSERT INTO sessions VALUES(?,?,?)',tokenHash(role),user.lastInsertRowid,'2099-01-01');
+    }
+    setSetting(d,'crawler',{sources:[ROOT],intervalHours:24,initialDays:7,maxArticlesPerSource:8});
+    const id = createTask(d,'manual',undefined,END);
+    const prompt = one(d,'SELECT MAX(id) id FROM prompts')!.id;
+    const item = stageArticle(d,article(),ROOT+'1.html',prompt);
+    await analyzeStaged(d,item.id,async()=>warning as any);
+    run(d,'INSERT INTO reads SELECT 1,id,? FROM alerts',now());
+    run(d,'INSERT INTO notifications VALUES(1,1)');
+    const settings = () => all(d,"SELECT * FROM settings WHERE key NOT IN ('feedGeneration','crawlState')");
+    const before = settings();
+    const next = crawlState(d).nextRunAt;
+    assert.equal((await post('user')).status,403);
+    assert.equal((await post('developer','')).status,400);
+    assert.equal((await post()).status,409);
+    run(d,"UPDATE jobs SET status='interrupted' WHERE id=?",id);
+    run(d,"INSERT INTO locks VALUES('worker','other','2099-01-01')");
+    assert.equal((await post()).status,409);
+    run(d,'DELETE FROM locks');
+    assert.equal(one(d,'SELECT COUNT(*) n FROM alerts')!.n,1);
+    assert.equal((await post()).status,200);
+    for (const table of ['jobs','task_items','task_pages','job_sources','reanalysis_queue','pipeline_items',
+      'pipeline_urls','source_states','news','sources','analyses','alerts','reads','notifications']) {
+      assert.equal(one(d,`SELECT COUNT(*) n FROM ${table}`)!.n,0,table);
+    }
+    assert.deepEqual(settings(),before);
+    assert.equal(crawlState(d).nextRunAt,next);
+    assert.equal(crawlState(d).initialDays,7);
+    assert.equal(one(d,'SELECT MAX(id) id FROM prompts')!.id,prompt);
+    assert.equal(one(d,'SELECT COUNT(*) n FROM sessions')!.n,2);
+    assert.equal((await post()).status,200);
+    createTask(d,'manual',undefined,END);
+    assert.equal(one(d,'SELECT mode FROM job_sources')!.mode,'initial');
+  } finally {
+    await new Promise<void>(resolve=>server.close(()=>resolve()));
+    d.close();
+  }
+});
 
 
 test('生产者优先，销售方不能冒充生产者，生产日期不作事件日期',()=>{

@@ -1433,6 +1433,18 @@ td small {
   display: block;
   font-size: 10px;
 }
+.initialize-dialog {
+  width: min(460px, 90vw);
+  margin: auto;
+  padding: 24px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: inherit;
+}
+.initialize-dialog::backdrop { background: rgb(12 30 28 / 45%); }
+.initialize-dialog p { margin: 14px 0; line-height: 1.6; }
+.initialize-dialog input { display: block; width: 100%; margin-top: 8px; }
+.initialize-dialog .task-actions { justify-content: flex-end; margin: 20px 0 0; }
 .button.danger-outline {
   border-color: #dfc4b9;
   color: #aa6752;

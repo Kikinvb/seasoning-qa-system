@@ -4,18 +4,46 @@ import { DEFAULT_PROMPT, V1_PROMPT_MARKER } from './prompt.js';
 import { requestAnalysis } from './model.js';
 import { DEFAULT_SOURCES, fetchHtml } from './crawler.js';
 import { SOURCE_DEFINITIONS, sourceFactorCategory } from './source-registry.js';
-import { createTask, executeTask, taskProgress, automaticDue, refreshSchedule, saveCrawlState, type TaskOverrides } from './collection.js';
+import { createTask, executeTask, taskProgress, automaticDue, refreshSchedule, saveCrawlState, crawlState, configuredInitialDays, type TaskOverrides } from './collection.js';
 import { pipelineSchema, pause } from './pipeline.js';
 export function setSetting(db:DB,key:string,value:unknown){run(db,'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,JSON.stringify(value));}
 export const config=(db:DB)=>JSON.parse(one(db,"SELECT value FROM settings WHERE key='crawler'")!.value);
 export const sleep=pause;
+// Called inside a write transaction. Preserve alert sequence numbers and configuration.
+function clearWarningRecords(db: DB) {
+  for (const table of [
+    'reads', 'notifications', 'task_items', 'task_pages', 'job_sources', 'reanalysis_queue',
+    'pipeline_urls', 'pipeline_items', 'source_states', 'alerts', 'analyses', 'sources', 'news', 'jobs',
+  ]) run(db, `DELETE FROM ${table}`);
+  const generation = JSON.parse(one(db, "SELECT value FROM settings WHERE key='feedGeneration'")?.value || '0');
+  setSetting(db, 'feedGeneration', generation + 1);
+}
+
+export function initializationBlocked(db: DB, worker: Worker) {
+  return worker.busy || !!one(db, "SELECT name FROM locks WHERE name='worker' AND expires_at>?", now())
+    || !!one(db, "SELECT id FROM jobs WHERE status='running' LIMIT 1");
+}
+
+export function initializeWarningData(db: DB, worker: Worker) {
+  return transaction(db, () => {
+    // An interrupted job without a live worker can safely be discarded.
+    if (initializationBlocked(db, worker)) return false;
+    const { nextRunAt } = crawlState(db);
+    clearWarningRecords(db);
+    saveCrawlState(db, {
+      scheduleVersion: 2, initialized: false, lastRunAt: null, lastSuccessEnd: null,
+      nextRunAt, initialDays: configuredInitialDays(config(db)),
+    });
+    return true;
+  });
+}
+
 export function initialize(db:DB){
   pipelineSchema(db);
   if(!one(db,'SELECT version FROM migrations WHERE version=5'))transaction(db,()=>{
     // One-time authorized reset. Never reset sqlite_sequence or user/session/config credentials.
-    for(const table of ['reads','notifications','task_items','task_pages','job_sources','reanalysis_queue','pipeline_urls','pipeline_items','source_states','alerts','analyses','sources','news','jobs','locks'])run(db,`DELETE FROM ${table}`);
-    const generation=JSON.parse(one(db,"SELECT value FROM settings WHERE key='feedGeneration'")?.value||'0');
-    setSetting(db,'feedGeneration',generation+1);
+    clearWarningRecords(db);
+    run(db,'DELETE FROM locks');
     const old=one(db,"SELECT value FROM settings WHERE key='crawler'");
     const previous=old?JSON.parse(old.value).sources:[];
     setSetting(db,'crawler',{intervalHours:24,initialDays:3,maxArticlesPerSource:15,sources:[...new Set([...previous,...DEFAULT_SOURCES])]});
