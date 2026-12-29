@@ -16,6 +16,7 @@ type Chat = {id: string; title: string; updated_at?: string}
 type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
 type DocumentOrigin = {source_type?: string; issuer?: string | null; document_kind?: string | null; data_issue?: string | null}
 type LibraryDocument = DocumentOrigin & {
+  status_as_of?: string
   id: string
   title: string
   standard_no: string | null
@@ -754,7 +755,7 @@ function App({user}: {user: User}) {
   const documentFilter = librarySearchKey(filter)
   const filteredDocuments = documents.filter(item =>
     (!categoryFilter || item.category_group === categoryFilter)
-    && (!statusFilter || item.status === statusFilter)
+    && (!statusFilter || (item.status_as_of ?? item.status) === statusFilter)
     && (!gradeFilter || item.health_grade === gradeFilter)
     && (!onlyReviewFilter || item.review_chunks > 0)
     && librarySearchKey([item.standard_no, item.title, item.category, item.category_group, item.authority_level, item.scope_text, ...(item.health_issues ?? [])].filter(Boolean).join(' ')).includes(documentFilter)
@@ -1101,6 +1102,7 @@ function App({user}: {user: User}) {
       if (path === '/sources/seed') setNotice(result.duplicate ? '首批资料已在文件列表中。' : '已提交首批资料导入。')
       else if (result.duplicate) setNotice('相同文件已存在。可在列表中查看导入状态。')
       await refreshSources()
+      if (init.method === 'PATCH' && canMaintain) await refreshDocuments()
       return true
     } catch (cause) {showError(cause); return false}
   }
@@ -1810,8 +1812,8 @@ function App({user}: {user: User}) {
                   )}
                   <span>{item.category_group}</span>
                   {item.authority_level && <span>{item.authority_level}</span>}
-                  <span data-doc-status={item.status}>{item.status}</span>
-                  <span data-state={item.publication}>{publicationLabels[item.publication] ?? item.publication}</span>
+                  <span data-doc-status={item.status_as_of ?? item.status} title={`来源状态：${item.status}`}>{item.status_as_of ?? item.status}</span>
+                  <span data-state={item.publication}>入库状态：{publicationLabels[item.publication] ?? item.publication}</span>
                 </div>
               </div>
               {item.health_issues && item.health_issues.length > 0 && (
@@ -2473,7 +2475,7 @@ function ChunkReviewModal({target, onClose, onChanged}: {target: ChunkReviewTarg
                 <div className="resource-badges">
                   {chunk.review_reason
                     ? <span data-chunk-state="review">待核对隔离中</span>
-                    : <span data-state="published">{chunk.reviewed_by ? `已核对放行（${chunk.reviewed_by}）` : '正常参与检索'}</span>}
+                    : <span data-state="published">{chunk.reviewed_by ? `已核对放行（${chunk.reviewed_by}）` : '片段未隔离'}</span>}
                 </div>
               </div>
               {chunk.review_reason && <div className="chunk-review-alert">原待核对原因：{chunk.review_reason}</div>}

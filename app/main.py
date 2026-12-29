@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Thread
+from time import monotonic
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -38,7 +39,7 @@ from .search import (ELIGIBLE_DOC_FILTER_SQL, CHUNK_COLUMNS_SQL, EXPORT_JUMP_RE,
                      IMPLEMENTATION_QUESTION, INDICATOR_CHECK_QUESTION, METRIC_TOPIC, NONCOMPLIANCE_SIGNAL,
                      PRODUCT_TOPIC, extract_session_context, finalize_evidence_item, focus_terms,
                      format_catalog_inventory_answer, implementation_evidence, implementation_standard,
-                     is_case_lookup_question, is_hierarchical_overview_question, is_penalty_question, plan_query,
+                     is_case_lookup_question, is_hierarchical_overview_question, is_penalty_question, normalize_document_status, plan_query,
                      requires_standard_evidence, retrieve, retrieve_catalog_inventory, standard_references,
                      update_context_state, wants_statutory_penalty_rules)
 from .web_fallback import (allow_web_fallback, auto_web_fallback, is_allowed_web_domain, run_web_fallback,
@@ -206,6 +207,16 @@ SYSTEM = """你是通用问答助手，擅长调味品食品安全。直接回�
 """
 
 
+def advance_effective_documents(conn, as_of):
+    return conn.execute(
+        """UPDATE kb_document SET status='现行有效'
+           WHERE status='即将实施' AND effective_date <= %s
+             AND (publish_date IS NULL OR publish_date <= effective_date)
+             AND (withdrawn_date IS NULL OR withdrawn_date > %s)""",
+        (as_of, as_of),
+    ).rowcount
+
+
 def run_worker(pool, stop):
     if SEED_FILE.is_file():
         try:
@@ -213,9 +224,13 @@ def run_worker(pool, stop):
                 refresh_seed(conn, SEED_FILE.read_bytes())
         except Exception:
             log.exception("Could not update the indexed seed documents")
+    next_status_check = 0
     while not stop.is_set():
         try:
             with pool.connection() as conn:
+                if monotonic() >= next_status_check:
+                    advance_effective_documents(conn, datetime.now(ZoneInfo("Asia/Shanghai")).date())
+                    next_status_check = monotonic() + 60
                 source = conn.execute(
                     """UPDATE kb_source SET parse_status='processing'
                        WHERE id=(SELECT id FROM kb_source WHERE parse_status='pending' AND archived_at IS NULL
@@ -945,6 +960,8 @@ def attach_document_health(row: dict, as_of: date) -> dict:
     health = classify_document_health(row, as_of)
     return {
         **row,
+        "status_as_of": normalize_document_status(row.get("status"), row.get("effective_date"),
+                                                  row.get("withdrawn_date"), as_of),
         "health_grade": health["grade"],
         "health_issues": health["issues"],
         "health_issue_codes": health["issue_codes"],
@@ -982,7 +999,6 @@ def document_catalog(
                 SELECT * FROM catalog
                 WHERE (%s = '' OR category_group = %s)
                   AND (%s = '' OR COALESCE(authority_level, '') = %s)
-                  AND (%s = '' OR status = %s)
                   AND (NOT %s OR review_chunks > 0)
                   AND (%s = '' OR strpos(
                       translate(regexp_replace(lower(
@@ -1001,10 +1017,12 @@ def document_catalog(
                     WHEN '文献资料' THEN 7
                     ELSE 8 END,
                     COALESCE(NULLIF(standard_no, ''), title), id""",
-            (group_filter, group_filter, auth_filter, auth_filter, status_filter, status_filter,
+            (group_filter, group_filter, auth_filter, auth_filter,
              only_review, keyword, keyword),
         ).fetchall()
     enriched = [attach_document_health(row, today) for row in rows]
+    if status_filter:
+        enriched = [row for row in enriched if row["status_as_of"] == status_filter]
     if grade_filter:
         enriched = [row for row in enriched if row["health_grade"] == grade_filter]
     return enriched
@@ -1903,7 +1921,12 @@ def should_offer_web_fallback(
 
 
 def build_gap_payload(question: str, context_state: dict | None = None) -> tuple[str, str | None, str | None]:
-    sanitized = sanitize_web_query(question, context_state=context_state)
+    # The warning form includes a multi-product bulletin and generic examples after the case fields.
+    food = re.search(r"(?m)^- (?:涉事食品|涉及原料/品类)：([^\r\n]+)", question)
+    factor = re.search(r"(?m)^- (?:风险因素|风险线索)：([^\r\n]+)", question)
+    if food and factor:
+        question = f"{food[1]} {factor[1]}"
+    sanitized = sanitize_web_query(question, expand_terms=False)
     std = sanitized["standards"][0] if sanitized["standards"] else None
     topic = "、".join(sanitized["foods"][:3]) if sanitized["foods"] else None
     if sanitized["stripped_categories"]:

@@ -110,6 +110,22 @@ class KnowledgeBaseTests(unittest.TestCase):
         params = [call.args[1] for call in conn.execute.call_args_list[1:]]
         self.assertEqual([item[-5] for item in params], [["DBS62/021-2026"], ["GB2721-2026"]])
 
+    @patch("app.search.reranker_config", return_value={"enabled": False})
+    @patch("app.search.vectors", return_value=[[0.0]])
+    def test_vinegar_metric_question_recovers_table_from_label_hit(self, _vectors, _reranker):
+        from unittest.mock import MagicMock
+
+        conn = MagicMock()
+        conn.execute.return_value.fetchone.return_value = (1,)
+        label = {"id": "label", "standard_no": "GB 2719-2018", "title": "食品安全国家标准 食醋",
+                 "content": "预包装食醋的标签应标示总酸含量", "authority_level": "标准",
+                 "similarity": 0.9, "keyword_match": True, "term_hit": False, "scope_hit": False}
+        table = {**label, "id": "table", "content": "总酸（以乙酸计）：食醋 ≥ 3.5 g/100 mL，甜醋 ≥ 2.5 g/100 mL"}
+        for initial in ([label], [label, table]):
+            conn.execute.return_value.fetchall.side_effect = [initial, [table]]
+            result = retrieve(conn, "食醋总酸现行标准要求？", [], date(2026, 12, 29), False)
+            self.assertEqual([item["id"] for item in result], ["table", "label"])
+
     def test_focused_measurement_requires_the_term_and_value_in_the_cited_clause(self):
         evidence = [
             {"evidence_role": "术语命中", "content": "苯并[a]芘等应符合食品安全限值。另一指标为2 mg/kg。"},
@@ -1043,6 +1059,14 @@ class KnowledgeBaseTests(unittest.TestCase):
         self.assertEqual(normalize_gap_key("蚝油的防腐剂限量是多少？"), "topic:蚝油:防腐剂")
 
         conn = MagicMock()
+        self.assertIsNone(record_kb_gap(conn, "脱氢乙酸 保质期 过期"))
+        conn.execute.assert_not_called()
+        from app.main import build_gap_payload
+        sample, _, topic = build_gap_payload(
+            "- 涉事食品：酱油\n- 风险因素：山梨酸\n- 事件摘要：其他批次脱氢乙酸、超过保质期",
+            {"food": ["食醋"]},
+        )
+        self.assertEqual((sample, topic), ("酱油 山梨酸", "酱油"))
         conn.execute.return_value.fetchone.return_value = {
             "id": 7, "normalized_key": "std:GB2760-2024",
             "sample_question": "蚝油 GB 2760-2024 苯甲酸限量是多少？",

@@ -177,7 +177,7 @@ def _format_standard_display(raw_std: str) -> str:
     return f"{prefix} {body}"
 
 
-def sanitize_web_query(question: str, context_state: dict | None = None) -> dict:
+def sanitize_web_query(question: str, context_state: dict | None = None, *, expand_terms: bool = True) -> dict:
     """Strip all company/brand/batch/spec/measurement/goods-value details and emit safe generic terms only."""
     raw = (question or "").strip()
     stripped_categories: list[str] = []
@@ -226,7 +226,7 @@ def sanitize_web_query(question: str, context_state: dict | None = None) -> dict
             foods = [ctx_foods.strip()]
 
     metrics = list(dict.fromkeys(m.strip() for m in METRIC_TOPIC.findall(scrubbed) if m.strip()))
-    colloquial_exp, colloquial_matches = expand_colloquial_terms(scrubbed)
+    colloquial_exp, colloquial_matches = expand_colloquial_terms(scrubbed) if expand_terms else ([], {})
     for term in colloquial_matches:
         if term not in metrics and len(metrics) < 4:
             metrics.append(term)

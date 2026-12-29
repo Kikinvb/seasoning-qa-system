@@ -78,6 +78,8 @@ def record_kb_gap(
     )
     if not cleaned_question and not normalized_key and not std:
         return None
+    if not std and not topic and cleaned_question == "脱氢乙酸 保质期 过期":
+        return None
     key = (normalized_key or "").strip()[:180] or normalize_gap_key(
         cleaned_question, standard_no=std, product_topic=topic
     )

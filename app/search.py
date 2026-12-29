@@ -1580,8 +1580,6 @@ def expand_indicator_table_chunks(conn, selected, question, session_ctx, as_of, 
         for row in rows
         if row["id"] not in existing_ids
     ]
-    if not supplements:
-        return selected
     primary_selected = [
         item for item in selected
         if item.get("standard_no") in standard_nos and re.search(r"[≥≤]\s*\d|微生物限量|污染物限量", item.get("content", ""))
@@ -1745,7 +1743,8 @@ def retrieve(conn, question, prior, as_of, historical, *, context_state=None, pl
                 combined.append(item)
             return rerank_candidates(question, combined, top_k=10)
 
-    if not terms and INDICATOR_CHECK_QUESTION.search(question) and not case_mode:
+    metric_requirement = METRIC_TOPIC.search(question) and re.search(r"标准要求|限量|限值|最低|最高", question)
+    if not terms and (INDICATOR_CHECK_QUESTION.search(question) or metric_requirement) and not case_mode:
         merged = expand_indicator_table_chunks(conn, merged, question, session_ctx, as_of, historical)
         return rerank_candidates(question, merged, top_k=12)
 

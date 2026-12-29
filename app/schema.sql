@@ -148,3 +148,8 @@ CREATE TABLE IF NOT EXISTS kb_gap_log (
 );
 CREATE INDEX IF NOT EXISTS kb_gap_log_status_hits_idx
     ON kb_gap_log(status, hit_count DESC, last_seen_at DESC);
+
+-- Retain the known malformed keyword-only sample for audit, outside the open backlog.
+UPDATE kb_gap_log SET status='ignored'
+WHERE status='open' AND standard_no IS NULL AND product_topic IS NULL
+  AND trim(regexp_replace(sample_question, '[[:space:]]+', ' ', 'g'))='脱氢乙酸 保质期 过期';
