@@ -747,11 +747,6 @@ function DashboardFeed({
           </h1>
           <p>从新闻中发现风险，让关注更有依据。</p>
         </div>
-        <div className="page-actions">
-          <span className="muted">
-            <Clock3 size={15} /> 每 {data.intervalHours || 24} 小时自动采集
-          </span>
-        </div>
       </div>
       <section className="feed">
         <div className="section-heading">
@@ -1192,15 +1187,6 @@ const INITIAL_DAY_OPTIONS = [
   { value: 730, label: '近 730 天（两年回溯）' },
 ];
 
-const MAX_ARTICLE_OPTIONS = [
-  { value: 3, label: '每源最多 3 篇（极速试采）' },
-  { value: 5, label: '每源最多 5 篇（快速试采）' },
-  { value: 10, label: '每源最多 10 篇' },
-  { value: 15, label: '每源最多 15 篇（默认推荐）' },
-  { value: 20, label: '每源最多 20 篇' },
-  { value: 50, label: '每源最多 50 篇' },
-];
-
 function factorTagClass(category?: string) {
   switch (category) {
     case '境外监管通报':
@@ -1228,7 +1214,6 @@ type CollectionSource = {
 function CollectionSources({
   sources,
   initialDays,
-  maxArticlesPerSource,
   busy,
   onChange,
   onCrawlerOptionChange,
@@ -1236,10 +1221,9 @@ function CollectionSources({
 }: {
   sources: CollectionSource[];
   initialDays: number;
-  maxArticlesPerSource: number;
   busy: boolean;
   onChange: (sources: CollectionSource[]) => void;
-  onCrawlerOptionChange: (patch: { initialDays?: number; maxArticlesPerSource?: number }) => void;
+  onCrawlerOptionChange: (patch: { initialDays?: number }) => void;
   onSave: () => void;
 }) {
   const [editor, setEditor] = useState<{ index: number; name: string; url: string; factorCategory: string } | null>(null);
@@ -1263,24 +1247,6 @@ function CollectionSources({
               <option value={initialDays}>近 {initialDays} 天</option>
             )}
             {INITIAL_DAY_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          单源单轮最大新采集分析篇数
-          <select
-            aria-label="单源单轮最大分析篇数"
-            value={maxArticlesPerSource}
-            disabled={busy}
-            onChange={(e) => onCrawlerOptionChange({ maxArticlesPerSource: Number(e.target.value) })}
-          >
-            {MAX_ARTICLE_OPTIONS.some((o) => o.value === maxArticlesPerSource) ? null : (
-              <option value={maxArticlesPerSource}>每源最多 {maxArticlesPerSource} 篇</option>
-            )}
-            {MAX_ARTICLE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
@@ -1401,7 +1367,6 @@ function Admin({ notify }: { notify: (s: string) => void }) {
           ? { crawler: {
               sources: settings.sourceStatus.filter((source: CollectionSource) => source.enabled).map((source: CollectionSource) => source.url),
               initialDays: settings.crawler?.initialDays ?? 3,
-              maxArticlesPerSource: settings.crawler?.maxArticlesPerSource ?? 15,
               catalog: settings.sourceStatus.map(({ url, name, factorCategory }: CollectionSource) => ({ url, name, factorCategory })),
             } }
           : { prompt: settings.prompt.content },
@@ -1846,13 +1811,11 @@ function Admin({ notify }: { notify: (s: string) => void }) {
               <span className="tag green">多来源逐篇分析</span>
             </div>
             <p className="muted">
-              自动采集周期：24
-              小时。默认首次覆盖近 3 天（72 小时），也支持按需调整手动回溯时间窗与单源单轮最大分析篇数；后续自动采集从上次成功截止时刻增量推进。
+              手动采集默认覆盖近 3 天（72 小时），可按需调整回溯时间窗。
             </p>
             <CollectionSources
               sources={settings.sourceStatus}
               initialDays={settings.crawler?.initialDays ?? 3}
-              maxArticlesPerSource={settings.crawler?.maxArticlesPerSource ?? 15}
               busy={busy}
               onChange={(sourceStatus) => setSettings((current: any) => ({ ...current, sourceStatus }))}
               onCrawlerOptionChange={(patch) =>

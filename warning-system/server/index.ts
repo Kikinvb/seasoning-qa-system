@@ -9,7 +9,6 @@ const server = app.listen(Number(process.env.PORT || 3000), process.env.HOST || 
   console.log(
     `食品安全预警系统：http://${process.env.HOST || '127.0.0.1'}:${process.env.PORT || 3000}`,
   );
-  if (process.env.SCHEDULER_ENABLED !== 'false') worker.start();
 });
 async function shutdown() {
   server.close();

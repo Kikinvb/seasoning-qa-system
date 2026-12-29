@@ -62,15 +62,14 @@ git clone https://github.com/Kikinvb/seasoning-qa-system.git
 cd seasoning-qa-system
 ```
 
-准备本地环境文件和两服务共用的签名密钥。预警首次启动时关闭自动采集，便于先做人工试采。
+准备本地环境文件和两服务共用的签名密钥。预警采集由管理员在任务中心手动发起。
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 if (-not (Test-Path .model.env)) { Copy-Item .model.env.example .model.env }
 
 if (-not (Test-Path warning-system/.env)) {
-  (Get-Content warning-system/.env.example) -replace '^SCHEDULER_ENABLED=.*$', 'SCHEDULER_ENABLED=false' |
-    Set-Content -LiteralPath warning-system/.env -Encoding ascii
+  Copy-Item warning-system/.env.example warning-system/.env
 }
 
 if (-not (Test-Path .warning-secret)) {
@@ -120,14 +119,14 @@ docker compose -f compose.yaml -f compose.warning.yaml ps
 
 1. 系统按正文去重，解析可读取的 PDF、Excel 附件，向模型提供新闻标题、原文发布时间、正文及可用的知识库参考。新闻材料中的指令不参与系统配置。
 2. 模型按产品、企业和批次拆分风险对象，给出分级依据。红色正式预警针对有明确结论的抽检、召回、退运或查处事件。黄色参考提醒针对灾害、投诉或曝光等待核实线索。无需预警的文章留在后台供抽检。
-3. 程序逐条核对原文证据。产品、企业、批次和风险因素须对应同一句或同一行，可识别的表格还会按表头检查列。分级与证据冲突、字段错配或归属不明时，该对象不发布。管理人员可在任务中心查看失败原因。整篇失败可单篇重试，部分失败时已通过校验的对象照常发布。
+3. 模型根据正文和附件判断是否需要预警，并按原文生成内容。需要预警的文章按模型判断发布。模型接口或输出解析失败时，管理员可在失败暂存区单篇重试。
 4. 事件摘要按当前产品及其风险因素生成。详情分别标注预警发布时间、原文发布日期以及有依据的事件和生产日期。购进、订单等日期保留在批次或范围中。调味品标签结合模型判断与产品名称规则生成。
 
 问答首页和预警动态默认分别取红色、黄色最新 **100 条**，合计最多 200 条。两类按预警发布时间独立排序，某一类较早的消息不会被另一类挤掉。预警动态可筛选日期、切换颜色并加载更早消息。数量统计包含尚未加载的历史记录。
 
 ## 两种采集流程
 
-- **风险预警**在系统内运行。管理员在「预警管理 → 采集配置」启用所需来源，再到「任务中心」手动试采。试采确认后，可在 `warning-system/.env` 设置 `SCHEDULER_ENABLED=true`，重建或重启预警服务。普通用户从主界面查看已发布预警。
+- **风险预警**在系统内运行。管理员在「预警管理 → 采集配置」启用所需来源，再到「任务中心」手动试采。普通用户从主界面查看已发布预警。
 - **独立资料采集**在 `data_collection/` 中运行。核对食品伙伴网采集结果后，可将完整 UTF-8 CSV 通过管理员接口 `PUT /api/sources/collections/{collection_key}` 提交为草稿。同一批次内容去重，内容更新会刷新草稿。审核发布后才替换原发布版。 [采集操作与接入格式](data_collection/README.md#对接问答知识库)
 
 ## 开发、更新与排查

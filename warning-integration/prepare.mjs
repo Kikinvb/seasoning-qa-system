@@ -18,14 +18,11 @@ edit('server/app.ts', [
   ["import express from 'express';", "import express from 'express';\nimport { installIdentity } from './identity.js';"],
   ["  const failures = new Map", "  installIdentity(app, db);\n  const failures = new Map"],
   ["    const token = (req.headers.cookie || '')", "    if (req.user) return next();\n    const token = (req.headers.cookie || '')"],
-  ['      crawlState: crawlState(db),', "      crawlState: crawlState(db),\n      schedulerEnabled: process.env.SCHEDULER_ENABLED !== 'false',"],
 ]);
 
 edit('src/tasks.tsx', [
   ["fetch('/api' + path)", "fetch('/api/warning' + path)"],
   ["value.error || '加载失败'", "value.error || value.detail || '加载失败'"],
-  ['<p>自动采集：每 24 小时 · 下次计划：{full(state?.nextRunAt)}</p>',
-    "<p>{overview?.schedulerEnabled === false ? '自动采集已关闭，可手动发起试采。' : '自动采集：每 24 小时 · 下次计划：' + full(state?.nextRunAt)}</p>"],
 ]);
 
 edit('server/pipeline.ts', [
@@ -74,7 +71,6 @@ edit('src/main.tsx', [
   ["          </section>\n        </div>\n      )}\n      {tab === 'users'", "          </section>}\n        </div>\n      )}\n      {tab === 'users'"],
   ['          <span className="eyebrow">SAFETY INTELLIGENCE / 风险动态</span>\n          <h1>\n            食品安全预警\n            <span className="live">\n              <i /> 实时关注\n            </span>\n          </h1>\n          <p>从新闻中发现风险，让关注更有依据。</p>',
     '          <h1>调味品安全风险监测预警</h1>\n          <p>查看已发布的风险预警、涉及产品及原文来源。</p>'],
-  ['每 {data.intervalHours || 24} 小时自动采集', '采集间隔设置：{data.intervalHours || 24} 小时'],
   ['近期预警动态 <span>RECENT ALERTS</span>', '近期风险预警'],
   ['            <p>聚焦具体对象，关注风险变化</p>\n', ''],
   ["  const [autoScroll, setAutoScroll] = useState(true);", "  const [autoScroll, setAutoScroll] = useState(false);"],

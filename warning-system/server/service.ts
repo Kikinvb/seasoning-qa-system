@@ -4,7 +4,7 @@ import { DEFAULT_PROMPT, V1_PROMPT_MARKER } from './prompt.js';
 import { requestAnalysis } from './model.js';
 import { DEFAULT_SOURCES, fetchHtml } from './crawler.js';
 import { SOURCE_DEFINITIONS, sourceFactorCategory } from './source-registry.js';
-import { createTask, executeTask, taskProgress, automaticDue, refreshSchedule, saveCrawlState, crawlState, configuredInitialDays, type TaskOverrides } from './collection.js';
+import { createTask, executeTask, taskProgress, refreshSchedule, saveCrawlState, crawlState, configuredInitialDays, type TaskOverrides } from './collection.js';
 import { pipelineSchema, pause } from './pipeline.js';
 export function setSetting(db:DB,key:string,value:unknown){run(db,'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',key,JSON.stringify(value));}
 export const config=(db:DB)=>JSON.parse(one(db,"SELECT value FROM settings WHERE key='crawler'")!.value);
@@ -46,7 +46,7 @@ export function initialize(db:DB){
     run(db,'DELETE FROM locks');
     const old=one(db,"SELECT value FROM settings WHERE key='crawler'");
     const previous=old?JSON.parse(old.value).sources:[];
-    setSetting(db,'crawler',{intervalHours:24,initialDays:3,maxArticlesPerSource:15,sources:[...new Set([...previous,...DEFAULT_SOURCES])]});
+    setSetting(db,'crawler',{intervalHours:24,initialDays:3,sources:[...new Set([...previous,...DEFAULT_SOURCES])]});
     saveCrawlState(db,{initialized:false,lastSuccessEnd:null,nextRunAt:now(),initialDays:3});
     run(db,'INSERT INTO prompts(content,created_at) VALUES(?,?)',DEFAULT_PROMPT,now());
     for(const version of [2,3,4,5])run(db,'INSERT OR IGNORE INTO migrations VALUES(?,?)',version,now());
@@ -91,7 +91,6 @@ export function initialize(db:DB){
         ...current,
         intervalHours:current.intervalHours||24,
         initialDays:current.initialDays??3,
-        maxArticlesPerSource:current.maxArticlesPerSource??15,
         sources:nextSources,
         ...(Array.isArray(current.catalog)?{catalog:mergedCatalog}:{}),
       });
@@ -120,13 +119,11 @@ export function initialize(db:DB){
 }
 export class Worker {
   busy=false; jobId?:number;
-  private timer?:ReturnType<typeof setInterval>;private active?:Promise<void>;private owner=randomUUID();private stopping=false;
+  private active?:Promise<void>;private owner=randomUUID();private stopping=false;
   constructor(public db:DB,private fetcher=fetchHtml,private analyzer=requestAnalysis,private clock=now){}
-  start(){this.stopping=false;this.timer=setInterval(()=>this.tick(),60000);this.tick();}
-  async stop(){this.stopping=true;if(this.timer)clearInterval(this.timer);await this.active;}
+  async stop(){this.stopping=true;await this.active;}
   canAnalyze(){return this.analyzer!==requestAnalysis||!!process.env.MODEL_API_KEY;}
   hasUnfinishedTask(){return !!one(this.db,"SELECT id FROM jobs WHERE status IN ('running','interrupted') LIMIT 1");}
-  tick(){if(!this.busy&&!this.stopping&&(this.hasUnfinishedTask()||automaticDue(this.db,this.clock())))this.launch('scheduled');}
   private acquire(){
     if(this.busy||this.stopping)return false;
     return transaction(this.db,()=>{
@@ -136,8 +133,7 @@ export class Worker {
   }
   private release(){run(this.db,"DELETE FROM locks WHERE name='worker' AND owner=?",this.owner);}
   launch(kind='manual',retryId?:number,overrides?:TaskOverrides){
-    if(!['manual','scheduled','retry'].includes(kind))return false;
-    if(kind==='scheduled'&&!this.hasUnfinishedTask()&&!automaticDue(this.db,this.clock()))return false;
+    if(!['manual','retry'].includes(kind))return false;
     if(kind==='retry'&&(this.hasUnfinishedTask()||!retryId||!one(this.db,"SELECT id FROM pipeline_items WHERE id=? AND status='failed' AND trim(body)<>''",retryId)))return false;
     if(!this.canAnalyze()||!this.acquire())return false;
     try {
@@ -146,7 +142,6 @@ export class Worker {
       if(!id){
         let ids:number[]|undefined;
         if(kind==='retry'){ids=[retryId!];kind='model_retry';}
-        if(kind==='scheduled'&&!automaticDue(this.db,this.clock())){this.release();return false;}
         id=createTask(this.db,kind,ids,this.clock(),false,overrides);
       }
       this.runActive(id);return true;

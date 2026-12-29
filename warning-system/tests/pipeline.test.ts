@@ -4,7 +4,7 @@ import { openDatabase,all,one,run,now } from '../server/db.js';
 import {initialize,Worker,setSetting} from '../server/service.js';
 import {automaticDue,createTask,executeTask,taskProgress,crawlState,refreshSchedule,DAY} from '../server/collection.js';
 import {stageArticle,analyzeStaged,attachmentText} from '../server/pipeline.js';
-import {validateAnalysis} from '../server/model.js';
+import {parseAnalysis} from '../server/model.js';
 import {fetchKbReferences} from '../server/kb.js';
 import {SOURCE_DEFINITIONS,sourceFactorCategory} from '../server/source-registry.js';
 import {extractListing,extractArticle,canonicalUrl} from '../server/crawler.js';
@@ -79,15 +79,6 @@ test('初始化仅允许管理员确认后执行，清空业务数据并保留�
 });
 
 
-test('生产者优先，销售方不能冒充生产者，生产日期不作事件日期',()=>{
-  const evidence='标称甲厂2025年7月23日生产的辣椒酱，山梨酸超标，销售单位为乙店。';
-  const item={...warning.alerts[0],food:'辣椒酱',company:'甲厂',region:'',productionDate:'2025年7月23日',
-    factor:'山梨酸超标',evidenceType:'抽检',decisionBasis:'抽检不合格通报',evidence};
-  const parse=(change:object)=>validateAnalysis({...warning,alerts:[{...item,...change}]},evidence);
-  assert.equal(parse({}).alerts[0].company,'甲厂');
-  assert.throws(()=>parse({company:'乙店'}),/生产企业/);
-  assert.throws(()=>parse({eventDate:item.productionDate,productionDate:''}),/生产日期/);
-});
 test('失败提示只分采集与模型分析两类，旧记录细项合并且保留正确单位',()=>{
  assert.deepEqual(failureTotals({pageFailed:2,readFailed:3,dateUnknown:1,modelFailed:4}),{collection:6,analysis:4});
  assert.deepEqual(failureTotals({collectionFailed:5,pageFailed:2,modelFailed:1}),{collection:5,analysis:1});
@@ -95,7 +86,7 @@ test('失败提示只分采集与模型分析两类，旧记录细项合并且�
  assert.equal(failureLabel('failed'),'模型分析失败');assert.equal(failureLabel('pending'),undefined);
 });
 
-test('同名不同批次独立核对，错误对象隔离，保留有效对象与原始发布日期',async()=>{
+test('同名不同批次分别发布，支持跨句证据并保留原始发布日期',async()=>{
   const d=db();
   const make=(company:string,batch:string,factor:string)=>({
     ...warning.alerts[0], evidenceType:'抽检',decisionBasis:'监管抽检通报不合格',
@@ -105,9 +96,7 @@ test('同名不同批次独立核对，错误对象隔离，保留有效对象�
   const a=make('甲商行','购进日期为2025年8月4日','噻虫胺超标');
   const b=make('乙商行','购进日期为2025年8月1日','铅超标');
   const news=a.evidence+'\n'+b.evidence;
-  const input={...warning,alerts:[a,b,{...a,company:b.company},{...a,batch:b.batch},
-    {...a,factor:b.factor},{...a,evidence:news,factor:b.factor},{...a,productionDate:'2025年8月4日'},
-    {...a,evidenceType:'投诉'},{...a,food:'荔枝'},{food:'缺失字段'}]};
+  const input={...warning,alerts:[{...a,evidence:news},b]};
   const id=stageArticle(d,article(news),'https://news.foodmate.net/2026/11/11.html',one(d,'SELECT MAX(id) id FROM prompts')!.id).id;
   const r=await analyzeStaged(d,id,async(_p,_b,_f,_k,meta)=>{
     assert.equal(meta?.title,'固定验证样例');
@@ -116,25 +105,12 @@ test('同名不同批次独立核对，错误对象隔离，保留有效对象�
   });
   assert.equal(r.status,'warning');
   const saved=all(d,'SELECT payload FROM alerts ORDER BY id').map(row=>JSON.parse(row.payload));
-  assert.deepEqual(saved.map(v=>[v.company,v.batch,v.factor,v.seasoning]),[a,b].map(v=>[v.company,v.batch,v.factor,true]));
-  assert.equal(JSON.parse(one(d,'SELECT result FROM analyses')!.result).rejected.length,8);
-  assert.equal(failureCounts(d).analysis,1);
-  assert.match(one(d,'SELECT error FROM pipeline_items')!.error,/第3项.*company/);
+  assert.deepEqual(saved.map(v=>[v.company,v.batch,v.factor,v.seasoning]),[a,b].map(v=>[v.company,v.batch,v.factor,false]));
+  assert.equal(failureCounts(d).analysis,0);
+  assert.equal(one(d,'SELECT error FROM pipeline_items')!.error,null);
   d.close();
 });
 
-test('抽检表格锁定生产者、产品、日期和不合格项目，同句多对象拒绝串项',()=>{
-  const row='甲厂 | 乙店 | 酱油 | 2025-01-01 | 氨基酸态氮';
-  const header='标称生产企业名称 | 被抽样单位名称 | 样品名称 | 生产日期 | 不合格项目';
-  const a={...warning.alerts[0],food:'酱油',company:'甲厂',region:'',productionDate:'2025-01-01',
-    factor:'氨基酸态氮',evidenceType:'抽检',decisionBasis:'抽检不合格名单',evidence:row};
-  const parse=(change:object)=>validateAnalysis({...warning,alerts:[{...a,...change}]},header+'\n'+row);
-  assert.equal(parse({}).alerts[0].seasoning,true);
-  assert.throws(()=>parse({company:'乙店'}),/企业列/);
-  assert.throws(()=>parse({factor:'酱油'}),/不合格项目/);
-  const evidence='甲厂生产的酱油铅超标，乙厂生产的食醋苯甲酸超标。';
-  assert.throws(()=>validateAnalysis({...warning,alerts:[{...a,productionDate:'',evidence,factor:'苯甲酸超标'}]},evidence),/多个对象/);
-});
 test('新增待判定=采集新闻-采集失败-去重，三行统计在失败和重复并存时一致',()=>{
  const d=db();const job=createTask(d,'manual',undefined,END);
  run(d,"UPDATE task_pages SET status='failed' WHERE job_id=?",job);
@@ -183,27 +159,9 @@ test('失败源保留缺口，但不会在24小时内提前新建自动任务',a
  assert.deepEqual(all(d,'SELECT url FROM job_sources WHERE job_id=? ORDER BY rowid',next).map(s=>s.url),[ROOT,other]);
  assert.equal(one(d,'SELECT window_start FROM job_sources WHERE job_id=? AND url=?',next,other)!.window_start,new Date(Date.parse(END)-3*DAY).toISOString());d.close();
 });
-test('统一24小时调度：配置保存、重复tick及重启不新增任务，到期和离线补采只各运行一次',async()=>{
- const d=db();let clock=END;const fetcher=async()=>'<div>暂无新闻</div>';const worker=new Worker(d,fetcher,async()=>noWarning,()=>clock);
- try{
-  worker.tick();worker.tick();await idle(worker);assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);
-  clock=new Date(Date.parse(END)+600000).toISOString();setSetting(d,'crawler',{intervalHours:24,sources:[ROOT,'https://www.cfsn.cn/news/2037.html']});refreshSchedule(d,clock);
-  worker.tick();await idle(worker);assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);assert.equal(crawlState(d).nextRunAt,new Date(Date.parse(END)+DAY).toISOString());
-  const restarted=new Worker(d,fetcher,async()=>noWarning,()=>clock);restarted.start();await idle(restarted);await restarted.stop();assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);
-  clock=new Date(Date.parse(END)+DAY-1).toISOString();worker.tick();assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);
-  clock=new Date(Date.parse(END)+DAY).toISOString();worker.tick();worker.tick();await idle(worker);assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,2);
-  const newSource=one(d,'SELECT * FROM job_sources WHERE job_id=2 AND url=?','https://www.cfsn.cn/news/2037.html')!;assert.equal(newSource.window_start,new Date(Date.parse(clock)-3*DAY).toISOString());
-  clock=new Date(Date.parse(END)+4*DAY).toISOString();worker.tick();await idle(worker);worker.tick();assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,3);
-  const catchup=one(d,'SELECT * FROM job_sources WHERE job_id=3 AND url=?',ROOT)!;assert.equal(catchup.window_start,new Date(Date.parse(END)+DAY).toISOString());assert.equal(catchup.window_end,clock);
- }finally{await worker.stop();d.close();}
-});
-test('手动采集明确记为manual，后续自动采集从手动开始时刻计24小时',async()=>{
- const d=db();let clock=END;const worker=new Worker(d,async()=>'<div>暂无新闻</div>',async()=>noWarning,()=>clock);
- try{worker.tick();await idle(worker);clock=new Date(Date.parse(END)+3600000).toISOString();assert.ok(worker.launch());await idle(worker);assert.equal(one(d,'SELECT kind FROM jobs WHERE id=2')!.kind,'manual');assert.equal(crawlState(d).nextRunAt,new Date(Date.parse(clock)+DAY).toISOString());worker.tick();assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,2);}finally{await worker.stop();d.close();}
-});
 test('恢复未完成任务复用任务编号，结束记录不再重复显示完成阶段',async()=>{
  const d=db();const id=createTask(d,'scheduled',undefined,END);run(d,"UPDATE jobs SET status='interrupted' WHERE id=?",id);let clock=new Date(Date.parse(END)+600000).toISOString();const worker=new Worker(d,async()=>'<div>暂无新闻</div>',async()=>noWarning,()=>clock);
- try{worker.tick();await idle(worker);assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);assert.equal(one(d,'SELECT status FROM jobs WHERE id=?',id)!.status,'completed');assert.equal(crawlState(d).lastRunAt,END);}finally{await worker.stop();d.close();}
+ try{assert.ok(worker.launch());await idle(worker);assert.equal(one(d,'SELECT COUNT(*) n FROM jobs')!.n,1);assert.equal(one(d,'SELECT status FROM jobs WHERE id=?',id)!.status,'completed');assert.equal(crawlState(d).lastRunAt,END);}finally{await worker.stop();d.close();}
  for(const status of ['completed','partial_failed','failed'])assert.equal(taskPhase({status,summary:JSON.stringify({phase:'finished'})}),null);
  assert.equal(taskTitle({kind:'maintenance'}),'维护补采（历史）');assert.equal(taskTitle({kind:'configuration'}),'配置触发（历史）');assert.equal(taskTitle({kind:'scheduled',summary:JSON.stringify({trigger:'initial'})}),'首次采集');
 });
@@ -230,13 +188,13 @@ test('失败不入新闻库，暂存正文并支持单篇重试',async()=>{
  assert.ok(one(d,'SELECT body FROM pipeline_items WHERE id=?',id)!.body);
  const worker=new Worker(d,async()=>'',async()=>warning as any);assert.ok(worker.launch('retry',id));await worker.stop();assert.equal(one(d,'SELECT status FROM pipeline_items WHERE id=?',id)!.status,'warning');d.close();
 });
-test('一篇多对象、多分类；非法分类或编造证据不能发布',async()=>{
- const d=db();const input={...warning,alerts:[warning.alerts[0],{...warning.alerts[0],food:'日本草莓',factor:'涉事产品退运',risks:[{category:'other',subtype:'其他风险',note:'仍需原文支持'}]}]};
+test('一篇多对象、多分类；可选字段有误时仍发布并清除无原文依据的引文',async()=>{
+ const d=db();const input={...warning,alerts:[{...warning.alerts[0],evidence:'不存在的引文',company:'原文没有的企业'},{...warning.alerts[0],food:'日本草莓',factor:'涉事产品退运',risks:[{category:'other',subtype:'其他风险',note:'仍需原文支持'}]}]};
  const id=stageArticle(d,article(),'https://news.foodmate.net/2026/11/1.html',one(d,'SELECT MAX(id) id FROM prompts')!.id).id;await analyzeStaged(d,id,async()=>input as any);
  assert.equal(one(d,'SELECT COUNT(*) n FROM news')!.n,1);assert.equal(one(d,'SELECT COUNT(*) n FROM alerts')!.n,2);
  assert.deepEqual(JSON.parse(one(d,'SELECT categories FROM news')!.categories),['chemical','other']);
- assert.throws(()=>validateAnalysis({...warning,alerts:[{...warning.alerts[0],risks:[{category:'bad',subtype:'x',note:'x'}]}]},body));
- assert.throws(()=>validateAnalysis({...warning,alerts:[{...warning.alerts[0],evidence:'不存在的草莓原文证据'}]},body));d.close();
+ assert.equal(parseAnalysis({...warning,alerts:[{...warning.alerts[0],risks:[{category:'bad'}]}]},body).alerts[0].risks[0].category,'other');
+ assert.equal(parseAnalysis({...warning,alerts:[{evidence:'不存在的草莓原文证据'}]},body).alerts[0].evidence,'');d.close();
 });
 test('来源独立成功检查点，正文缺失/时间不明不能误记无预警',async()=>{
  const d=db();setSetting(d,'crawler',{intervalHours:24,sources:[ROOT,'https://www.cfsn.cn/news/2037.html']});const id=createTask(d,'manual',undefined,END);
@@ -513,7 +471,7 @@ test('知识库法规标准参考联动与未配置/异常平稳降级', async (
   }
 });
 
-test('多因素采集源分类覆盖、可配置回溯窗口与单源单轮最大篇数上限', async () => {
+test('多因素采集源分类覆盖、可配置回溯窗口与跨页全量采集', async () => {
   const categories = new Set(SOURCE_DEFINITIONS.map((s) => s.factorCategory));
   for (const expected of ['境外监管通报', '气象环境因素', '投诉舆情反馈', '监督抽检通告', '行业综合资讯'] as const) {
     assert.ok(categories.has(expected), `缺少分类 ${expected}`);
@@ -542,126 +500,18 @@ test('多因素采集源分类覆盖、可配置回溯窗口与单源单轮最�
     jobId,
     async (url: string) =>
       url === ROOT
-        ? `${list([1, 2, 3, 4])}<a href="/guonei/2.html">下一页</a>`
-        : html(`样品编号${url}的草莓检出农药残留超标，日本草莓检出残留农药不合格，涉事产品退运。`),
+        ? `${list(Array.from({length: 16}, (_, index) => index + 1))}<a href="/guonei/2.html">下一页</a>`
+        : url.endsWith('/guonei/2.html') ? list([17,18]) : html(`样品编号${url}的草莓检出农药残留超标，日本草莓检出残留农药不合格，涉事产品退运。`),
     async () => {
       analyzedCount++;
       return noWarning;
     },
   );
-  assert.equal(analyzedCount, 2);
-  assert.equal(one(d, 'SELECT COUNT(*) n FROM task_pages WHERE job_id=?', jobId)!.n, 1);
+  assert.equal(analyzedCount, 18);
+  assert.equal(one(d, 'SELECT COUNT(*) n FROM task_pages WHERE job_id=?', jobId)!.n, 2);
   d.close();
 });
 
-
-test('方案B红黄两档校验：formal保持逐字匹配food，advisory允许空企业批次但严防编造与缺风险提示', () => {
-  const weatherBody =
-    '近期贵州遵义部分主产区遭遇持续强降雨，辣椒采收晾晒受阻，农户反映部分鲜椒出现受潮发霉迹象，业内提醒调味品企业加强原料水分及霉变挑拣。';
-  const validAdvisory = {
-    shouldWarn: true,
-    summary: '贵州遵义持续强降雨导致辣椒采收受阻并出现受潮发霉线索。',
-    alerts: [
-      {
-        alertTier: 'advisory',
-        advisoryReason: '尚无官方抽检批次，但产区持续暴雨易诱发辣椒霉变及黄曲霉毒素风险，需提前入厂筛查。',
-        food: '辣椒',
-        region: '贵州遵义',
-        company: '',
-        batch: '',
-        evidenceType: '灾害', decisionBasis: '产区强降雨线索',
-        factor: '辣椒采收晾晒受阻，农户反映部分鲜椒出现受潮发霉迹象',
-        impact: '可能带来辣椒原料受潮霉变及毒素隐患',
-        advice: '加强来料水分与霉菌毒素排查',
-        evidence: '近期贵州遵义部分主产区遭遇持续强降雨，辣椒采收晾晒受阻，农户反映部分鲜椒出现受潮发霉迹象',
-        seasoning: true,
-        risks: [{ category: 'biological', subtype: '原料受潮霉变风险', note: '早期气象线索，尚未实锤' }],
-      },
-    ],
-  };
-  const parsed = validateAnalysis(validAdvisory, weatherBody);
-  assert.equal(parsed.alerts[0].alertTier, 'advisory');
-  assert.match(parsed.alerts[0].advisoryReason, /黄曲霉毒素/);
-
-  // 黄色参考提醒：编造不存在于原文的 evidence 必须拦截
-  assert.throws(
-    () =>
-      validateAnalysis(
-        {
-          ...validAdvisory,
-          alerts: [{ ...validAdvisory.alerts[0], evidence: '经抽检贵州辣椒黄曲霉毒素超标5倍' }],
-        },
-        weatherBody,
-      ),
-    /原文/,
-  );
-
-  // 黄色参考提醒：编造原文不存在的食品/原料名必须拦截
-  assert.throws(
-    () =>
-      validateAnalysis(
-        {
-          ...validAdvisory,
-          alerts: [{ ...validAdvisory.alerts[0], food: '八角' }],
-        },
-        weatherBody,
-      ),
-    /食品或原料名称缺少原文支持/,
-  );
-
-  // 黄色参考提醒：缺少或敷衍 advisoryReason 必须拦截
-  assert.throws(
-    () =>
-      validateAnalysis(
-        {
-          ...validAdvisory,
-          alerts: [{ ...validAdvisory.alerts[0], advisoryReason: '' }],
-        },
-        weatherBody,
-      ),
-    /advisoryReason/,
-  );
-  assert.throws(
-    () =>
-      validateAnalysis(
-        {
-          ...validAdvisory,
-          alerts: [{ ...validAdvisory.alerts[0], advisoryReason: '注意防范' }],
-        },
-        weatherBody,
-      ),
-    /advisoryReason/,
-  );
-
-  // 红色正式预警：必须继续严格要求 evidence 逐字包含 food
-  assert.throws(
-    () =>
-      validateAnalysis(
-        {
-          shouldWarn: true,
-          summary: '测试正式预警严格校验',
-          alerts: [
-            {
-              alertTier: 'formal',
-              advisoryReason: '',
-              evidenceType: '抽检', decisionBasis: '测试抽检结论', food: '鲜椒',
-              region: '贵州遵义',
-              company: '',
-              batch: '',
-              factor: '抽检不合格',
-              impact: '',
-              advice: '',
-              evidence: '近期贵州遵义部分主产区遭遇持续强降雨，辣椒采收晾晒受阻',
-              seasoning: true,
-              risks: [{ category: 'biological', subtype: '霉变', note: '测试' }],
-            },
-          ],
-        },
-        weatherBody,
-      ),
-    /食品名称匹配/,
-  );
-});
 
 test('方案B流水线落库、no_warning留存回归、存量默认formal兼容与按tier筛选独立未读数', async () => {
   const d = db();

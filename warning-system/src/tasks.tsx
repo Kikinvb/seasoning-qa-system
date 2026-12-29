@@ -121,7 +121,6 @@ export function TaskCenter({ overview, busy, onCollect, onInitialize }: Props) {
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [load, overview?.jobs?.[0]?.id, overview?.busy]);
-  const state = overview?.crawlState;
   const active = overview?.jobs?.find((j: any) => j.status === 'running');
   return (
     <>
@@ -165,7 +164,6 @@ export function TaskCenter({ overview, busy, onCollect, onInitialize }: Props) {
           </form>
         </dialog>
         <div className="task-schedule">
-          <p>自动采集：每 24 小时 · 下次计划：{full(state?.nextRunAt)}</p>
           <p>
             各网站的首次／增量采集标记及时间范围，请在“任务详情”中查看。
           </p>

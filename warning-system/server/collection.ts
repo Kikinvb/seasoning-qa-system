@@ -14,10 +14,6 @@ export function configuredInitialDays(cfg:any) {
   const value=Number(cfg?.initialDays);
   return Number.isFinite(value)&&value>=1&&value<=730?Math.round(value):INITIAL_DAYS;
 }
-export function configuredMaxArticles(cfg:any) {
-  const value=Number(cfg?.maxArticlesPerSource);
-  return Number.isFinite(value)&&value>=1&&value<=500?Math.round(value):0;
-}
 export function automaticDue(db:DB,at=now()) {
   if (!JSON.parse(one(db,"SELECT value FROM settings WHERE key='crawler'")!.value).sources.length) return false;
   const state=crawlState(db);
@@ -39,7 +35,7 @@ export function refreshSchedule(db:DB,at=now()) {
   for(const s of states)run(db,'UPDATE source_states SET next_run_at=? WHERE url=?',nextRunAt,s.url);
   return next;
 }
-export type TaskOverrides={lookbackDays?:number;maxArticlesPerSource?:number};
+export type TaskOverrides={lookbackDays?:number};
 export function createTask(db:DB,kind:string,ids?:number[],end=now(),withinTransaction=false,overrides?:TaskOverrides) {
   if(!['manual','scheduled','model_retry'].includes(kind))throw new Error('不支持的任务类型');
   if(kind==='model_retry'&&ids?.length!==1)throw new Error('请从失败暂存区选择单篇新闻重试');
@@ -47,12 +43,10 @@ export function createTask(db:DB,kind:string,ids?:number[],end=now(),withinTrans
     if(kind==='scheduled'&&!automaticDue(db,end))throw new Error('尚未到24小时自动采集时间');
     const cfg=JSON.parse(one(db,"SELECT value FROM settings WHERE key='crawler'")!.value);
     const initialDays=overrides?.lookbackDays&&overrides.lookbackDays>=1?Math.round(overrides.lookbackDays):configuredInitialDays(cfg);
-    const maxArticlesPerSource=overrides?.maxArticlesPerSource&&overrides.maxArticlesPerSource>=1?Math.round(overrides.maxArticlesPerSource):configuredMaxArticles(cfg);
     const summary:any={
       version:3,
       phase:'streaming',
       initialDays,
-      ...(maxArticlesPerSource>0?{maxArticlesPerSource}:{}),
       trigger:kind==='manual'?'manual':kind==='scheduled'?(crawlState(db).lastRunAt?'scheduled':'initial'):'retry',
       promptId:one(db,'SELECT id FROM prompts ORDER BY id DESC LIMIT 1')!.id,
     };
@@ -93,7 +87,6 @@ export function taskProgress(db:DB,id:number) {
 type Hooks={fetcher:typeof fetchHtml;analyzer:typeof requestAnalysis;enrich?:typeof enrichArticle;pause:()=>Promise<unknown>;shouldStop?:()=>boolean};
 export async function executeTask(db:DB,id:number,hooks:Hooks) {
   const summary=JSON.parse(one(db,'SELECT summary FROM jobs WHERE id=?',id)!.summary);
-  const maxPerSource=Number(summary.maxArticlesPerSource)>0?Number(summary.maxArticlesPerSource):0;
   const checkStop=()=>{if(hooks.shouldStop?.())throw new Error('服务停止，任务已保存，重启后继续');};
   run(db,"UPDATE jobs SET status='running',error=NULL,finished_at=NULL WHERE id=?",id);
   // Publication and outcome are committed atomically; reconcile a crash before the job log update.
@@ -143,7 +136,6 @@ export async function executeTask(db:DB,id:number,hooks:Hooks) {
     }
     taskProgress(db,id);await hooks.pause();
   };
-  const countSourceCandidates=(sourceNameValue:string)=>one(db,"SELECT COUNT(*) AS n FROM task_items WHERE job_id=? AND source_name=? AND result IN ('pending','new')",id,sourceNameValue)!.n as number;
   for(const source of all(db,"SELECT * FROM job_sources WHERE job_id=? AND status<>'completed' ORDER BY rowid",id)) {
     checkStop();
     run(db,"UPDATE job_sources SET status='running',error=NULL,started_at=COALESCE(started_at,?),finished_at=NULL WHERE job_id=? AND url=?",now(),id,source.url);
@@ -151,34 +143,20 @@ export async function executeTask(db:DB,id:number,hooks:Hooks) {
     let page:any;
     while((page=one(db,"SELECT * FROM task_pages WHERE job_id=? AND source_url=? AND status='pending' ORDER BY rowid LIMIT 1",id,source.url))) {
       checkStop();
-      if(maxPerSource>0&&countSourceCandidates(source.name)>=maxPerSource){
-        run(db,"DELETE FROM task_pages WHERE job_id=? AND source_url=? AND status='pending'",id,source.url);
-        break;
-      }
       try {
         const html=await hooks.fetcher(page.url);
         const listing=extractListing(html,page.url);
         if(!listing.entries.length&&!listing.seeds.length&&!/暂无|没有找到|无相关|no results/i.test(html))throw new Error('未识别有效新闻列表，不能确认覆盖完整');
         const before=listing.ordered&&listing.entries.length>0&&listing.entries.every(e=>e.publishedAt&&Date.parse(e.publishedAt)+(e.precise?0:DAY)<Date.parse(source.window_start));
         transaction(db,()=>{
-          let remaining=maxPerSource>0?Math.max(0,maxPerSource-countSourceCandidates(source.name)):Infinity;
           for(const e of listing.entries){
             const known=one(db,'SELECT u.*,p.status,p.news_id FROM pipeline_urls u JOIN pipeline_items p ON p.id=u.item_id WHERE u.url=?',e.url);
             const date=(e.precise?e.publishedAt:null)||known?.published_at||one(db,'SELECT published_at FROM task_items WHERE url=? AND published_at IS NOT NULL ORDER BY id DESC LIMIT 1',e.url)?.published_at;
             const outside=(e.publishedAt&&!e.precise&&(Date.parse(e.publishedAt)+DAY<=Date.parse(source.window_start)||e.publishedAt>source.window_end))||(date&&!windowContains(source.window_start,source.window_end,date,!!source.start_inclusive));
-            if(!outside&&!known){
-              if(remaining<=0)continue;
-              if(!one(db,'SELECT 1 FROM task_items WHERE job_id=? AND url=?',id,e.url))remaining--;
-            }
             const result=outside?'outside':known?'duplicate':'pending';
             run(db,'INSERT OR IGNORE INTO task_items(job_id,url,staging_id,published_at,result,source_name,title) VALUES(?,?,?,?,?,?,?)',id,e.url,known?.item_id||null,date||null,result,source.name,known?.title||'');
           }
-          const reachedCap=maxPerSource>0&&countSourceCandidates(source.name)>=maxPerSource;
-          if(!reachedCap){
-            for(const url of [...listing.seeds,...(!before&&listing.next?[listing.next]:[])])run(db,'INSERT OR IGNORE INTO task_pages(job_id,url,source_url) VALUES(?,?,?)',id,url,source.url);
-          } else {
-            run(db,"DELETE FROM task_pages WHERE job_id=? AND source_url=? AND status='pending' AND url<>?",id,source.url,page.url);
-          }
+          for(const url of [...listing.seeds,...(!before&&listing.next?[listing.next]:[])])run(db,'INSERT OR IGNORE INTO task_pages(job_id,url,source_url) VALUES(?,?,?)',id,url,source.url);
           run(db,"UPDATE task_pages SET status='completed',error=NULL WHERE job_id=? AND url=?",id,page.url);
         });
         for(const item of all(db,"SELECT * FROM task_items WHERE job_id=? AND source_name=? AND result='pending' ORDER BY id",id,source.name))await read(item,source);

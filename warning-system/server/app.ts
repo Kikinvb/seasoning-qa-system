@@ -9,7 +9,7 @@ import { config, initialize, Worker, setSetting, initializationBlocked, initiali
 import { canonicalUrl } from './crawler.js';
 import { callModel, eventSummary, modelName } from './model.js';
 import { FACTOR_CATEGORIES, sourceCatalog, sourceFactorCategory, sourceName } from './source-registry.js';
-import { configuredInitialDays, configuredMaxArticles, crawlState, refreshSchedule } from './collection.js';
+import { configuredInitialDays, crawlState, refreshSchedule } from './collection.js';
 import { failureCounts } from './failure-counts.js';
 declare global {
   namespace Express {
@@ -449,14 +449,13 @@ export function createApp(db: DB, worker = new Worker(db)) {
     const overrides = z
       .object({
         lookbackDays: z.coerce.number().int().min(1).max(730).optional(),
-        maxArticlesPerSource: z.coerce.number().int().min(1).max(200).optional(),
       })
       .default({})
       .parse(req.body || {});
     if (!config(db).sources.length) return res.status(400).json({error:'请先启用至少一个采集来源'});
     if (!worker.canAnalyze()) return res.status(400).json({error:'请先配置模型 API 密钥，采集后将逐篇立即分析'});
-    if (worker.hasUnfinishedTask() || !worker.launch('manual', undefined, overrides))
-      return res.status(409).json({ error: '已有任务执行中或待恢复，请等待完成' });
+    if (!worker.launch('manual', undefined, overrides))
+      return res.status(409).json({ error: '已有任务执行中，请等待完成' });
     res.status(202).json({ jobId: worker.jobId, message: '采集任务已提交' });
   });
   app.get('/api/admin/alerts', (req, res) => {
@@ -484,7 +483,6 @@ export function createApp(db: DB, worker = new Worker(db)) {
       crawler: {
         ...currentCrawler,
         initialDays: configuredInitialDays(currentCrawler),
-        maxArticlesPerSource: configuredMaxArticles(currentCrawler) || 15,
       },
       factorCategories: FACTOR_CATEGORIES,
       sourceStatus: sourceCatalog(db).map(({url,name,factorCategory}) => ({
@@ -515,7 +513,6 @@ export function createApp(db: DB, worker = new Worker(db)) {
           .object({
             sources: z.array(sourceUrl).max(100),
             initialDays: z.coerce.number().int().min(1).max(730).optional(),
-            maxArticlesPerSource: z.coerce.number().int().min(1).max(200).optional(),
             catalog: z
               .array(
                 z.object({
@@ -548,13 +545,9 @@ export function createApp(db: DB, worker = new Worker(db)) {
     transaction(db, () => {
       if (selected) {
         const initialDays = input.crawler?.initialDays ?? configuredInitialDays(oldCrawler);
-        const maxArticlesPerSource =
-          input.crawler?.maxArticlesPerSource ??
-          (oldCrawler.maxArticlesPerSource !== undefined ? configuredMaxArticles(oldCrawler) : undefined);
         setSetting(db, 'crawler', {
           intervalHours: 24,
           initialDays,
-          ...(maxArticlesPerSource ? { maxArticlesPerSource } : {}),
           sources: selected,
           catalog: [
             ...catalog,
