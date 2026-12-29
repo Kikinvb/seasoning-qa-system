@@ -1,3 +1,4 @@
+import { checkObject, objectRules } from './evidence.js';
 import { z } from 'zod';
 export const kbReferenceSchema = z.object({
   title: z.string().trim().min(1).max(300),
@@ -13,6 +14,10 @@ const alertSchema = z
   .object({
     alertTier: z.enum(['formal', 'advisory']).default('formal'),
     advisoryReason: z.string().trim().max(1500).default(''),
+    evidenceType: z.enum(['抽检','召回','退运','查处','灾害','投诉','曝光']),
+    decisionBasis: z.string().trim().min(4).max(500),
+    eventDate: z.string().trim().max(60).default(''),
+    productionDate: z.string().trim().max(60).default(''),
     food: z.string().trim().min(1).max(200),
     region: z.string().max(200),
     company: z.string().max(500),
@@ -35,44 +40,35 @@ const analysisSchema = z
   .object({
     shouldWarn: z.boolean(),
     summary: z.string().trim().min(1).max(3000),
-    alerts: z.array(alertSchema).max(50),
+    alerts: z.array(z.unknown()).max(50),
   })
   .strict();
 export type AlertPayload = z.infer<typeof alertSchema> & { summary: string };
+// A report can cover many products. Keep the report-wide summary out of individual alerts.
+export function eventSummary(alert: Pick<AlertPayload, 'region' | 'food' | 'batch' | 'factor' | 'alertTier'> & { productionDate?: string }) {
+  const subject = [alert.region, alert.food].filter(Boolean).join(' ');
+  const scope = alert.batch ? `（批次或范围：${alert.batch}）` : alert.productionDate ? `（生产日期：${alert.productionDate}）` : '';
+  const prefix = alert.alertTier === 'advisory' ? '待核实线索：' : '';
+  const fact = alert.factor?.trim() || '具体风险未明确';
+  return `${prefix}${subject}${scope}：${fact}${/[。！？.!?]$/.test(fact) ? '' : '。'}`;
+}
 export function validateAnalysis(input: unknown, body: string) {
   const result = analysisSchema.parse(input);
   if (result.shouldWarn !== (result.alerts.length > 0)) throw new Error('预警判定与对象列表不一致');
-  const normalized = body.replace(/\s+/g, '');
-  for (const a of result.alerts) {
-    const tier: AlertTier = a.alertTier;
-    const normEvidence = a.evidence.replace(/\s+/g, '');
-    const normFood = a.food.replace(/\s+/g, '');
-    if (!normalized.includes(normEvidence))
-      throw new Error('预警证据无法与原文及食品名称匹配');
-    if (tier === 'formal') {
-      if (!normEvidence.includes(normFood))
-        throw new Error('预警证据无法与原文及食品名称匹配');
-    } else {
-      const coreFood = normFood.replace(/[（(][^）)]*[）)]/g, '');
-      if (
-        !normEvidence.includes(normFood) &&
-        !normalized.includes(normFood) &&
-        (!coreFood || !normalized.includes(coreFood))
-      )
-        throw new Error('黄色参考提醒的食品或原料名称缺少原文支持');
-      const compactReason = a.advisoryReason.replace(/[\s，。、；：！？,.;:!?（）()""'']/g, '');
-      if (compactReason.length < 8)
-        throw new Error('黄色参考提醒缺少有效的风险影响提示（advisoryReason）');
+  const alerts: z.infer<typeof alertSchema>[] = [];
+  const rejected: string[] = [];
+  for (const [index, raw] of result.alerts.entries()) {
+    try {
+      alerts.push(checkObject(alertSchema.parse(raw), body));
+    } catch (e) {
+      const message = e instanceof z.ZodError
+        ? '格式错误 ' + e.issues.map(i => i.path.join('.')).join('、')
+        : e instanceof Error ? e.message : '证据校验失败';
+      rejected.push('第' + (index + 1) + '项 ' + message);
     }
-    for (const [name, field] of Object.entries({
-      region: a.region,
-      company: a.company,
-      batch: a.batch,
-    }))
-      if (field && !normalized.includes(field.replace(/\s+/g, '')))
-        throw new Error(`字段 ${name} 缺少原文支持，结果需核查`);
   }
-  return result;
+  if (rejected.length && !alerts.length) throw Error(rejected.join('；'));
+  return { ...result, alerts, rejected };
 }
 const KB_PROMPT_ADDENDUM = `
 
@@ -84,18 +80,19 @@ const KB_PROMPT_ADDENDUM = `
 3. 严禁编造或引用 kbReferences 与新闻正文以外未提供的任何外部标准号、法规名或限值！同时 evidence、region、company、batch 仍必须严格逐字取自 news 新闻正文，禁止从 kbReferences 中截取作为新闻证据。`;
 
 export const modelName = () => process.env.MODEL_NAME || 'deepseek-flash';
-export async function callModel(
+export async function requestAnalysis(
   prompt: string,
   body: string,
   fetcher: typeof fetch = fetch,
   kbReferences: KbReference[] = [],
+  metadata?: { title: string; publishedAt: string | null },
 ) {
   if (!process.env.MODEL_API_KEY) throw new Error('未配置 MODEL_API_KEY，请在服务端 .env 中设置');
   const base =
     process.env.MODEL_BASE_URL ||
     'https://api.deepseek.com';
-  const systemContent = kbReferences.length ? prompt + KB_PROMPT_ADDENDUM : prompt;
-  const userPayload = kbReferences.length ? { news: body, kbReferences } : { news: body };
+  const systemContent = prompt + objectRules + (kbReferences.length ? KB_PROMPT_ADDENDUM : '');
+  const userPayload = { ...metadata, news: body, ...(kbReferences.length ? { kbReferences } : {}) };
   const response = await fetcher(`${base.replace(/\/$/, '')}/chat/completions`, {
     method: 'POST',
     headers: {
@@ -116,8 +113,9 @@ export async function callModel(
   const data: any = await response.json();
   const content = data.choices?.[0]?.message?.content;
   if (typeof content !== 'string') throw new Error('模型接口没有返回文本结果');
-  return validateAnalysis(
-    JSON.parse(content.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')),
-    body,
-  );
+  return JSON.parse(content.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')) as unknown;
+}
+
+export async function callModel(...args: Parameters<typeof requestAnalysis>) {
+  return validateAnalysis(await requestAnalysis(...args), args[1]);
 }

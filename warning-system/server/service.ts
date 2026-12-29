@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { all, one, run, transaction, now, type DB } from './db.js';
 import { DEFAULT_PROMPT, V1_PROMPT_MARKER } from './prompt.js';
-import { callModel } from './model.js';
+import { requestAnalysis } from './model.js';
 import { DEFAULT_SOURCES, fetchHtml } from './crawler.js';
 import { SOURCE_DEFINITIONS, sourceFactorCategory } from './source-registry.js';
 import { createTask, executeTask, taskProgress, automaticDue, refreshSchedule, saveCrawlState, type TaskOverrides } from './collection.js';
@@ -93,10 +93,10 @@ export function initialize(db:DB){
 export class Worker {
   busy=false; jobId?:number;
   private timer?:ReturnType<typeof setInterval>;private active?:Promise<void>;private owner=randomUUID();private stopping=false;
-  constructor(public db:DB,private fetcher=fetchHtml,private analyzer=callModel,private clock=now){}
+  constructor(public db:DB,private fetcher=fetchHtml,private analyzer=requestAnalysis,private clock=now){}
   start(){this.stopping=false;this.timer=setInterval(()=>this.tick(),60000);this.tick();}
   async stop(){this.stopping=true;if(this.timer)clearInterval(this.timer);await this.active;}
-  canAnalyze(){return this.analyzer!==callModel||!!process.env.MODEL_API_KEY;}
+  canAnalyze(){return this.analyzer!==requestAnalysis||!!process.env.MODEL_API_KEY;}
   hasUnfinishedTask(){return !!one(this.db,"SELECT id FROM jobs WHERE status IN ('running','interrupted') LIMIT 1");}
   tick(){if(!this.busy&&!this.stopping&&(this.hasUnfinishedTask()||automaticDue(this.db,this.clock())))this.launch('scheduled');}
   private acquire(){

@@ -7,7 +7,7 @@ import { all, one, run, transaction, now, type DB } from './db.js';
 import { hashPassword, verifyPassword, sessionToken, tokenHash } from './auth.js';
 import { config, initialize, Worker, setSetting } from './service.js';
 import { canonicalUrl } from './crawler.js';
-import { callModel, modelName } from './model.js';
+import { callModel, eventSummary, modelName } from './model.js';
 import { FACTOR_CATEGORIES, sourceCatalog, sourceFactorCategory, sourceName } from './source-registry.js';
 import { configuredInitialDays, configuredMaxArticles, crawlState, refreshSchedule } from './collection.js';
 import { failureCounts } from './failure-counts.js';
@@ -140,6 +140,8 @@ export function createApp(db: DB, worker = new Worker(db)) {
       advisory_reason: advisoryReason,
       payload: {
         ...payload,
+        // Older rows stored the whole article's summary. Apply the same rule on read.
+        summary: eventSummary({ ...payload, alertTier }),
         alertTier,
         advisoryReason,
       },
@@ -165,28 +167,25 @@ export function createApp(db: DB, worker = new Worker(db)) {
       rangeArgs.push(new Date(Date.parse(`${endDate}T00:00:00+08:00`) + 86400_000).toISOString());
     }
     const rangeSql = rangeParts.length ? ' AND ' + rangeParts.join(' AND ') : '';
-    const tierSql = tier === 'all' ? '' : ' AND a.alert_tier=?';
-    const tierArgs = tier === 'all' ? [] : [tier];
-    const orderSql =
-      after > 0
-        ? 'ORDER BY a.id ASC'
-        : tier === 'all' && !before
-        ? "ORDER BY CASE WHEN a.alert_tier='formal' THEN 0 ELSE 1 END ASC, a.id DESC"
-        : 'ORDER BY a.id DESC';
-    const items = all(
+    const orderSql = after > 0 ? 'ORDER BY a.id ASC' : 'ORDER BY a.published_at DESC, a.id DESC';
+    const page = (level: typeof tier) => all(
       db,
-      `SELECT a.*, n.title,
+      `SELECT a.*, n.title, n.published_at AS news_published_at,
               (SELECT COUNT(*) FROM alerts a2 WHERE a2.news_id=a.news_id AND a2.withdrawn=0) AS same_news_count,
               CASE WHEN r.alert_id IS NULL THEN 0 ELSE 1 END AS is_read
        FROM alerts a JOIN news n ON n.id=a.news_id LEFT JOIN reads r ON r.alert_id=a.id AND r.user_id=? WHERE a.withdrawn=0 AND a.id>? ${
-        before ? 'AND a.id<?' : ''
-      } ${rangeSql} ${tierSql} ${orderSql} LIMIT 100`,
+        before ? 'AND (a.published_at, a.id) < (SELECT published_at, id FROM alerts WHERE id=?)' : ''
+      } ${rangeSql} ${level === 'all' ? '' : 'AND a.alert_tier=?'} ${orderSql} LIMIT 100`,
       req.user!.id,
       after,
       ...(before ? [before] : []),
       ...rangeArgs,
-      ...tierArgs,
+      ...(level === 'all' ? [] : [level]),
     ).map(serialize);
+    // Incremental updates share one ascending cursor, so keep them in global ID order.
+    const items = tier === 'all' && !after && !before
+      ? [...page('formal'), ...page('advisory')]
+      : page(tier);
     const job = one(
       db,
       "SELECT status,started_at,finished_at,summary,error FROM jobs WHERE kind IN ('manual','scheduled','maintenance','configuration') ORDER BY id DESC LIMIT 1",
@@ -257,14 +256,14 @@ export function createApp(db: DB, worker = new Worker(db)) {
       viewerRole: req.user!.role,
       lastJob: job || null,
       lastPublished:
-        one(db, 'SELECT published_at FROM alerts WHERE withdrawn=0 ORDER BY id DESC LIMIT 1')
+        one(db, 'SELECT MAX(published_at) AS published_at FROM alerts WHERE withdrawn=0')
           ?.published_at || null,
     });
   });
   app.get('/api/alerts/:id', (req, res) => {
     const a = one(
       db,
-      'SELECT a.*,n.title,(SELECT COUNT(*) FROM alerts a2 WHERE a2.news_id=a.news_id AND a2.withdrawn=0) AS same_news_count FROM alerts a JOIN news n ON n.id=a.news_id WHERE a.id=? AND a.withdrawn=0',
+      'SELECT a.*,n.title,n.published_at AS news_published_at,(SELECT COUNT(*) FROM alerts a2 WHERE a2.news_id=a.news_id AND a2.withdrawn=0) AS same_news_count FROM alerts a JOIN news n ON n.id=a.news_id WHERE a.id=? AND a.withdrawn=0',
       parseId(req.params.id),
     );
     if (!a) return res.status(404).json({ error: '预警不存在或已撤下' });
@@ -432,7 +431,7 @@ export function createApp(db: DB, worker = new Worker(db)) {
   });
   app.get('/api/admin/failures', (req,res)=>{
     const page=z.coerce.number().int().min(1).default(1).parse(req.query.page);
-    res.json({items:all(db,"SELECT p.id,p.title,p.published_at,p.error,p.attempts,p.model,p.prompt_id,p.updated_at,(SELECT url FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS url,(SELECT source_name FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS source_name FROM pipeline_items p WHERE status='failed' ORDER BY p.id LIMIT ? OFFSET ?",taskPageSize,(page-1)*taskPageSize),total:one(db,"SELECT COUNT(*) AS count FROM pipeline_items WHERE status='failed'")!.count,page,pageSize:taskPageSize});
+    res.json({items:all(db,"SELECT p.id,p.status,p.title,p.published_at,p.error,p.attempts,p.model,p.prompt_id,p.updated_at,(SELECT url FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS url,(SELECT source_name FROM pipeline_urls WHERE item_id=p.id LIMIT 1) AS source_name FROM pipeline_items p WHERE p.status='failed' OR (p.status='warning' AND p.error IS NOT NULL) ORDER BY p.id LIMIT ? OFFSET ?",taskPageSize,(page-1)*taskPageSize),total:one(db,"SELECT COUNT(*) AS count FROM pipeline_items WHERE status='failed' OR (status='warning' AND error IS NOT NULL)")!.count,page,pageSize:taskPageSize});
   });
   app.post('/api/admin/failures/:id/retry',(req,res)=>{
     const id=parseId(req.params.id);
@@ -461,7 +460,7 @@ export function createApp(db: DB, worker = new Worker(db)) {
     res.json(
       all(
         db,
-        `SELECT a.*,n.title FROM alerts a JOIN news n ON n.id=a.news_id ${whereSql} ORDER BY a.id DESC LIMIT 300`,
+        `SELECT a.*,n.title,n.published_at AS news_published_at FROM alerts a JOIN news n ON n.id=a.news_id ${whereSql} ORDER BY a.id DESC LIMIT 300`,
         ...args,
       ).map((a) => ({
         ...serialize(a),

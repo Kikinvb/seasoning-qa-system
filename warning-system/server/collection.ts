@@ -1,7 +1,7 @@
 import { all, one, run, transaction, now, type DB } from './db.js';
 import { extractArticle, extractPublication, extractListing, fetchHtml } from './crawler.js';
 import { analyzeStaged, stageArticle, enrichArticle, pause } from './pipeline.js';
-import { callModel } from './model.js';
+import { requestAnalysis } from './model.js';
 import { sourceCatalog, sourceName } from './source-registry.js';
 export const DAY=86400_000;
 export const INITIAL_DAYS=3;
@@ -90,7 +90,7 @@ export function taskProgress(db:DB,id:number) {
   const summary={...initial,...counts,...pages,countVersion:2,collected:counts.collected+collectionFailed,collectionFailed,collectionIssues:pages.pageFailed+collectionFailed,insertedNews:counts.warningArticles,publishedAlerts:one(db,'SELECT COUNT(*) AS count FROM alerts WHERE analysis_id IN (SELECT analysis_id FROM task_items WHERE job_id=?)',id)!.count,processed:counts.warningArticles+counts.noWarning+counts.modelFailed};
   run(db,'UPDATE jobs SET summary=? WHERE id=?',JSON.stringify(summary),id);return summary;
 }
-type Hooks={fetcher:typeof fetchHtml;analyzer:typeof callModel;enrich?:typeof enrichArticle;pause:()=>Promise<unknown>;shouldStop?:()=>boolean};
+type Hooks={fetcher:typeof fetchHtml;analyzer:typeof requestAnalysis;enrich?:typeof enrichArticle;pause:()=>Promise<unknown>;shouldStop?:()=>boolean};
 export async function executeTask(db:DB,id:number,hooks:Hooks) {
   const summary=JSON.parse(one(db,'SELECT summary FROM jobs WHERE id=?',id)!.summary);
   const maxPerSource=Number(summary.maxArticlesPerSource)>0?Number(summary.maxArticlesPerSource):0;

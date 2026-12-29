@@ -219,6 +219,7 @@ type WarningKbReference = {
 type WarningRisk = {category: string; subtype: string; note: string}
 type WarningAlertTier = 'formal' | 'advisory'
 type WarningAlertItem = {
+  news_published_at?: string | null
   id: number
   news_id: number
   same_news_count?: number
@@ -232,6 +233,10 @@ type WarningAlertItem = {
   payload: {
     alertTier?: WarningAlertTier
     advisoryReason?: string
+    evidenceType?: string
+    decisionBasis?: string
+    productionDate?: string
+    eventDate?: string
     food: string
     region: string
     company: string
@@ -316,7 +321,7 @@ function resolveAdvisoryReason(item: {advisory_reason?: string; payload?: {advis
 function sortWarningItemsByTier(items: WarningAlertItem[]): WarningAlertItem[] {
   return [...items].sort((a, b) => {
     const diff = (resolveWarningTier(a) === 'advisory' ? 1 : 0) - (resolveWarningTier(b) === 'advisory' ? 1 : 0)
-    return diff !== 0 ? diff : b.id - a.id
+    return diff || Date.parse(b.published_at) - Date.parse(a.published_at) || b.id - a.id
   })
 }
 
@@ -330,6 +335,7 @@ const warningRiskLabels: Record<string, string> = {
 function formatWarningTime(value?: string | null) {
   if (!value) return '近期'
   return new Date(value).toLocaleString('zh-CN', {
+    year: 'numeric',
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
@@ -985,7 +991,7 @@ function App({user}: {user: User}) {
       const formalUnread = feed.tierUnread?.formal ?? sorted.filter(i => resolveWarningTier(i) === 'formal' && !i.is_read).length
       const advisoryUnread = feed.tierUnread?.advisory ?? sorted.filter(i => resolveWarningTier(i) === 'advisory' && !i.is_read).length
       setWarningFeed({
-        items: sorted.slice(0, 30),
+        items: sorted,
         unread: feed.unread ?? formalUnread + advisoryUnread,
         formalCount,
         advisoryCount,
@@ -2005,7 +2011,7 @@ function App({user}: {user: User}) {
                 <span className="warning-tier-badge formal">红色正式预警</span>
               )}
               {warningDetail.payload.seasoning && <span data-state="published">调味品相关</span>}
-              <span>发布于 {formatWarningTime(warningDetail.published_at)}</span>
+              <span>预警发布于 {formatWarningTime(warningDetail.published_at)}</span>
             </div>
             <h2>{[warningDetail.payload.region, warningDetail.payload.food].filter(Boolean).join(' · ')}</h2>
             {warningDetail.title && <p>相关新闻：{warningDetail.title}</p>}
@@ -2020,7 +2026,11 @@ function App({user}: {user: User}) {
             </div>
           )}
           <dl className="citation-details">
+            {warningDetail.news_published_at && <div><dt>原文发布日期</dt><dd>{new Date(warningDetail.news_published_at).toLocaleDateString('zh-CN', {timeZone: 'Asia/Shanghai'})}</dd></div>}
             <div><dt>事件摘要</dt><dd>{warningDetail.payload.summary}</dd></div>
+            {warningDetail.payload.evidenceType && <div><dt>分级依据</dt><dd>{warningDetail.payload.evidenceType} · {warningDetail.payload.decisionBasis}</dd></div>}
+            {warningDetail.payload.eventDate && <div><dt>事件日期</dt><dd>{warningDetail.payload.eventDate}</dd></div>}
+            {warningDetail.payload.productionDate && <div><dt>生产日期</dt><dd>{warningDetail.payload.productionDate}</dd></div>}
             <div><dt>涉及企业</dt><dd>{warningDetail.payload.company || (detailIsAdvisory ? '早期线索暂未明确（待核实）' : '原文未明确')}</dd></div>
             <div><dt>涉及批次 / 范围</dt><dd>{warningDetail.payload.batch || (detailIsAdvisory ? '尚无官方抽检批次（以原文线索范围为准）' : '以新闻描述的涉事产品为限')}</dd></div>
             <div><dt>风险因素</dt><dd>{warningDetail.payload.factor}</dd></div>

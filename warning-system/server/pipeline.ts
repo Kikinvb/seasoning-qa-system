@@ -1,6 +1,6 @@
 import { all, one, run, transaction, now, type DB } from './db.js';
 import { canonicalUrl, fingerprint, fetchHtml, type extractArticle } from './crawler.js';
-import { callModel, modelName, validateAnalysis } from './model.js';
+import { requestAnalysis, eventSummary, modelName, validateAnalysis } from './model.js';
 import { fetchKbReferences } from './kb.js';
 import { sourceName } from './source-registry.js';
 export type Article = ReturnType<typeof extractArticle>;
@@ -70,7 +70,7 @@ export function removeNews(db:DB,id:number) {
   run(db,'DELETE FROM news WHERE id=?',id);
 }
 
-export async function analyzeStaged(db:DB,id:number,analyzer=callModel,kbFetcher=fetchKbReferences) {
+export async function analyzeStaged(db:DB,id:number,analyzer=requestAnalysis,kbFetcher=fetchKbReferences) {
   const item = one(db,'SELECT * FROM pipeline_items WHERE id=?',id)!;
   if (!item || !item.body) throw new Error('暂存正文缺失，不能分析');
   const prompt = one(db,'SELECT * FROM prompts WHERE id=?',item.prompt_id)!;
@@ -79,7 +79,7 @@ export async function analyzeStaged(db:DB,id:number,analyzer=callModel,kbFetcher
     run(db,'UPDATE pipeline_items SET attempts=attempts+1 WHERE id=?',id);
     try {
       const kbRefs = await kbFetcher(item.title,item.body).catch(()=>[]);
-      const result = validateAnalysis(await analyzer(prompt.content,item.body,fetch,kbRefs),item.body);
+      const result = validateAnalysis(await analyzer(prompt.content,item.body,fetch,kbRefs,{title:item.title,publishedAt:item.published_at}),item.body);
       return transaction(db,()=>{
         if (!result.shouldWarn) {
           if (item.news_id) removeNews(db,item.news_id);
@@ -99,18 +99,18 @@ export async function analyzeStaged(db:DB,id:number,analyzer=callModel,kbFetcher
         for (const alert of result.alerts) {
           const alertTier = alert.alertTier === 'advisory' ? 'advisory' : 'formal';
           const advisoryReason = alertTier === 'advisory' ? (alert.advisoryReason || '').trim() : '';
-          const key=fingerprint(JSON.stringify([alertTier,alert.food,alert.region,alert.company,alert.batch,alert.factor]));
+          const key=fingerprint(JSON.stringify([alertTier,alert.food,alert.region,alert.company,alert.batch,alert.productionDate,alert.eventDate,alert.factor]));
           const attachedRefs = alert.kbReferences !== undefined ? alert.kbReferences : kbRefs;
           const payload = {
             ...alert,
             alertTier,
             advisoryReason,
             ...(attachedRefs.length ? { kbReferences: attachedRefs } : {}),
-            summary: result.summary,
+            summary: eventSummary(alert),
           };
           run(db,'INSERT OR IGNORE INTO alerts(news_id,analysis_id,object_key,payload,published_at,alert_tier,advisory_reason) VALUES(?,?,?,?,?,?,?)',newsId,analysisId,key,JSON.stringify(payload),now(),alertTier,advisoryReason);
         }
-        run(db,"UPDATE pipeline_items SET status='warning',news_id=?,decision_summary=?,body='',error=NULL,updated_at=? WHERE id=?",newsId,result.summary,now(),id);
+        run(db,"UPDATE pipeline_items SET status='warning',news_id=?,decision_summary=?,body='',error=?,updated_at=? WHERE id=?",newsId,result.summary,result.rejected.join('；') || null,now(),id);
         return {status:'warning',newsId,analysisId};
       });
     } catch(e) { error=e instanceof Error?e.message:'模型分析失败'; }

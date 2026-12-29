@@ -18,7 +18,7 @@ const END='2026-11-04T12:00:00.000Z';
 const ROOT='https://news.foodmate.net/guonei/';
 const noWarning={shouldWarn:false,summary:'会议宣传，未披露具体食品风险。',alerts:[]};
 const body='日本草莓检出残留农药不合格，涉事产品退运。此次通报仅涉及本次检验的涉事产品。';
-const warning={shouldWarn:true,summary:'涉事草莓检出农药残留不合格。',alerts:[{food:'草莓',region:'日本',company:'',batch:'',factor:'农药残留',impact:'',advice:'关注涉事产品',evidence:'日本草莓检出残留农药不合格，涉事产品退运。',seasoning:false,risks:[{category:'chemical',subtype:'农药残留',note:'仅限涉事产品'}]}]};
+const warning={shouldWarn:true,summary:'涉事草莓检出农药残留不合格。',alerts:[{evidenceType:'退运',decisionBasis:'检验不合格并退运',food:'草莓',region:'日本',company:'',batch:'',factor:'检出残留农药不合格',impact:'',advice:'关注涉事产品',evidence:'日本草莓检出残留农药不合格，涉事产品退运。',seasoning:false,risks:[{category:'chemical',subtype:'农药残留',note:'仅限涉事产品'}]}]};
 const article=(text=body)=>({title:'固定验证样例',body:text,publishedAt:'2026-11-04T02:00:00.000Z',attachments:[]});
 const html=(text=body)=>`<h1>固定验证样例</h1><p>时间：2026-11-04 10:00</p><div id="article">${text}</div>`;
 const list=(ids:number[])=>ids.map(id=>`<li class="catlist_li"><span>2026-11-04 10:00</span><a href="/2026/11/${id}.html">固定样例${id}</a></li>`).join('');
@@ -26,11 +26,62 @@ function db(){const d=openDatabase(':memory:');initialize(d);setSetting(d,'crawl
 async function idle(worker:Worker){for(let i=0;worker.busy&&i<1000;i++)await new Promise(r=>setTimeout(r,1));assert.equal(worker.busy,false);}
 const execute=(d:any,id:number,fetcher:any,analyzer:any)=>executeTask(d,id,{fetcher,analyzer,enrich:async a=>a,pause:async()=>{}});
 
+
+test('生产者优先，销售方不能冒充生产者，生产日期不作事件日期',()=>{
+  const evidence='标称甲厂2025年7月23日生产的辣椒酱，山梨酸超标，销售单位为乙店。';
+  const item={...warning.alerts[0],food:'辣椒酱',company:'甲厂',region:'',productionDate:'2025年7月23日',
+    factor:'山梨酸超标',evidenceType:'抽检',decisionBasis:'抽检不合格通报',evidence};
+  const parse=(change:object)=>validateAnalysis({...warning,alerts:[{...item,...change}]},evidence);
+  assert.equal(parse({}).alerts[0].company,'甲厂');
+  assert.throws(()=>parse({company:'乙店'}),/生产企业/);
+  assert.throws(()=>parse({eventDate:item.productionDate,productionDate:''}),/生产日期/);
+});
 test('失败提示只分采集与模型分析两类，旧记录细项合并且保留正确单位',()=>{
  assert.deepEqual(failureTotals({pageFailed:2,readFailed:3,dateUnknown:1,modelFailed:4}),{collection:6,analysis:4});
  assert.deepEqual(failureTotals({collectionFailed:5,pageFailed:2,modelFailed:1}),{collection:5,analysis:1});
  for(const status of ['read_failed','date_unknown','crawl_failed'])assert.equal(failureLabel(status),'采集失败');
  assert.equal(failureLabel('failed'),'模型分析失败');assert.equal(failureLabel('pending'),undefined);
+});
+
+test('同名不同批次独立核对，错误对象隔离，保留有效对象与原始发布日期',async()=>{
+  const d=db();
+  const make=(company:string,batch:string,factor:string)=>({
+    ...warning.alerts[0], evidenceType:'抽检',decisionBasis:'监管抽检通报不合格',
+    company,batch,factor,food:'生姜',region:'',seasoning:false,
+    evidence:company+'采购的生姜（'+batch+'），'+factor+'。'
+  });
+  const a=make('甲商行','购进日期为2025年8月4日','噻虫胺超标');
+  const b=make('乙商行','购进日期为2025年8月1日','铅超标');
+  const news=a.evidence+'\n'+b.evidence;
+  const input={...warning,alerts:[a,b,{...a,company:b.company},{...a,batch:b.batch},
+    {...a,factor:b.factor},{...a,evidence:news,factor:b.factor},{...a,productionDate:'2025年8月4日'},
+    {...a,evidenceType:'投诉'},{...a,food:'荔枝'},{food:'缺失字段'}]};
+  const id=stageArticle(d,article(news),'https://news.foodmate.net/2026/11/11.html',one(d,'SELECT MAX(id) id FROM prompts')!.id).id;
+  const r=await analyzeStaged(d,id,async(_p,_b,_f,_k,meta)=>{
+    assert.equal(meta?.title,'固定验证样例');
+    assert.equal(meta?.publishedAt,article().publishedAt);
+    return input;
+  });
+  assert.equal(r.status,'warning');
+  const saved=all(d,'SELECT payload FROM alerts ORDER BY id').map(row=>JSON.parse(row.payload));
+  assert.deepEqual(saved.map(v=>[v.company,v.batch,v.factor,v.seasoning]),[a,b].map(v=>[v.company,v.batch,v.factor,true]));
+  assert.equal(JSON.parse(one(d,'SELECT result FROM analyses')!.result).rejected.length,8);
+  assert.equal(failureCounts(d).analysis,1);
+  assert.match(one(d,'SELECT error FROM pipeline_items')!.error,/第3项.*company/);
+  d.close();
+});
+
+test('抽检表格锁定生产者、产品、日期和不合格项目，同句多对象拒绝串项',()=>{
+  const row='甲厂 | 乙店 | 酱油 | 2025-01-01 | 氨基酸态氮';
+  const header='标称生产企业名称 | 被抽样单位名称 | 样品名称 | 生产日期 | 不合格项目';
+  const a={...warning.alerts[0],food:'酱油',company:'甲厂',region:'',productionDate:'2025-01-01',
+    factor:'氨基酸态氮',evidenceType:'抽检',decisionBasis:'抽检不合格名单',evidence:row};
+  const parse=(change:object)=>validateAnalysis({...warning,alerts:[{...a,...change}]},header+'\n'+row);
+  assert.equal(parse({}).alerts[0].seasoning,true);
+  assert.throws(()=>parse({company:'乙店'}),/企业列/);
+  assert.throws(()=>parse({factor:'酱油'}),/不合格项目/);
+  const evidence='甲厂生产的酱油铅超标，乙厂生产的食醋苯甲酸超标。';
+  assert.throws(()=>validateAnalysis({...warning,alerts:[{...a,productionDate:'',evidence,factor:'苯甲酸超标'}]},evidence),/多个对象/);
 });
 test('新增待判定=采集新闻-采集失败-去重，三行统计在失败和重复并存时一致',()=>{
  const d=db();const job=createTask(d,'manual',undefined,END);
@@ -128,7 +179,7 @@ test('失败不入新闻库，暂存正文并支持单篇重试',async()=>{
  const worker=new Worker(d,async()=>'',async()=>warning as any);assert.ok(worker.launch('retry',id));await worker.stop();assert.equal(one(d,'SELECT status FROM pipeline_items WHERE id=?',id)!.status,'warning');d.close();
 });
 test('一篇多对象、多分类；非法分类或编造证据不能发布',async()=>{
- const d=db();const input={...warning,alerts:[warning.alerts[0],{...warning.alerts[0],food:'日本草莓',factor:'本次农药残留',risks:[{category:'other',subtype:'其他风险',note:'仍需原文支持'}]}]};
+ const d=db();const input={...warning,alerts:[warning.alerts[0],{...warning.alerts[0],food:'日本草莓',factor:'涉事产品退运',risks:[{category:'other',subtype:'其他风险',note:'仍需原文支持'}]}]};
  const id=stageArticle(d,article(),'https://news.foodmate.net/2026/11/1.html',one(d,'SELECT MAX(id) id FROM prompts')!.id).id;await analyzeStaged(d,id,async()=>input as any);
  assert.equal(one(d,'SELECT COUNT(*) n FROM news')!.n,1);assert.equal(one(d,'SELECT COUNT(*) n FROM alerts')!.n,2);
  assert.deepEqual(JSON.parse(one(d,'SELECT categories FROM news')!.categories),['chemical','other']);
@@ -362,6 +413,7 @@ test('知识库法规标准参考联动与未配置/异常平稳降级', async (
         summary: '涉事酿造酱油菌落总数等项目抽检不合格。',
         alerts: [
           {
+            evidenceType: '抽检', decisionBasis: '抽检项目不合格',
             food: '酿造酱油',
             region: '',
             company: '',
@@ -465,7 +517,8 @@ test('方案B红黄两档校验：formal保持逐字匹配food，advisory允许�
         region: '贵州遵义',
         company: '',
         batch: '',
-        factor: '持续强降雨导致辣椒采收晾晒受阻并出现受潮发霉迹象',
+        evidenceType: '灾害', decisionBasis: '产区强降雨线索',
+        factor: '辣椒采收晾晒受阻，农户反映部分鲜椒出现受潮发霉迹象',
         impact: '可能带来辣椒原料受潮霉变及毒素隐患',
         advice: '加强来料水分与霉菌毒素排查',
         evidence: '近期贵州遵义部分主产区遭遇持续强降雨，辣椒采收晾晒受阻，农户反映部分鲜椒出现受潮发霉迹象',
@@ -539,7 +592,7 @@ test('方案B红黄两档校验：formal保持逐字匹配food，advisory允许�
             {
               alertTier: 'formal',
               advisoryReason: '',
-              food: '鲜椒',
+              evidenceType: '抽检', decisionBasis: '测试抽检结论', food: '鲜椒',
               region: '贵州遵义',
               company: '',
               batch: '',
@@ -602,7 +655,8 @@ test('方案B流水线落库、no_warning留存回归、存量默认formal兼容
         region: '',
         company: '',
         batch: '',
-        factor: '多地消费者集中投诉疑似出现胀袋变质及异味现象',
+        evidenceType: '投诉', decisionBasis: '多名消费者投诉',
+        factor: '疑似出现胀袋变质及异味现象',
         impact: '可能涉及微生物超标或包装密封失效导致的品质劣变',
         advice: '建议相关企业自查杀菌工艺、包装密封性及对应国标微生物指标，关注后续官方抽检结果',
         evidence: '近日多地消费者在社交平台集中投诉某款网红复合辣椒酱疑似出现胀袋变质及异味现象',
@@ -693,6 +747,28 @@ test('方案B流水线落库、no_warning留存回归、存量默认formal兼容
     assert.equal(overview.alerts, 2);
     assert.equal(overview.formalAlerts, 1);
     assert.equal(overview.advisoryAlerts, 1);
+
+    // Insert older yellow alerts last. IDs must not determine publication order.
+    for (const tier of ['formal', 'advisory']) {
+      const published = tier === 'formal' ? '2026-12-29T00:00:00.000Z' : '2025-12-29T00:00:00.000Z';
+      run(d, 'UPDATE alerts SET published_at=? WHERE alert_tier=?', published, tier);
+      run(d, `WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<101)
+        INSERT INTO alerts(news_id,analysis_id,object_key,payload,published_at,alert_tier)
+        SELECT news_id,analysis_id,alert_tier || '-' || i,payload,
+          strftime('%Y-%m-%dT%H:%M:%fZ',published_at,'-' || i || ' minutes'),alert_tier
+        FROM alerts CROSS JOIN seq WHERE alert_tier=? AND id=?`, tier,
+        allFeed.items.find((a: any) => a.alert_tier === tier).id);
+    }
+    const mixed: any = await (await fetch(base + '/alerts', { headers })).json();
+    assert.equal(mixed.items.length, 200);
+    for (const tier of ['formal', 'advisory']) {
+      const ids = mixed.items.filter((a: any) => a.alert_tier === tier).map((a: any) => a.id);
+      const expected = all(d, 'SELECT id FROM alerts WHERE alert_tier=? ORDER BY published_at DESC,id DESC', tier).map(a => a.id);
+      assert.deepEqual(ids, expected.slice(0, 100));
+      assert.equal(mixed.counts[tier], 102);
+      const older: any = await (await fetch(base + '/alerts?tier=' + tier + '&before=' + ids.at(-1), { headers })).json();
+      assert.deepEqual(older.items.map((a: any) => a.id), expected.slice(100));
+    }
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
     d.close();
@@ -734,11 +810,11 @@ test('V2-ISSUE-02 & 03: 扫描件PDF附件降级保留网页正文不判整篇�
     shouldWarn: true,
     summary: '汇总周报总摘要，涵盖多批不同产品。',
     alerts: [
-      { ...warning.alerts[0], food: '辣椒', impact: '出口辣椒重约68公斤检疫不合格', evidence: '日本草莓检出残留农药不合格，涉事产品退运。辣椒与番茄同报。' },
-      { ...warning.alerts[0], food: '番茄', impact: '出口番茄重约0.4吨检疫不合格', evidence: '日本草莓检出残留农药不合格，涉事产品退运。辣椒与番茄同报。' },
+      { ...warning.alerts[0], food: '辣椒', evidenceType:'抽检', factor: '农药残留超标', evidence: '日本辣椒农药残留超标。' },
+      { ...warning.alerts[0], food: '香辣海带丝', evidenceType:'抽检', batch: '2026-04-25', region: '高唐县', factor: '山梨酸超标', evidence: '高唐县香辣海带丝（2026-04-25）山梨酸超标。' },
     ],
   };
-  const multiBody = '日本草莓检出残留农药不合格，涉事产品退运。辣椒与番茄同报。此次通报仅涉及本次检验的涉事产品。';
+  const multiBody = multiAlert.alerts.map(a => a.evidence).join('');
   await executeTask(d, id, {
     fetcher: async (url: string) => (url === ROOT ? list([99]) : html(multiBody)),
     analyzer: async () => multiAlert as any,
@@ -758,6 +834,13 @@ test('V2-ISSUE-02 & 03: 扫描件PDF附件降级保留网页正文不判整篇�
   assert.match(one(d, 'SELECT attachment_warning FROM task_items WHERE job_id=?', id)!.attachment_warning, /扫描件\.pdf/);
 
   // 3) GET /api/alerts 返回 same_news_count=2 与 viewerRole
+  const stored = all(d, 'SELECT payload FROM alerts').map(row => JSON.parse(row.payload));
+  const kelp = stored.find(a => a.food === '香辣海带丝');
+  assert.match(kelp.summary, /高唐县.*香辣海带丝.*2026-04-25.*山梨酸超标/);
+  assert.doesNotMatch(kelp.summary, /辣椒|农药|汇总周报/);
+  assert.equal(one(d, 'SELECT decision_summary FROM pipeline_items')!.decision_summary, multiAlert.summary);
+  // Simulate pre-fix rows before checking both list and detail responses.
+  run(d, "UPDATE alerts SET payload=json_set(payload,'$.summary',?)", multiAlert.summary);
   run(d, "INSERT INTO users(username,password_hash,role,created_at) VALUES('normal-u',?,'user',?)", hashPassword('fixture-only-password'), now());
   const server = createApp(d).listen(0, '127.0.0.1');
   await new Promise<void>((r) => server.once('listening', r));
@@ -774,6 +857,14 @@ test('V2-ISSUE-02 & 03: 扫描件PDF附件降级保留网页正文不判整篇�
     assert.equal(feed.items.length, 2);
     assert.equal(feed.items[0].same_news_count, 2);
     assert.equal(feed.items[1].same_news_count, 2);
+    for (const item of feed.items) {
+      const expected = stored.find(a => a.food === item.payload.food).summary;
+      assert.equal(item.payload.summary, expected);
+      const detail: any = await (await fetch(base + '/alerts/' + item.id, { headers })).json();
+      assert.equal(detail.payload.summary, expected);
+      assert.equal(detail.news_published_at, '2026-11-04T02:00:00.000Z');
+      assert.equal(detail.published_at, item.published_at);
+    }
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
     d.close();

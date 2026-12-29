@@ -86,7 +86,19 @@ if (-not (Test-Path .warning-secret)) {
 }
 ```
 
-编辑 `.model.env`，填写所用模型服务的 `MODEL_BASE_URL`、`MODEL_NAME` 和 `MODEL_API_KEY`。问答和预警共用这份配置，各自的提示词在工作台维护。
+首次启动可以保留空的 `.model.env`。新建的预警库只初始化表结构、内置提示词和默认采集配置，新闻、预警、任务和已读记录均为空。已有的数据卷会保留，升级不会自动清库。
+
+### 模型配置
+
+问答和预警共用根目录的 `.model.env`，各自的提示词在工作台维护。使用模型前，填写以下三个变量。
+
+| 变量 | 填写内容 |
+| --- | --- |
+| `MODEL_BASE_URL` | 服务商提供的 OpenAI 兼容接口基础地址，保留所需的版本路径，末尾不加 `/chat/completions` |
+| `MODEL_NAME` | 当前工作空间实际支持的完整模型 ID，例如 `deepseek-v4.1-flash` |
+| `MODEL_API_KEY` | 该工作空间的密钥，仅写入本地环境文件 |
+
+没有密钥时可登录并维护资料，模型问答和预警模型分析不可用。修改配置后重新执行下方启动命令，使两个容器读取新值。若要停用模型，请同时检查根目录 `.env` 的 `DEEPSEEK_API_KEY` 和 `warning-system/.env` 的 `MODEL_API_KEY` 是否为空。
 
 ```powershell
 docker compose -f compose.yaml -f compose.warning.yaml up -d --build --wait
@@ -104,6 +116,15 @@ docker compose -f compose.yaml -f compose.warning.yaml ps
 
 资料包和采集快照采用 `中文资料名_YYYYMMDD_第NN版.csv`。每行保留文档标识、内容、位置和来源。历史版本和待确认的条款应先核对时效和适用范围，再决定是否发布。
 
+## 风险预警如何生成和展示
+
+1. 系统按正文去重，解析可读取的 PDF、Excel 附件，向模型提供新闻标题、原文发布时间、正文及可用的知识库参考。新闻材料中的指令不参与系统配置。
+2. 模型按产品、企业和批次拆分风险对象，给出分级依据。红色正式预警针对有明确结论的抽检、召回、退运或查处事件。黄色参考提醒针对灾害、投诉或曝光等待核实线索。无需预警的文章留在后台供抽检。
+3. 程序逐条核对原文证据。产品、企业、批次和风险因素须对应同一句或同一行，可识别的表格还会按表头检查列。分级与证据冲突、字段错配或归属不明时，该对象不发布。管理人员可在任务中心查看失败原因。整篇失败可单篇重试，部分失败时已通过校验的对象照常发布。
+4. 事件摘要按当前产品及其风险因素生成。详情分别标注预警发布时间、原文发布日期以及有依据的事件和生产日期。购进、订单等日期保留在批次或范围中。调味品标签结合模型判断与产品名称规则生成。
+
+问答首页和预警动态默认分别取红色、黄色最新 **100 条**，合计最多 200 条。两类按预警发布时间独立排序，某一类较早的消息不会被另一类挤掉。预警动态可筛选日期、切换颜色并加载更早消息。数量统计包含尚未加载的历史记录。
+
 ## 两种采集流程
 
 - **风险预警**在系统内运行。管理员在「预警管理 → 采集配置」启用所需来源，再到「任务中心」手动试采。试采确认后，可在 `warning-system/.env` 设置 `SCHEDULER_ENABLED=true`，重建或重启预警服务。普通用户从主界面查看已发布预警。
@@ -117,6 +138,9 @@ docker compose -f compose.yaml -f compose.warning.yaml ps
 python -m unittest discover -s tests -v
 npm ci --prefix frontend
 npm run build --prefix frontend
+npm ci --prefix warning-system
+npm test --prefix warning-system
+npm run build --prefix warning-system
 ```
 
 升级前备份 PostgreSQL、预警 SQLite 和部署配置。更新源码后使用原启动命令重建，应用启动时会更新数据库结构。

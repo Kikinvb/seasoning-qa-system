@@ -37,6 +37,7 @@ type KbReference = {
 };
 type AlertTier = 'formal' | 'advisory';
 type Alert = {
+  news_published_at?: string | null;
   id: number;
   news_id: number;
   same_news_count?: number;
@@ -50,6 +51,10 @@ type Alert = {
   payload: {
     alertTier?: AlertTier;
     advisoryReason?: string;
+    evidenceType?: string;
+    decisionBasis?: string;
+    productionDate?: string;
+    eventDate?: string;
     food: string;
     region: string;
     company: string;
@@ -72,7 +77,7 @@ const advisoryReasonOf = (alert: Alert): string =>
 const sortAlertsByTier = (list: Alert[]) =>
   [...list].sort((a, b) => {
     const diff = (alertTierOf(a) === 'advisory' ? 1 : 0) - (alertTierOf(b) === 'advisory' ? 1 : 0);
-    return diff !== 0 ? diff : b.id - a.id;
+    return diff || Date.parse(b.published_at) - Date.parse(a.published_at) || b.id - a.id;
   });
 async function api(path: string, options: RequestInit = {}) {
   const res = await fetch('/api' + path, {
@@ -91,6 +96,7 @@ const send = (path: string, data: unknown = {}, method = 'POST') =>
 const fmt = (value?: string | null) =>
   value
     ? new Date(value).toLocaleString('zh-CN', {
+        year: 'numeric',
         month: '2-digit',
         day: '2-digit',
         hour: '2-digit',
@@ -391,8 +397,12 @@ function AlertDetail({ alert }: { alert: Alert }) {
     navigator.clipboard?.writeText(template).catch(() => {});
     setCopiedTip('已复制结构化提问背景，可前往问答系统粘贴提问');
   };
+  const ifPresent = (label: string, value?: string): [string, string][] => value ? [[label, value]] : [];
   const fields: [string, React.ReactNode][] = [
     ['事件摘要', a.summary],
+    ...ifPresent('分级依据', a.evidenceType && a.evidenceType + ' · ' + a.decisionBasis),
+    ...ifPresent('事件日期', a.eventDate),
+    ...ifPresent('生产日期', a.productionDate),
     ['涉及企业', a.company || (isAdvisory ? '早期线索暂未明确（待核实）' : '原文未明确')],
     [
       '涉及批次 / 范围',
@@ -410,6 +420,8 @@ function AlertDetail({ alert }: { alert: Alert }) {
     ['影响', a.impact || '原文未明确'],
     ['关注事项', a.advice || (isAdvisory ? '建议结合对应国标控制指标提前开展原料预防排查，并关注后续官方通报' : '关注后续监管通报及涉事产品信息')],
   ];
+  if (alert.news_published_at)
+    fields.unshift(['原文发布日期', new Date(alert.news_published_at).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })]);
   if (alert.title) fields.unshift(['相关新闻', alert.title]);
   return (
     <div className="detail">
@@ -423,7 +435,7 @@ function AlertDetail({ alert }: { alert: Alert }) {
           <span className="tag tier-formal">红色正式预警</span>
         )}
         {a.seasoning && <span className="tag green">调味品相关</span>}
-        <span className="muted">发布于 {fmt(alert.published_at)}</span>
+        <span className="muted">预警发布于 {fmt(alert.published_at)}</span>
       </div>
       <div className="alert-detail-head">
         <h3>
@@ -551,7 +563,6 @@ function DashboardFeed({
     },
     [dates.start, dates.end],
   );
-  const [more, setMore] = useState(true);
   const cursor = useRef(0);
   const generation = useRef<number | null>(null);
   const inFlight = useRef(false);
@@ -579,23 +590,32 @@ function DashboardFeed({
       const replaced = generation.current !== null && generation.current !== (next.generation ?? 0);
       generation.current = next.generation ?? 0;
       if (replaced) {
-        setMore(true);
         setDetail(null);
         cards.current?.scrollTo({ left: 0 });
       }
       cursor.current = next.cursor;
-      setData((old: any) => ({
-        ...next,
-        items: sortAlertsByTier(
-          [
-            ...incoming,
-            ...(replaced ? [] : old.items).filter(
-              (a: Alert) =>
-                !incoming.some((n: Alert) => n.id === a.id) && !next.withdrawnIds?.includes(a.id),
-            ),
-          ].map((a: Alert) => ({ ...a, is_read: next.readIds?.includes(a.id) ? 1 : a.is_read })),
-        ),
-      }));
+      setData((old: any) => {
+        // Keep the latest 100 per tier, plus any history explicitly loaded by the user.
+        const remaining = { formal: 100, advisory: 100 };
+        if (!replaced) {
+          for (const tier of ['formal', 'advisory'] as const) {
+            const loaded = old.items.filter((a: Alert) => alertTierOf(a) === tier).length;
+            remaining[tier] = Math.max(100, loaded);
+          }
+        }
+        return {
+          ...next,
+          items: sortAlertsByTier(
+            [
+              ...incoming,
+              ...(replaced ? [] : old.items).filter(
+                (a: Alert) =>
+                  !incoming.some((n: Alert) => n.id === a.id) && !next.withdrawnIds?.includes(a.id),
+              ),
+            ].map((a: Alert) => ({ ...a, is_read: next.readIds?.includes(a.id) ? 1 : a.is_read })),
+          ).filter(a => remaining[alertTierOf(a)]-- > 0),
+        };
+      });
       setDetail((current) => (current && next.withdrawnIds?.includes(current.id) ? null : current));
       setError('');
       if (document.visibilityState === 'visible') {
@@ -635,6 +655,12 @@ function DashboardFeed({
     data.filteredTierUnread?.advisory ??
     data.tierUnread?.advisory ??
     data.items.filter((a: Alert) => alertTierOf(a) === 'advisory' && !a.is_read).length;
+  const historyQueries = (['formal', 'advisory'] as const).flatMap(tier => {
+    if (tierFilter !== 'all' && tierFilter !== tier) return [];
+    const loaded = data.items.filter((a: Alert) => alertTierOf(a) === tier);
+    const count = tier === 'formal' ? formalCount : advisoryCount;
+    return loaded.length < count ? [{ tier, before: loaded.at(-1)?.id }] : [];
+  });
   const tierScopedItems: Alert[] =
     tierFilter === 'all'
       ? data.items
@@ -1008,24 +1034,25 @@ function DashboardFeed({
             </p>
           </div>
         )}
-        {data.items.length >= 100 && more && (
+        {historyQueries.length > 0 && (
           <button
             className="button load-more"
             onClick={async () => {
               try {
-                const next = await api(alertUrl({ before: data.items.at(-1).id }));
-                if ((next.generation ?? 0) !== generation.current) {
+                const pages = await Promise.all(historyQueries.map(({ tier, before }) =>
+                  api(alertUrl(before ? { tier, before } : { tier })),
+                ));
+                if (pages.some(page => (page.generation ?? 0) !== generation.current)) {
                   await refresh();
                   return;
                 }
                 setData((d: any) => ({
                   ...d,
-                  items: [
+                  items: sortAlertsByTier([
                     ...d.items,
-                    ...next.items.filter((a: Alert) => !d.items.some((x: Alert) => x.id === a.id)),
-                  ],
+                    ...pages.flatMap(page => page.items).filter((a: Alert) => !d.items.some((x: Alert) => x.id === a.id)),
+                  ]),
                 }));
-                setMore(next.items.length === 100);
               } catch (e) {
                 notify((e as Error).message);
               }
