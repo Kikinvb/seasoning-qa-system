@@ -7,11 +7,42 @@ import {visit, SKIP} from 'unist-util-visit'
 import type {Root, PhrasingContent} from 'mdast'
 import './theme.css'
 import './style.css'
+import './chat.css'
+import './workspace.css'
 import Help from './Help'
 import {apiUrl} from './urls'
 
 const logo = new URL('./logo.svg', import.meta.url).href
-
+const chatIcons = {
+  book: 'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1Zm0 0v14',
+  lab: 'M8 3h8m-6 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8',
+  inspect: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6M7 10l2 2 4-4',
+  next: 'M9 5l7 7-7 7',
+  risk: 'M10.3 4.3a2 2 0 0 1 3.4 0l8 14a1.8 1.8 0 0 1-1.6 2.7H3.9a1.8 1.8 0 0 1-1.6-2.7zM12 9v5m0 3v.1',
+  discuss: 'M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM7 9h10M7 13h6',
+  monitor: 'M3 12h4l3-8 4 16 3-8h4',
+  books: 'M3 5h4v15H3zM10 5h3v15h-3zM15 5l3-1 4 15-3 1z',
+  settings: 'M4 7h4m4 0h8M4 17h8m4 0h4M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0Zm4 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
+  upload: 'M4 15v4q0 1 1 1h14q1 0 1-1v-4M12 15V3m-5 5 5-5 5 5',
+  file: 'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4',
+  pending: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2',
+  processing: 'M3 10a9 9 0 0 1 16-4l2 4m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-4m0 6v-6h6',
+  ok: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM8 12l3 3 5-6',
+  failed: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v6m0 3v.2',
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0ZM15 15l6 6',
+  new: 'M12 5v14M5 12h14',
+  history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2',
+  bell: 'M5 10a7 7 0 0 1 14 0c0 4 1 5 2 7H3c1-2 2-3 2-7M10 20a3 3 0 0 0 4 0M12 2v1',
+  date: 'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v4M17 3v4M3 10h18M7 14h2m3 0h2M7 17h2',
+}
+const questionStarters = [
+  ['book', '酱油国标', '酿造酱油中氨基酸态氮的现行国标要求是多少？'],
+  ['lab', '添加剂限量', '酱油中苯甲酸钠的最大使用量是多少？'],
+  ['inspect', '抽检案例', '近期国内有哪些酱油抽检不合格案例？'],
+] as const
+function ChatIcon({name}: {name: keyof typeof chatIcons}) {
+  return <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d={chatIcons[name]}/></svg>
+}
 type Chat = {id: string; title: string; updated_at?: string}
 type Source = {replaces_id: string | null; created_at: string; category: string; description: string; publication: string; id: string; filename: string; source_type: string; collection_key: string | null; parse_status: string; parse_error: string | null; documents: number; chunks: number; review_chunks: number}
 type DocumentOrigin = {source_type?: string; issuer?: string | null; document_kind?: string | null; data_issue?: string | null}
@@ -348,33 +379,25 @@ function formatWarningTime(value?: string | null) {
 function buildAlertFollowupQuestion(info: AskAlertEventPayload): string {
   const tier: WarningAlertTier = info.alertTier === 'advisory' ? 'advisory' : 'formal'
   if (tier === 'advisory') {
-    const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}风险参考线索`
     const lines = [
       '以下为黄色参考提醒（尚未获官方抽检实锤），请重点分析可能涉及的原料风险因素、对应国标控制指标与企业预防排查建议：',
-      `- 线索标题：${headline}`,
       `- 涉及原料/品类：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
       info.region ? `- 涉及地区/产区：${info.region}` : '',
       info.company ? `- 提及主体：${info.company}` : '',
       info.batch ? `- 提及范围：${info.batch}` : '',
       `- 风险线索：${info.factor}`,
       info.advisoryReason ? `- 风险影响提示：${info.advisoryReason}` : '',
-      info.summary ? `- 事件摘要：${info.summary}` : '',
-      `- 原文证据摘录：「${info.evidence}」`,
       '请结合我国现行食品安全国家标准与规范，重点说明：1）该线索可能涉及的原料安全风险因素（如霉菌毒素、农残、重金属、微生物或理化变质等）；2）对应的现行国标标准号及关键控制指标；3）生产企业在原料采购验收、贮存与过程管控方面的具体预防排查建议。',
     ].filter(Boolean)
     return lines.join('\n')
   }
-  const headline = info.title?.trim() || `${info.region ? info.region + ' ' : ''}${info.food}食品安全风险事件`
   const lines = [
     '请结合我国现行食品安全法律法规、部门规章与食品安全标准，针对以下风险预警事件进行分析：',
-    `- 事件标题：${headline}`,
     `- 涉事食品：${info.food}${info.seasoning ? '（调味品相关）' : ''}`,
     info.region ? `- 涉及地区：${info.region}` : '',
     info.company ? `- 涉及企业：${info.company}` : '',
     info.batch ? `- 涉及批次/范围：${info.batch}` : '',
     `- 风险因素：${info.factor}`,
-    info.summary ? `- 事件摘要：${info.summary}` : '',
-    `- 原文证据摘录：「${info.evidence}」`,
     '请问：1）该涉事食品及风险指标在我国现行食品安全国家标准或相关规范中有哪些限量指标与合规判定要求？2）依据《中华人民共和国食品安全法》及相关规章，出现此类不合格或风险情形应如何依法处置及承担何种法律责任？',
   ].filter(Boolean)
   return lines.join('\n')
@@ -412,6 +435,35 @@ function remarkCitations(count: number) {
       })
     }
   }
+}
+function useRecordPage(total: number, filterKey: string) {
+  const [index, setIndex] = useState(0)
+  const [size, setSize] = useState(15)
+  const top = useRef<HTMLDivElement>(null)
+  const last = size ? Math.max(0, Math.ceil(total / size) - 1) : 0
+  const current = Math.min(index, last)
+  useEffect(() => {setIndex(0)}, [filterKey])
+  useEffect(() => {setIndex(i => Math.min(i, last))}, [last])
+  const go = (next: number) => {
+    setIndex(next)
+    top.current?.scrollIntoView({block: 'start'})
+  }
+  const start = current * size
+  const end = size ? Math.min(start + size, total) : total
+  const controls = total > 15 && <div className="record-pages">
+    <span aria-live="polite">第 {start + 1}–{end} 条，共 {total} 条</span>
+    <select aria-label="每页条数" value={size} onChange={event => {setSize(Number(event.target.value)); go(0)}}>
+      <option value={15}>每页 15 条</option><option value={50}>每页 50 条</option><option value={0}>显示全部</option>
+    </select>
+    <button disabled={!current} onClick={() => go(current - 1)}>上一页</button>
+    <button disabled={current === last} onClick={() => go(current + 1)}>下一页</button>
+  </div>
+  return {top, start, end, controls}
+}
+
+const statusIcons: Record<string, keyof typeof chatIcons> = {pending: 'pending', processing: 'processing', ok: 'ok', failed: 'failed'}
+function Stat({icon, label, count}: {icon: keyof typeof chatIcons; label: string; count: number}) {
+  return <><span className={'stat-symbol ' + icon}><ChatIcon name={icon}/></span><span className="stat-value"><span>{label}</span><strong>{count.toLocaleString()}</strong></span></>
 }
 const statuses: Record<string, string> = {pending: '等待导入', processing: '解析与索引中', ok: '已就绪', failed: '导入失败'}
 const publicationLabels: Record<string, string> = {draft: '草稿', published: '已发布', disabled: '已停用'}
@@ -690,12 +742,13 @@ function App({user}: {user: User}) {
   const [historyOpen, setHistoryOpen] = useState(false)
   const adminGroupForPage = (target: Page) => adminGroups.find(group => (group.pages as readonly Page[]).includes(target))?.label ?? ''
   const [expandedAdminGroup, setExpandedAdminGroup] = useState<string>(() => adminGroupForPage(allowedPage(user)))
-  const [chatSidebarOpen, setChatSidebarOpen] = useState(true)
+  const [chatSidebarOpen, setChatSidebarOpen] = useState(false)
   const [mainSidebarOpen, setMainSidebarOpen] = useState(true)
-  const [chatSidebarWidth, setChatSidebarWidth] = useState(280)
+  const [chatSidebarWidth, setChatSidebarWidth] = useState(260)
   const [recoveryOpen,setRecoveryOpen] = useState(false)
   const [passwordOpen, setPasswordOpen] = useState(false)
   const [taskStatus, setTaskStatus] = useState('')
+  const [taskQuery, setTaskQuery] = useState('')
   useEffect(() => {
     const sync = () => {
       const next = allowedPage(user)
@@ -721,6 +774,9 @@ function App({user}: {user: User}) {
   const [messages, setMessages] = useState<Message[]>([])
   const [draft, setDraft] = useState('')
   const [queryDate, setQueryDate] = useState('')
+  const [editingDate, setEditingDate] = useState(false)
+  const questionBox = useRef<HTMLTextAreaElement>(null)
+  const warningPanel = useRef<HTMLElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -813,8 +869,11 @@ function App({user}: {user: User}) {
     loaded: boolean
   }>({items: [], unread: 0, formalCount: 0, advisoryCount: 0, formalUnread: 0, advisoryUnread: 0, loaded: false})
   const [warningTierFilter, setWarningTierFilter] = useState<'all' | WarningAlertTier>('all')
+  const [eventPage, setEventPage] = useState(0)
+  const eventPages = Math.max(1, Math.ceil(warningFeed.items.length / 3))
+  const eventOffset = messages.length ? 0 : (eventPage % eventPages) * 3
   const [warningDetail, setWarningDetail] = useState<WarningAlertItem>()
-  const [warningAutoScroll, setWarningAutoScroll] = useState(true)
+  const [warningAutoScroll, setWarningAutoScroll] = useState(false)
   const warningTrackRef = useRef<HTMLDivElement>(null)
   const warningPausedRef = useRef(false)
   const askAlertHandlerRef = useRef<(payload: AskAlertEventPayload) => void>(() => undefined)
@@ -871,9 +930,11 @@ function App({user}: {user: User}) {
   useEffect(() => {
     try {localStorage.setItem(uploadHistoryKey, JSON.stringify(localAttempts))} catch {}
   }, [uploadHistoryKey, localAttempts])
-  useEffect(() => {end.current?.scrollIntoView({block: 'end'})}, [messages])
+  useEffect(() => {if (messages.length) end.current?.scrollIntoView({block: 'end'})}, [messages])
 
   async function openChat(id?: string) {
+    setEventPage(0)
+    if (window.matchMedia('(max-width: 760px)').matches) setChatSidebarOpen(false)
     const ticket = ++selection.current
     setPage('chat')
     setError('')
@@ -1006,6 +1067,7 @@ function App({user}: {user: User}) {
   }
 
   async function openWarningAlertDetail(item: WarningAlertItem) {
+    warningPanel.current?.hidePopover()
     try {
       const detailData = await api<WarningAlertItem>('/warning/alerts/' + item.id)
       void api('/warning/alerts/' + item.id + '/read', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'}).catch(() => undefined)
@@ -1024,7 +1086,15 @@ function App({user}: {user: User}) {
     }
   }
 
+  function askAboutItem(item: WarningAlertItem) {
+    askFromWarningAlert({
+      ...item.payload, id: item.id, title: item.title,
+      alertTier: resolveWarningTier(item), advisoryReason: resolveAdvisoryReason(item),
+    })
+  }
+
   function askFromWarningAlert(alertPayload: AskAlertEventPayload) {
+    warningPanel.current?.hidePopover()
     setWarningDetail(undefined)
     const structuredQuestion = buildAlertFollowupQuestion(alertPayload)
     if (busy) {
@@ -1066,7 +1136,7 @@ function App({user}: {user: User}) {
     if (page !== 'chat' || !warningAutoScroll || visibleWarningItems.length <= 1) return
     const timer = window.setInterval(() => {
       const track = warningTrackRef.current
-      if (!track || warningPausedRef.current || document.hidden || warningDetail) return
+      if (!track || !track.clientWidth || warningPausedRef.current || document.hidden || warningDetail) return
       if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
       const atEnd = track.scrollLeft + track.clientWidth >= track.scrollWidth - 8
       track.scrollTo({
@@ -1211,10 +1281,38 @@ function App({user}: {user: User}) {
     finally {setGapBusyId(undefined)}
   }
 
+  const uploadControl = <label className={'primary file-button' + (uploading ? ' disabled' : '')}>
+    <ChatIcon name="upload"/>{uploading ? '上传中…' : '选择文件上传'}
+    <input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading}
+      onChange={event => {void processGenericUploadQueue(Array.from(event.target.files ?? [])); event.target.value = ''}} />
+  </label>
+  const matchesTask = (name: string) => name.toLowerCase().includes(taskQuery.trim().toLowerCase())
+  const visibleTasks = sources.filter(source => (!taskStatus || source.parse_status === taskStatus) && matchesTask(source.filename))
+  const visibleFailures = failedUploads.filter(attempt => matchesTask(attempt.target))
+  const taskPage = useRecordPage(visibleTasks.length, JSON.stringify([taskStatus, taskQuery]))
+  const recordCount = libraryView === 'documents' ? filteredDocuments.length : libraryView === 'files' ? filteredSources.length : filteredGaps.length
+  const catalogPage = useRecordPage(recordCount, JSON.stringify([libraryView, filter, categoryFilter, statusFilter, gradeFilter, onlyReviewFilter, gapFilter, gapStatusFilter]))
+  const adminNavigation = adminPages.has(page) && <nav className="unified-admin-tabs" aria-label="后台导航">
+        {adminGroups.filter(group => group.pages.some(item => canAccessAdminPage(user, item))).map((group, index) => {
+          const accessiblePages = group.pages.filter(item => canAccessAdminPage(user, item))
+          const active = accessiblePages.some(item => item === page)
+          const expanded = expandedAdminGroup === group.label
+          const id = `admin-group-${index}`
+          return <div key={group.label} className={'unified-admin-group' + (expanded ? ' is-expanded' : '') + (active ? ' is-active-group' : '')}>
+            <button type="button" className="admin-group-toggle" aria-expanded={expanded} aria-controls={id}
+              onClick={() => setExpandedAdminGroup(prev => prev === group.label ? '' : group.label)}>
+              <ChatIcon name={group.label === '预警管理' ? 'monitor' : group.label === '知识库管理' ? 'books' : 'settings'}/>{group.label}<span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+            </button>
+            <div id={id} className="admin-group-links" hidden={!expanded}>
+              {accessiblePages.map(item => <button type="button" key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
+            </div>
+          </div>
+        })}
+      </nav>
   return <div className="layout">
     <aside className={mainSidebarOpen ? 'sidebar' : 'sidebar sidebar-collapsed'} aria-label="主导航侧栏">
       <div className="sidebar-heading">
-        <div className="brand" title={systemName}><img className="brand-logo" src={logo} alt="" /><div>{systemName}</div></div>
+        <div className="brand" title={systemName}><img className="brand-logo" src={logo} alt="" /><div>调味品安全风险<br/>监测预警及问答系统</div></div>
         <button className="sidebar-toggle" aria-label={mainSidebarOpen ? '收起主导航' : '展开主导航'} title={mainSidebarOpen ? '收起主导航' : '展开主导航'}
           aria-expanded={mainSidebarOpen} aria-controls="main-navigation" onClick={() => setMainSidebarOpen(open => !open)}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14m7-10-3 3 3 3"/></svg>
@@ -1232,41 +1330,41 @@ function App({user}: {user: User}) {
           <span>开发者工作台</span>
         </button>}
       </nav>
+      {mainSidebarOpen && adminNavigation}
       <div className="model" title={model?.configured ? 'API 已配置' : '等待配置 API 密钥'}><span className={model?.configured ? 'dot ready' : 'dot'} />{model?.model === 'deepseek-flash' || !model ? 'DeepSeek Flash' : model.model}{model && !model.configured && ' · 待配置'}</div>
     </aside>
     <main>
-      <header className="workspace-header"><span className="workspace-title">{adminPages.has(page) ? '开发者工作台' : pageTitles[page]}</span><AccountMenu user={user} onRecovery={()=>setRecoveryOpen(true)} onPassword={() => setPasswordOpen(true)} onHelp={() => setPage('help')}/></header>
+      <header className={'workspace-header' + (page === 'chat' ? ' chat-header' : '')}>
+        {page === 'chat' ? <>
+          <button className="chat-action new-question" disabled={busy} onClick={() => {void openChat(); questionBox.current?.focus()}}>
+            <ChatIcon name="new"/>新建会话
+          </button>
+          <button className="chat-action" aria-expanded={chatSidebarOpen} aria-controls="recent-chats" onClick={() => setChatSidebarOpen(open => !open)}>
+            <ChatIcon name="history"/>历史会话
+          </button>
+          <button className="chat-action warning-trigger" popoverTarget="recent-warnings" aria-label={'近期预警，' + warningFeed.unread + ' 条未读'}>
+            <ChatIcon name="bell"/><span>近期预警</span>
+            {warningFeed.unread > 0 && <b>{warningFeed.unread}</b>}
+          </button>
+        </> : <div className="workspace-title">
+          {adminPages.has(page) && <><span>开发者工作台</span>{adminGroupForPage(page) !== pageTitles[page] && <span>{adminGroupForPage(page)}</span>}</>}
+          <strong>{pageTitles[page]}</strong>
+        </div>}
+        <AccountMenu user={user} onRecovery={()=>setRecoveryOpen(true)} onPassword={() => setPasswordOpen(true)} onHelp={() => setPage('help')}/>
+      </header>
       {error && <div className="alert" role="alert">{error}</div>}
       {notice && <div className="notice" role="status">{notice}</div>}
-      {adminPages.has(page) && <nav className="unified-admin-tabs" aria-label="后台导航">
-        {adminGroups.filter(group => group.pages.some(item => canAccessAdminPage(user, item))).map((group, index) => {
-          const accessiblePages = group.pages.filter(item => canAccessAdminPage(user, item))
-          const active = accessiblePages.some(item => item === page)
-          const expanded = expandedAdminGroup === group.label
-          const id = `admin-group-${index}`
-          return <div key={group.label} className={'unified-admin-group' + (expanded ? ' is-expanded' : '') + (active ? ' is-active-group' : '')}>
-            <button type="button" className="admin-group-toggle" aria-expanded={expanded} aria-controls={id}
-              onClick={() => setExpandedAdminGroup(prev => prev === group.label ? '' : group.label)}>
-              {group.label}<span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
-            </button>
-            <div id={id} className="admin-group-links" hidden={!expanded}>
-              {accessiblePages.map(item => <button type="button" key={item} aria-current={page === item ? 'page' : undefined} onClick={() => setPage(item)}>{pageTitles[item]}</button>)}
-            </div>
-          </div>
-        })}
-      </nav>}
+      {!mainSidebarOpen && adminNavigation}
       <div className={adminPages.has(page) ? 'unified-content unified-admin' : 'unified-content'}>
       {page === 'warning' || warningTabs.has(page) ? <iframe className="warning-frame" title={pageTitles[page]} src={apiUrl('/warning-ui/?view=') + (page === 'warning' ? 'dashboard' : page)}/> : page === 'chat' ? <div className="chat-layout">
         <aside className={chatSidebarOpen ? 'chat-sidebar' : 'chat-sidebar chat-sidebar-collapsed'} aria-label="会话侧栏" style={{width: chatSidebarOpen ? chatSidebarWidth : undefined}}>
           <div className="chat-sidebar-actions">
-            {chatSidebarOpen && <button className="new-chat-button" disabled={busy} onClick={() => void openChat()}>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建会话
-            </button>}
+            <button className="find-chat" disabled={busy} onClick={() => setHistoryOpen(true)}><ChatIcon name="history"/>搜索全部会话</button>
             <button className="chat-panel-toggle" aria-label={chatSidebarOpen ? '收起会话侧栏' : '展开会话侧栏'} title={chatSidebarOpen ? '收起会话侧栏' : '展开会话侧栏'} aria-expanded={chatSidebarOpen} aria-controls="recent-chats" onClick={() => setChatSidebarOpen(open => !open)}>
               <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14m7-10-3 3 3 3"/></svg>
             </button>
           </div>
-      <div className="history" id="recent-chats" hidden={!chatSidebarOpen}><div className="history-heading"><small>最近会话</small><button disabled={busy} onClick={() => setHistoryOpen(true)}>搜索 / 全部</button></div>{chats.slice(0,10).map(chat => <div key={chat.id} className={'history-row' + (chat.id === session ? ' selected' : '')}>
+      <div className="history" id="recent-chats" hidden={!chatSidebarOpen}><div className="history-heading"><small>最近会话</small></div>{chats.slice(0,10).map(chat => <div key={chat.id} className={'history-row' + (chat.id === session ? ' selected' : '')}>
         <button className="history-title" title={chat.title} disabled={busy} onClick={() => void openChat(chat.id)}>{chat.title}</button>
         <details className="chat-options"><summary aria-label={'操作会话：'+chat.title}>⋯</summary><div><button disabled={busy} onClick={async () => {const title=window.prompt('重命名会话',chat.title); if(!title?.trim()) return; try {await api('/chats/'+chat.id,json('PATCH',{title})); await refreshChats()} catch(e) {showError(e)}}}>重命名</button><button disabled={busy} onClick={() => void deleteChat(chat)}>删除</button></div></details>
       </div>)}{!chats.length && <p className="history-empty">暂无会话</p>}</div>
@@ -1286,9 +1384,9 @@ function App({user}: {user: User}) {
             const width = e.currentTarget.previousElementSibling!.getBoundingClientRect().width
             setChatSidebarWidth(Math.round(Math.max(160, Math.min(max, width + (e.key === 'ArrowRight' ? 16 : -16)))))
           }}/>}
-        <div className="chat-content">
-        <section className="conversation" aria-label="对话">
+        <div className={'chat-content' + (!messages.length ? ' is-start' : '')}>
           <section
+            id="recent-warnings" popover="auto" ref={warningPanel}
             className="mini-warning-strip"
             aria-label="近期食品安全风险预警"
             onPointerEnter={() => {warningPausedRef.current = true}}
@@ -1433,22 +1531,7 @@ function App({user}: {user: User}) {
                           disabled={busy}
                           onClick={e => {
                             e.stopPropagation()
-                            askFromWarningAlert({
-                              id: item.id,
-                              title: item.title,
-                              alertTier: tier,
-                              advisoryReason,
-                              food: item.payload.food,
-                              region: item.payload.region,
-                              company: item.payload.company,
-                              batch: item.payload.batch,
-                              factor: item.payload.factor,
-                              summary: item.payload.summary,
-                              evidence: item.payload.evidence,
-                              seasoning: item.payload.seasoning,
-                              kbBasis: item.payload.kbBasis,
-                              kbReferences: item.payload.kbReferences,
-                            })
+                            askAboutItem(item)
                           }}
                         >
                           {isAdvisory ? '围绕此线索提问' : '围绕此事件提问'}
@@ -1470,12 +1553,12 @@ function App({user}: {user: User}) {
               </p>
             )}
           </section>
-          {messages.length === 0 && <div className="welcome">
-            <img className="welcome-logo" src={logo} alt="" /><h1>调味品安全问答</h1>
-            <p>可查询调味品标准、检测指标与安全要求，并通过回答中的引用核对原文。</p>
-          </div>}
+          {messages.length === 0 ? <div className="chat-intro">
+            <h1><img src={logo} alt="" />调味品安全问答</h1>
+            <p>查询食品标准、添加剂限量和抽检案例</p>
+          </div> : <section className="conversation" aria-label="对话">
           {messages.map((message, index) => <article key={index} className={'message ' + message.role}>
-            <div className="speaker">{message.role === 'user' ? '你' : '知识库助手'}</div>
+            <div className="speaker">{message.role === 'user' ? '你' : <><img src={logo} alt=""/>知识库助手</>}</div>
             {message.role === 'user' ? <div className="message-text">{message.content}</div> : (
               <>
               <div className="answer-text">
@@ -1580,26 +1663,20 @@ function App({user}: {user: User}) {
             )}
           </article>)}
           <div ref={end} />
-        </section>
+        </section>}
         <div className="composer-shell">
-          <div className="composer-toolbar" aria-label="提问工具栏">
-            <label className="query-date-picker">
-              <span>查阅日期</span>
-              <input type="date" aria-label="查阅日期" value={queryDate} disabled={busy} onChange={event => setQueryDate(event.target.value)} />
-            </label>
-            {queryDate ? (
-              <div className="query-date-active" role="status">
-                <span>当前查阅日期：{queryDate}</span>
-                <button type="button" className="query-date-reset" disabled={busy} onClick={() => setQueryDate('')}>恢复今日</button>
-              </div>
-            ) : (
-              <span className="query-date-hint">默认按今日（北京时间）核验法规标准效力</span>
-            )}
-          </div>
           <form className="composer" onSubmit={event => {event.preventDefault(); void ask(draft)}}>
-            <textarea rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder="输入调味品名称、指标或想核查的问题…" onKeyDown={event => {
+            <textarea ref={questionBox} rows={1} value={draft} maxLength={2000} onChange={event => setDraft(event.target.value)} aria-label="问题" placeholder={messages.length ? '继续提问…' : '例如，食醋的总酸含量有什么要求？'} onKeyDown={event => {
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {event.preventDefault(); void ask(draft)}
             }} />
+            <div className="date-control">
+              {editingDate || queryDate ? <>
+                <input autoFocus type="date" aria-label="查阅日期" value={queryDate} disabled={busy} onChange={event => setQueryDate(event.target.value)} />
+                <button type="button" disabled={busy} onClick={() => {setQueryDate(''); setEditingDate(false)}}>{queryDate ? '恢复今日' : '取消'}</button>
+              </> : <button type="button" title="选择查阅日期，按当时有效的标准查询" disabled={busy} onClick={() => setEditingDate(true)}>
+                <ChatIcon name="date"/>按今日标准<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.4"/></svg>
+              </button>}
+            </div>
             <button className="send-button" type="submit" aria-label={busy ? '回答中' : '发送问题'} title={busy ? '回答中' : '发送问题'} disabled={busy || !draft.trim()}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 {busy ? <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" /> : <path d="M12 19V5m-6 6 6-6 6 6" />}
@@ -1607,121 +1684,143 @@ function App({user}: {user: User}) {
             </button>
           </form>
         </div>
+        {!messages.length && <div className="question-starters" role="group" aria-label="示例问题">
+          {questionStarters.map(([icon, label, question]) => <button key={icon}
+            title={question} disabled={busy || (!!draft.trim() && !questionStarters.some(([, , sample]) => sample === draft))} onClick={() => {
+              setDraft(question)
+              questionBox.current?.focus()
+            }}>
+            <ChatIcon name={icon}/>{label}
+          </button>)}
+        </div>}
+        {(warningFeed.items.length > 0 || !messages.length) && <section className="event-list" aria-label="近期风险预警">
+          {!messages.length && <div className="event-heading">
+            <h2><ChatIcon name="monitor"/>近期风险预警</h2>
+            {eventPages > 1 && <button onClick={() => setEventPage(p => (p + 1) % eventPages)}><ChatIcon name="processing"/>换一批</button>}
+            <button popoverTarget="recent-warnings">查看更多预警<ChatIcon name="next"/></button>
+          </div>}
+          {!warningFeed.items.length && <p>{warningFeed.loaded ? '暂无近期预警' : '正在加载预警…'}</p>}
+          {warningFeed.items.slice(eventOffset, eventOffset + (messages.length ? 1 : 3)).map(item => {
+            const advisory = resolveWarningTier(item) === 'advisory'
+            const title = [item.payload.region, item.payload.food].filter(Boolean).join(' · ') || item.title
+            const risk = advisory ? resolveAdvisoryReason(item) : item.payload.factor || item.payload.impact
+            return <article className="event-row" key={item.id}>
+              <button className="event-detail" onClick={() => void openWarningAlertDetail(item)} title={'查看详情 · ' + title}>
+                <span className={advisory ? 'event-symbol advisory' : 'event-symbol'} role="img" aria-label={advisory ? '黄色参考提醒' : '红色正式预警'}><ChatIcon name={advisory ? 'bell' : 'risk'}/></span>
+                <span className="event-caption"><strong>{item.payload.food || title}</strong>
+                  {item.payload.region && item.payload.food && <span className="event-place" title={item.payload.region}>{item.payload.region}</span>}
+                  <small>{advisory ? '待核实 · ' : ''}{risk}</small>
+                </span>
+              </button>
+              <time title={formatWarningTime(item.published_at)}>{formatWarningTime(item.published_at).slice(5,10)}</time>
+              <button className="event-ask" disabled={busy} onClick={() => askAboutItem(item)}>
+                <ChatIcon name="discuss"/>
+                {advisory ? '围绕此线索提问' : '围绕此事件提问'}
+              </button>
+            </article>
+          })}
+        </section>}
         </div>
-      </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement self={user.id}/> : page === 'tasks' ? <section className="library">
-        <h1>导入任务</h1><p>查看文件处理进度，失败任务可重试。每两秒自动更新。</p>
-        <div className="task-summary">{Object.entries(statuses).map(([key,label]) => <button key={key} className={taskStatus === key ? 'selected' : ''} onClick={() => setTaskStatus(taskStatus === key ? '' : key)}><strong>{sources.filter(s => s.parse_status === key).length}</strong><span>{label}</span></button>)}</div>
-        <div className="library-toolbar"><h2>任务记录</h2><select className="library-category" aria-label="筛选任务状态" value={taskStatus} onChange={e => setTaskStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(statuses).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></div>
-        {sources.filter(s => !taskStatus || s.parse_status === taskStatus).map(source => <article className="source task-row" key={source.id}>
-          <div><strong>{source.filename}</strong><p>{new Date(source.created_at).toLocaleString()} · {statuses[source.parse_status]}</p>
-            <small>{source.documents} 份文档 · {source.chunks} 条切片</small>
-            {source.parse_error && <p className="task-error">{source.parse_error}</p>}
-            <OriginDetails source_type={source.source_type} />
-            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
+      </div> : page === 'help' ? <Help role={user.role}/> : page === 'models' ? <ModelManagement /> : page === 'audit' ? <AuditLog /> : page === 'users' ? <UserManagement self={user.id}/> : page === 'tasks' ? <section className="library kb-workspace">
+        <div className="kb-heading">
+          <div><h1>导入任务</h1><p>查看文件解析和索引进度，核对异常片段或重试失败任务。</p></div>
+          <div className="kb-tools"><span className="sync-note">每 2 秒更新</span>{uploadControl}</div>
+        </div>
+        <div className="stat-grid">{Object.entries(statuses).map(([key,label]) =>
+          <button key={key} aria-pressed={taskStatus === key} onClick={() => setTaskStatus(taskStatus === key ? '' : key)}>
+            <Stat icon={statusIcons[key]} label={label} count={sources.filter(s => s.parse_status === key).length}/>
+          </button>)}
+        </div>
+        <div className="kb-panel" ref={taskPage.top}>
+          <div className="library-toolbar">
+            <div className="library-list-heading"><h2>任务记录</h2><span>{visibleTasks.length} 个文件</span></div>
+            <div className="library-filters">
+              <select className="library-category" aria-label="筛选任务状态" value={taskStatus} onChange={e => setTaskStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(statuses).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select>
+              <div className="library-search"><ChatIcon name="search"/><input aria-label="搜索任务文件名" placeholder="搜索文件名" value={taskQuery} onChange={e => setTaskQuery(e.target.value)}/>
+              {taskQuery && <button aria-label="清空搜索" onClick={() => setTaskQuery('')}>×</button>}</div>
+            </div>
           </div>
-          <div className="actions">
+          <table className="kb-table task-table">
+          <thead><tr><th>文件名称</th><th>导入时间</th><th>文档 / 切片</th><th>任务状态</th><th>操作</th></tr></thead>
+          <tbody>{visibleTasks.slice(taskPage.start, taskPage.end).map(source => <tr key={source.id}>
+          <td><div className="file-cell"><ChatIcon name="file"/><div><strong>{source.filename}</strong>
+            <OriginDetails source_type={source.source_type} />
+            {source.parse_error && <p className="task-error">{source.parse_error}</p>}
+            {source.review_chunks > 0 && <p className="task-error">{source.review_chunks} 个片段待核对，已排除出问答检索。</p>}
+          </div></div></td>
+          <td data-label="导入时间">{new Date(source.created_at).toLocaleString('zh-CN',{hour12:false})}</td>
+          <td data-label="文档 / 切片">{source.documents} 份 · {source.chunks.toLocaleString()} 条</td>
+          <td data-label="任务状态"><span className={'state-mark ' + source.parse_status}>{statuses[source.parse_status] ?? source.parse_status}</span></td>
+          <td><div className="actions">
             {canMaintain && source.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'source', id: source.id, title: source.filename, onlyReview: true})}>核对片段（{source.review_chunks}）</button>}
             <a href={apiUrl('/sources/')+source.id+'/file'}>原文件</a>
             {(source.parse_status === 'failed' || canReparse(source)) && <button onClick={() => void changeSource('/sources/'+source.id+'/retry',{method:'POST'})}>
               {source.parse_status === 'failed' ? '重试导入' : '重新解析'}
             </button>}
-          </div>
-        </article>)}
-        {!sources.some(s => !taskStatus || s.parse_status === taskStatus) && <div className="library-empty">暂无匹配的导入任务</div>}
-        {failedUploads.length > 0 && (!taskStatus || taskStatus === 'failed') && <>
+          </div></td>
+        </tr>)}</tbody></table>
+        {!visibleTasks.length && <div className="library-empty">暂无匹配的导入任务</div>}
+        {taskPage.controls}
+        </div>
+        {visibleFailures.length > 0 && (!taskStatus || taskStatus === 'failed') && <div className="kb-panel upload-failures">
           <h2>上传失败与待确认记录</h2>
-          {failedUploads.map(attempt => <article className="source" key={attempt.id ?? attempt.upload_request_id}>
+          {visibleFailures.map(attempt => <article className="source" key={attempt.id ?? attempt.upload_request_id}>
             <div><strong>{attempt.target}</strong><p>{new Date(attempt.created_at).toLocaleString()} · {attempt.status_code === null ? '上传结果待确认' : '上传请求失败 · HTTP ' + attempt.status_code}</p>
               <p className="task-error">{attempt.upload_detail}</p><small>请求编号 {attempt.upload_request_id}</small>
             </div>
           </article>)}
-        </>}
-      </section> : <section className="library">
-        <h1>知识库维护</h1><p>日常单篇上传补库、按篇核对元数据与效力状态，并管理原始文件包版本与高频待补书单。</p>
-        {managing && <div className="upload-box primary-upload-box">
-          <div className="upload-box-head">
-            <div>
-              <h2>上传法规 / 标准文件</h2>
-              <p>日常单篇或少量补库使用。支持文字版 PDF、Word（DOCX）、Excel（XLSX）和 UTF-8 CSV（单份 ≤ 25 MB）；上传新版时会自动检测库内旧版并提醒替换。</p>
-            </div>
-            <div className="actions">
-              <label className={'primary file-button' + (uploading ? ' disabled' : '')}>{uploading ? '上传中…' : '选择文件上传'}<input type="file" multiple accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void processGenericUploadQueue(Array.from(event.target.files ?? [])); event.target.value = ''}} /></label>
-              {!seed && <button type="button" onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
-            </div>
-          </div>
         </div>}
-        {managing && <section className={'advanced-import-panel' + (batchImportOpen ? ' is-open' : '')} aria-label="高级批量采集导入">
-          <div className="advanced-import-head">
-            <div>
-              <strong>高级：导入批量采集数据包（离线采集脚本专用）</strong>
-              <p>仅用于导入外部采集脚本生成的 UTF-8 CSV 分卷与 manifest.json 清单；日常单篇补库请直接使用上方「上传法规 / 标准文件」。</p>
-            </div>
-            <button type="button" className="advanced-toggle-btn" aria-expanded={batchImportOpen} onClick={() => setBatchImportOpen(v => !v)}>
-              {batchImportOpen ? '收起面板 ▴' : '展开导入与规范 ▾'}
-            </button>
-          </div>
-          {batchImportOpen && <CollectionImport onImported={refreshAllLibrary} />}
+      </section> : <section className="library kb-workspace">
+        <div className="kb-heading">
+          <div><h1>知识库维护</h1><p>支持文字版 PDF、DOCX、XLSX 和 UTF-8 CSV。单个文件最多 25 MB，上传时自动检查旧版。</p></div>
+          {managing && <div className="kb-tools">
+              <button type="button" aria-expanded={batchImportOpen} onClick={() => setBatchImportOpen(v => !v)}>{batchImportOpen ? '收起批量导入' : '批量导入'}</button>
+              {uploadControl}
+              {!seed && <button type="button" onClick={() => void changeSource('/sources/seed', {method: 'POST'})}>导入首批资料</button>}
+          </div>}
+        </div>
+        {managing && batchImportOpen && <section className="kb-panel batch-panel" aria-label="高级批量采集导入">
+          <h2>导入批量采集数据包</h2>
+          <p>适用于离线采集脚本生成的 UTF-8 CSV 分卷与 manifest.json 清单。</p>
+          <CollectionImport onImported={refreshAllLibrary} />
         </section>}
-        {managing && health && <div className="kb-health-bar" aria-label="知识库健康体检摘要">
-          <div className="kb-health-top">
-            <div className="kb-health-metrics">
-              <span><strong>{health.total_documents}</strong> 份入库文档</span>
-              <button
-                type="button"
-                className={'health-pill grade-a actionable' + (libraryView === 'documents' && gradeFilter === 'A' ? ' selected' : '')}
-                aria-pressed={libraryView === 'documents' && gradeFilter === 'A'}
-                title="A级：元数据完整且无待核对切片，可直接参与问答。点击筛选或再次点击取消。"
-                onClick={() => toggleHealthGradeFilter('A')}
-              >
-                {libraryView === 'documents' && gradeFilter === 'A' ? '✓ ' : ''}A级 · 信息完整 {health.by_grade.A}
-              </button>
-              <button
-                type="button"
-                className={'health-pill grade-b actionable' + (libraryView === 'documents' && gradeFilter === 'B' ? ' selected' : '')}
-                aria-pressed={libraryView === 'documents' && gradeFilter === 'B'}
-                title="B级：缺少发布/实施/废止日期、日期倒挂或效力状态未明示。点击筛选并逐条在线编辑补全。"
-                onClick={() => toggleHealthGradeFilter('B')}
-              >
-                {libraryView === 'documents' && gradeFilter === 'B' ? '✓ ' : ''}B级 · 元数据待补 {health.by_grade.B}
-              </button>
-              <button
-                type="button"
-                className={'health-pill grade-c actionable' + (libraryView === 'documents' && gradeFilter === 'C' ? ' selected' : '')}
-                aria-pressed={libraryView === 'documents' && gradeFilter === 'C'}
-                title="C级：含解析异常待核对切片或数据异常标记。点击筛选查看。"
-                onClick={() => toggleHealthGradeFilter('C')}
-              >
-                {libraryView === 'documents' && gradeFilter === 'C' ? '✓ ' : ''}C级 · 片段待核 {health.by_grade.C}（{health.total_review_chunks} 条待核对切片）
-              </button>
-            </div>
-            <div className="kb-health-right">
-              <button type="button" className="health-help-btn" aria-expanded={healthHelpOpen} onClick={() => setHealthHelpOpen(v => !v)}>
-                {healthHelpOpen ? '收起分级说明' : '? 分级说明'}
-              </button>
-              <small>基准日期 {health.as_of}</small>
-            </div>
+        {managing && health && <>
+          <div className="stat-grid" aria-label="知识库健康体检摘要">
+            <div><Stat icon="books" label="入库文档" count={health.total_documents}/></div>
+            {(['A','B','C'] as const).map(grade =>
+              <button key={grade} aria-pressed={libraryView === 'documents' && gradeFilter === grade}
+                title={'筛选' + gradeLabels[grade] + '，再次点击取消筛选'} onClick={() => toggleHealthGradeFilter(grade)}>
+                <Stat icon={grade === 'A' ? 'ok' : grade === 'B' ? 'pending' : 'failed'} label={gradeLabels[grade]} count={health.by_grade[grade]}/>
+              </button>)}
+          </div>
+          <div className="grade-notes">
+            <span>基准日期 {health.as_of}　·　{health.total_review_chunks} 条切片待核对</span>
+            <button type="button" aria-expanded={healthHelpOpen} onClick={() => setHealthHelpOpen(v => !v)}>
+              {healthHelpOpen ? '收起分级说明' : '分级说明'}
+            </button>
           </div>
           {healthHelpOpen && <div className="kb-health-legend" role="note">
             <span><strong>A级（信息完整）</strong>：发布/实施日期与效力状态完整、无异常切片，可直接作为问答依据。</span>
-            <span><strong>B级（元数据待补）</strong>：缺少日期、日期顺序异常或状态为“页面未明示”，点击胶囊即可筛出并在卡片上查看缺失项、点击「编辑元数据」在线补全。</span>
+            <span><strong>B级（元数据待补）</strong>：缺少日期、日期顺序异常或状态为“页面未明示”，选择 B 级可查看缺失项，点击「补全元数据」在线补全。</span>
             <span><strong>C级（片段待核）</strong>：包含表格或扫描解析异常的隔离切片，核对放行前不会参与问答检索。</span>
           </div>}
-        </div>}
+        </>}
+        <div className="kb-panel catalog-panel" ref={catalogPage.top}>
         <div className="actions library-view-tabs" aria-label="知识库视图">
           <button type="button" className={libraryView === 'documents' ? 'primary' : undefined} aria-pressed={libraryView === 'documents'} onClick={() => switchLibraryView('documents')}>
-            知识目录（按文档查看）
+            知识目录
           </button>
           <button type="button" className={libraryView === 'files' ? 'primary' : undefined} aria-pressed={libraryView === 'files'} onClick={() => switchLibraryView('files')}>
-            原始文件包（上传/发布/版本）
+            原始文件包
           </button>
           <button type="button" className={libraryView === 'gaps' ? 'primary' : undefined} aria-pressed={libraryView === 'gaps'} onClick={() => switchLibraryView('gaps')}>
-            待补书单（高频缺口）{gapsData.counts.open > 0 ? ` · ${gapsData.counts.open}` : ''}
+            待补书单{gapsData.counts.open > 0 ? ` · ${gapsData.counts.open}` : ''}
           </button>
         </div>
         {libraryView !== 'gaps' ? <>
           <div className="library-toolbar">
             <div className="library-list-heading">
-              <h2>{libraryView === 'files' ? '原始文件包' : '知识目录'}</h2>
+              <h2>{libraryView === 'files' ? '文件与版本' : '文档列表'}</h2>
               <span aria-live="polite">{libraryView === 'files' ? `${filteredSources.length} 个文件包` : `${filteredDocuments.length} 份文档`}</span>
             </div>
             <div className="library-filters">
@@ -1738,7 +1837,7 @@ function App({user}: {user: User}) {
             </div>
           </div>
           {libraryView === 'files' && (
-            <p className="view-helper-note">说明：1 个原始文件包（如种子资料包或批量 CSV）可能包含多篇独立标准文档；按单篇文档检索或编辑元数据请切换至「知识目录」。</p>
+            <p className="view-helper-note">一个文件包可包含多份文档。如需编辑单篇文档的元数据，请前往「知识目录」。</p>
           )}
           {(gradeFilter || onlyReviewFilter) && (
             <div className="active-filter-banner" role="status">
@@ -1800,28 +1899,19 @@ function App({user}: {user: User}) {
             <p>{gradeFilter === 'C' && health?.by_grade.C === 0 ? '全部已入库文档均无待核对切片。可点击下方按钮查看全部文档或切换至 B 级查看待补元数据文档。' : '可调整健康分级、分类、状态或清空筛选条件后重试。'}</p>
             {(filter || categoryFilter || statusFilter || gradeFilter || onlyReviewFilter) && <button type="button" onClick={() => {setFilter(''); setCategoryFilter(''); setStatusFilter(''); setGradeFilter(''); setOnlyReviewFilter(false)}}>清空全部筛选</button>}
           </div>}
-          {filteredDocuments.map(item => <article className={'source doc-card' + (item.health_grade === 'B' ? ' doc-grade-b' : item.health_grade === 'C' ? ' doc-grade-c' : '')} key={item.id}>
-            <div className="doc-card-main">
-              <div className="doc-card-heading">
-                <strong>{item.title}</strong>
-                <div className="resource-badges">
-                  {item.health_grade && (
-                    <span className={'doc-grade-badge grade-' + item.health_grade.toLowerCase()}>
-                      {item.health_grade === 'A' ? 'A级完整' : item.health_grade === 'B' ? 'B级元数据待补' : 'C级片段待核'}
-                    </span>
-                  )}
-                  <span>{item.category_group}</span>
-                  {item.authority_level && <span>{item.authority_level}</span>}
-                  <span data-doc-status={item.status_as_of ?? item.status} title={`来源状态：${item.status}`}>{item.status_as_of ?? item.status}</span>
-                  <span data-state={item.publication}>入库状态：{publicationLabels[item.publication] ?? item.publication}</span>
-                </div>
-              </div>
+          {filteredDocuments.length > 0 && <table className="kb-table document-table">
+          <thead><tr><th>文档名称与编号</th><th>分类</th><th>效力与发布状态</th><th>资料分级</th><th>操作</th></tr></thead>
+          <tbody>{filteredDocuments.slice(catalogPage.start, catalogPage.end).map(item => <tr key={item.id}>
+            <td>
+              <strong>{item.title}</strong>
+              {item.standard_no && !item.title.includes(item.standard_no) && <small>{item.standard_no}</small>}
               {item.health_issues && item.health_issues.length > 0 && (
                 <p className={'doc-health-issue grade-' + (item.health_grade || 'B').toLowerCase()}>
                   <strong>{item.health_grade === 'C' ? '待核对问题：' : '缺失/待补元数据：'}</strong>
                   {item.health_issues.join('；')}
                 </p>
               )}
+              <details className="doc-info"><summary>文档信息与来源</summary>
               <p className="doc-meta-line">
                 {[
                   item.standard_no && `文号：${item.standard_no}`,
@@ -1835,17 +1925,24 @@ function App({user}: {user: User}) {
               {item.scope_text && <p className="doc-scope-line">适用范围：{item.scope_text}</p>}
               <small>所属资料包 {item.filename}{typeof item.chunks === 'number' ? ` · ${item.chunks} 条切片` : ''}</small>
               <OriginDetails {...item} />
+              </details>
               {item.data_issue && <p className="task-error">{item.data_issue}</p>}
               {item.review_chunks > 0 && <p className="task-error">{item.review_chunks} 个片段待核对{item.review_reasons?.length ? ` · ${item.review_reasons.join('；')}` : ''}</p>}
-            </div>
-            <div className="actions">
+            </td>
+            <td data-label="分类">{item.category_group}<small>{item.authority_level}</small></td>
+            <td data-label="状态"><div className="resource-badges">
+              <span data-doc-status={item.status_as_of ?? item.status} title={`来源状态：${item.status}`}>{item.status_as_of ?? item.status}</span>
+              <span data-state={item.publication}>{publicationLabels[item.publication] ?? item.publication}</span>
+            </div></td>
+            <td data-label="资料分级">{item.health_grade ? <span className={'doc-grade-badge grade-' + item.health_grade.toLowerCase()}>{gradeLabels[item.health_grade]}</span> : '—'}</td>
+            <td><div className="actions">
               {managing && item.review_chunks > 0 && <button type="button" className="review-button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: true})}>核对片段（{item.review_chunks}）</button>}
               {managing && <button type="button" className={item.health_grade === 'B' ? 'metadata-fix-button' : undefined} onClick={() => setEditingDoc(item)}>{item.health_grade === 'B' ? '补全元数据' : '编辑元数据'}</button>}
               {managing && item.review_chunks === 0 && <button type="button" onClick={() => setReviewTarget({kind: 'document', id: item.id, title: item.title, onlyReview: false})}>查看切片</button>}
               {item.file_uri && /^https?:\/\//i.test(item.file_uri) && <a href={item.file_uri} target="_blank" rel="noreferrer">查看来源</a>}
               <button type="button" onClick={() => {setDetailId(item.source_id); setEditing(undefined)}}>所属资料包</button>
-            </div>
-          </article>)}
+            </div></td>
+          </tr>)}</tbody></table>}
         </>}
         {libraryView === 'gaps' && <>
           <div className="gap-summary-bar" aria-label="待补书单汇总">
@@ -1861,7 +1958,7 @@ function App({user}: {user: User}) {
               {(gapStatusFilter || gapFilter) && <button type="button" onClick={() => {setGapStatusFilter(''); setGapFilter('')}}>清空筛选</button>}
             </div>
           ) : (
-            filteredGaps.map(item => {
+            filteredGaps.slice(catalogPage.start, catalogPage.end).map(item => {
               const rowBusy = gapBusyId === item.id
               return <article className="source doc-card gap-card" key={item.id}>
                 <div className="doc-card-main">
@@ -1883,7 +1980,7 @@ function App({user}: {user: User}) {
                   </> : (
                     <button type="button" disabled={rowBusy} onClick={() => void updateGapStatus(item, 'open')}>重新打开</button>
                   )}
-                  {user.role === 'admin' && <button type="button" disabled={rowBusy} onClick={() => void deleteGapItem(item)}>删除</button>}
+                  {user.role === 'admin' && <button type="button" disabled={rowBusy} className="remove-item" onClick={() => void deleteGapItem(item)}>删除</button>}
                 </div>
               </article>
             })
@@ -1891,7 +1988,7 @@ function App({user}: {user: User}) {
         </>}
         {libraryView === 'files' && sources.length === 0 && <p className="library-empty">暂未导入资料。</p>}
         {libraryView === 'files' && sources.length > 0 && filteredSources.length === 0 && <div className="library-empty"><strong>未找到匹配的文件</strong><p>试试其他文件名或分类，或清空筛选查看全部资料。</p><button onClick={() => {setFilter(''); setCategoryFilter(''); setOnlyReviewFilter(false)}}>清空筛选</button></div>}
-        {libraryView === 'files' && filteredSources.map(source => <article className="source" key={source.id}>
+        {libraryView === 'files' && filteredSources.slice(catalogPage.start, catalogPage.end).map(source => <article className="source" key={source.id}>
           <div>
             <strong>{source.filename}</strong>
             <p>{source.category} · {{draft:'草稿',published:'已发布',disabled:'已停用'}[source.publication]} · {source.description}</p>
@@ -1907,11 +2004,13 @@ function App({user}: {user: User}) {
             {managing && !['foodmate', 'managed_bundle', 'collection'].includes(source.source_type) && !sources.some(s => s.replaces_id === source.id) && <label className="file-button">上传新版本<input type="file" accept=".pdf,.docx,.xlsx,.csv" disabled={uploading} onChange={event => {void upload(Array.from(event.target.files ?? []), '/sources/'+source.id+'/replacement'); event.target.value = ''}}/></label>}
             {managing && <button onClick={() => {setEditing({...source}); setDetailId(undefined)}}>编辑与发布</button>}
             {managing && source.parse_status === 'failed' && <button onClick={() => void changeSource('/sources/' + source.id + '/retry', {method: 'POST'})}>重试</button>}
-            {managing && <button disabled={source.parse_status === 'processing'} onClick={() => {
+            {managing && <button className="remove-item" disabled={source.parse_status === 'processing'} onClick={() => {
               if (window.confirm('删除该文件及其检索索引？')) void changeSource('/sources/' + source.id, {method: 'DELETE'})
             }}>删除</button>}
           </div>
         </article>)}
+        {catalogPage.controls}
+        </div>
       </section>}
       </div>
     </main>
@@ -2091,24 +2190,7 @@ function App({user}: {user: User}) {
               type="button"
               className={'primary' + (detailIsAdvisory ? ' advisory-ask-primary' : '')}
               disabled={busy}
-              onClick={() =>
-                askFromWarningAlert({
-                  id: warningDetail.id,
-                  title: warningDetail.title,
-                  alertTier: detailTier,
-                  advisoryReason: detailAdvisoryReason,
-                  food: warningDetail.payload.food,
-                  region: warningDetail.payload.region,
-                  company: warningDetail.payload.company,
-                  batch: warningDetail.payload.batch,
-                  factor: warningDetail.payload.factor,
-                  summary: warningDetail.payload.summary,
-                  evidence: warningDetail.payload.evidence,
-                  seasoning: warningDetail.payload.seasoning,
-                  kbBasis: warningDetail.payload.kbBasis,
-                  kbReferences: warningDetail.payload.kbReferences,
-                })
-              }
+              onClick={() => askAboutItem(warningDetail)}
             >
               {detailIsAdvisory ? '围绕此线索向问答系统提问' : '围绕此事件向问答系统提问'}
             </button>

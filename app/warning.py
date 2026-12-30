@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
+from .qa_scope import case_matches
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -188,6 +189,8 @@ def fetch_recent_warning_alerts(
         item_text = " ".join(str(part or "") for part in item_parts).strip()
         context_text = f"{item.get('title') or ''} {item_text}".strip()
 
+        if not case_matches(question or "", f"{payload.get('region') or ''} {context_text}"):
+            continue
         has_case_signal = bool(_CASE_SIGNAL_RE.search(context_text))
         raw_seasoning_flag = payload.get("seasoning")
         if isinstance(raw_seasoning_flag, bool):

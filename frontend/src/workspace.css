@@ -1,0 +1,328 @@
+/* Shared workspace shell. Use the embedded warning console's content width and palette. */
+:root {
+  --page: #f5f8f6;
+  --border: #dee7e1;
+  --border-strong: #ccdcd2;
+  --muted: #61746b;
+  --shadow-panel: 0 2px 5px #163e3305;
+}
+.layout > main {min-width: 0}
+.layout .sidebar {
+  background: #183c33;
+  color: #e3eee8;
+  border: 0;
+  gap: 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #55796d transparent;
+}
+.sidebar .sidebar-heading {align-items: center; min-height: 43px}
+.sidebar-heading .brand {gap: 10px}
+.sidebar-heading .brand > div {font-size: 13px; font-weight: 600; letter-spacing: .03em}
+.sidebar .brand-logo {width: 35px; height: 35px; box-shadow: 0 0 0 1px #ffffff26; border-radius: 10px}
+.sidebar .sidebar-toggle {color: #b5cdc2}
+.sidebar .sidebar-nav {gap: 5px}
+.sidebar .sidebar-nav button {font-weight: 500; color: #d2e4db; padding-block: 12px; gap: 12px}
+.sidebar .sidebar-nav button:hover:not(:disabled), .sidebar .sidebar-toggle:hover {background: #ffffff12}
+.sidebar .sidebar-nav button[aria-current="page"] {background: #316353; color: white; font-weight: 600}
+.sidebar .sidebar-nav button[aria-current="page"]::before {display: none}
+.sidebar .model {
+  padding: 16px 8px 4px;
+  border-top: 1px solid #ffffff19;
+  font-size: 13px;
+  color: #c3d8cd;
+}
+.sidebar .dot {width: 7px; height: 7px; margin-right: 8px}
+.sidebar .dot.ready {box-shadow: 0 0 0 4px #7ccba016}
+.workspace-header {
+  min-height: 66px;
+  padding: 8px 32px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+}
+.workspace-title {gap: 10px; font-size: 14px; font-weight: 400; letter-spacing: 0}
+.workspace-title::before {display: none}
+.workspace-title span {display: flex; align-items: center; gap: 12px; color: var(--muted)}
+.workspace-title span::after {content: ''; width: 6px; height: 6px; border: solid #9aaea3; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg)}
+.workspace-title strong {font-weight: 600}
+.workspace-header .account-trigger {font-size: 14px}
+.workspace-header .account-trigger:is(:hover,[aria-expanded="true"]):not(:disabled) {background: #f3f7f4}
+.workspace-header .account-avatar {background: #e5f2ea; color: #16634c; border-radius: 50%}
+.workspace-header .account-dropdown {box-shadow: 0 12px 36px #143a2c19}
+.unified-admin .warning-frame {display: block; min-width: 0; border: 0}
+.unified-admin-tabs svg {flex: none}
+main > .unified-admin-tabs {padding: 8px 20px; gap: 8px}
+main > .unified-admin-tabs .unified-admin-group {background: transparent; box-shadow: none; border: none}
+@media (min-width: 761px) {
+  .layout .sidebar:not(.sidebar-collapsed) {
+    background-image: url('./contours.svg'), linear-gradient(160deg,#193d34 15%,#12372f 76%,#10342e);
+    background-repeat: no-repeat;
+    background-position: center bottom;
+    background-size: 100% auto, cover;
+  }
+  .sidebar .unified-admin-tabs {
+    display: block;
+    border: 0;
+    padding: 14px 0 0;
+    border-top: 1px solid #ffffff1c;
+    background: transparent;
+  }
+  .sidebar .unified-admin-group {
+    padding: 0;
+    margin: 2px 0;
+    display: block;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .sidebar .unified-admin-group button {
+    width: 100%; min-height: 38px;
+    text-align: left; font-size: 14px;
+    font-weight: 500; color: #c4d7cf; background: transparent;
+  }
+  .sidebar .unified-admin-group .admin-group-toggle[aria-expanded] {background: transparent; padding: 10px 13px; gap: 12px}
+  .sidebar .admin-group-toggle span {margin-left: auto; color: #96b5a8; font-size: 12px}
+  .sidebar .admin-group-links:not([hidden]) {
+    display: grid;
+    margin: 2px 0 10px 22px;
+    padding-left: 10px;
+    border-left: 1px solid #ffffff21;
+    gap: 2px;
+  }
+  .sidebar .admin-group-links button {font-size: 13px; color: #b6cdc1; padding: 8px 10px; min-height: 35px}
+  .sidebar .unified-admin-group .admin-group-toggle[aria-expanded]:hover,
+  .sidebar .unified-admin-group button:hover:not(:disabled) {background: #ffffff0e; color: white}
+  .sidebar .is-active-group .admin-group-toggle {color: white}
+  .sidebar .admin-group-links button[aria-current] {background: #ffffff15; color: #b5f2d5; font-weight: 600}
+}
+.unified-admin {min-width: 0; container-type: inline-size}
+.unified-admin > .library {
+  flex: 1; min-height: 0; min-width: 0;
+  padding: 34px max(32px, (100% - 1252px) / 2) 54px;
+  font-size: 14px;
+  line-height: 1.6;
+  scrollbar-gutter: stable;
+}
+.unified-admin .library h1 {font-size: 24px; font-weight: 650; color: var(--ink); margin: 0; line-height: 1.4}
+.unified-admin .library h1 + p {margin: 6px 0 20px; font-size: 13px}
+.unified-admin .library .resource-panel {margin-bottom: 20px}
+.unified-admin .library .resource-panel-head, .unified-admin .library .resource-panel-footer {background: white}
+.unified-admin .library .resource-panel-head h2 {font-size: 17px}
+.kb-heading, .kb-tools, .grade-notes, .kb-tools :is(button,.file-button), .sync-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.kb-heading {justify-content: space-between; margin-bottom: 22px; gap: 14px; flex-wrap: wrap}
+.unified-admin .kb-heading h1 + p {margin-bottom: 0}
+.kb-tools {flex-wrap: wrap}
+.kb-tools :is(button,.file-button) {
+  min-height: 38px; padding: 7px 14px; gap: 7px;
+  font-size: 13px; font-weight: 550; border-radius: 8px;
+}
+.kb-tools .primary {border-color: var(--green)}
+.file-button:focus-within {outline: 2px solid var(--focus); outline-offset: 3px}
+.sync-note {font-size: 12px; color: var(--muted); margin-right: 10px; gap: 7px}
+.sync-note::before, .state-mark::before {content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor}
+.sync-note::before {background: #389968; box-shadow: 0 0 0 3px #dcefe4}
+.stat-grid {display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 16px}
+.stat-grid > *, .kb-panel {
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-panel);
+}
+.stat-grid > * {
+  min-height: 99px; padding: 16px 20px; display: flex;
+  gap: 16px; align-items: center; text-align: left; min-width: 0;
+}
+.stat-grid > button:hover:not(:disabled) {background: #fbfefc; border-color: #9cbea9}
+.stat-grid > button[aria-pressed="true"] {border-color: #3c866b; box-shadow: inset 0 0 0 1px #3c866b; background: #f4fbf6}
+.stat-symbol {display: grid; place-items: center; height: 42px; width: 42px; border-radius: 12px; flex: none}
+.stat-symbol svg {width: 21px; height: 21px}
+.stat-symbol.books, .stat-symbol.processing, .state-mark.processing {color: #3963a1; background: #edf3fd}
+.stat-symbol.pending, .state-mark.pending {color: #99600d; background: #fff4dc}
+.stat-symbol.ok, .state-mark.ok {color: #19714e; background: #e6f5ec}
+.stat-symbol.failed, .state-mark.failed {color: #ae433a; background: #ffefea}
+.stat-value {display: grid; gap: 3px; color: var(--muted); font-size: 13px}
+.stat-value strong {font-size: 25px; line-height: 1.2; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums}
+.grade-notes {justify-content: flex-end; margin: 10px 0 14px; font-size: 12px; color: var(--muted); flex-wrap: wrap}
+.grade-notes button, .kb-table .actions :is(a,button), .kb-panel > .source .actions :is(a,button,.file-button) {
+  background: transparent; border: 0; padding: 4px 0; font-size: 13px;
+  line-height: 1.5; color: var(--green); text-decoration: none; font-weight: 500;
+}
+.grade-notes button:hover:not(:disabled), .kb-panel .actions:not(.library-view-tabs) :is(button,a,.file-button):hover:not(:disabled) {background: transparent; text-decoration: underline}
+.kb-health-legend {margin-bottom: 16px; background: #fff}
+.kb-panel {padding: 22px 24px; margin: 0 0 20px; min-width: 0}
+.stat-grid + .kb-panel {margin-top: 22px}
+.kb-panel .library-toolbar {margin: 0 0 18px; gap: 10px 24px; flex-wrap: wrap}
+.kb-panel .library-list-heading {gap: 10px}
+.kb-panel .library-list-heading h2 {font-size: 17px; font-weight: 600}
+.kb-panel .library-list-heading > span {font-size: 12px; padding: 3px 8px}
+.kb-panel .library-filters {gap: 8px; flex-wrap: wrap; flex: 1 1 auto}
+.kb-panel .library-search {width: min(270px, 100%); height: 37px; border-radius: 8px}
+.kb-panel .library-search input {padding: 6px 0; font-size: 13px}
+.kb-panel :is(.library-category,.review-filter-toggle) {min-height: 37px; padding: 7px 10px; font-size: 13px; border-radius: 8px}
+.kb-panel .library-category {min-width: 116px; max-width: min(195px,100%)}
+.kb-panel .library-view-tabs {
+  gap: 4px; display: inline-flex; background: #eff4f0; padding: 4px;
+  border-radius: 9px; margin-bottom: 18px; max-width: 100%;
+}
+.kb-panel .library-view-tabs button {
+  padding: 7px 14px; border-radius: 6px; color: #586e61; background: transparent; border: 0; font-size: 13px;
+}
+.kb-panel .library-view-tabs button[aria-pressed="true"] {background: white; color: var(--green); font-weight: 600; box-shadow: 0 1px 4px #163e331a}
+.kb-panel .library-view-tabs button:hover:not(:disabled) {color: var(--green)}
+.kb-table {width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; font-size: 13px}
+.kb-table th, .audit-table table th {color: #53695c; font-weight: 500; background: #f3f7f3; font-size: 12px; padding: 12px 14px}
+.kb-table th:first-child {border-radius: 7px 0 0 7px}
+.kb-table th:last-child {border-radius: 0 7px 7px 0}
+.kb-table th:first-child {width: 33%}
+.kb-table th:nth-child(2) {width: 16%}
+.kb-table th:nth-child(3) {width: 15%}
+.kb-table th:nth-child(4) {width: 15%}
+.kb-table td {
+  line-height: 1.65; padding: 17px 14px; vertical-align: top;
+  overflow-wrap: anywhere; color: #51675b; font-variant-numeric: tabular-nums;
+}
+.kb-table tbody tr + tr {border-top: 1px solid #e8eee9}
+.kb-table tbody tr:hover {background: #fafdfa}
+.kb-table td strong {font-weight: 600; color: #223f35; font-size: 14px}
+.kb-table td small, .kb-table td p {display: block; margin: 4px 0 0; font-size: 12px}
+.kb-table td .task-error, .kb-panel > .source .actions button.remove-item {color: #a44334}
+.kb-table .file-cell {display: flex; gap: 10px}
+.file-cell svg {flex: none; margin-top: 2px; color: #548775}
+.kb-table .actions, .kb-panel > .source .actions {gap: 3px 14px}
+.kb-table .actions > * {white-space: nowrap}
+.kb-table .actions .review-button {color: #9b4934}
+.kb-table .actions .metadata-fix-button {color: #95620f}
+.kb-table .resource-badges {gap: 5px; align-items: flex-start}
+.kb-table .resource-badges span,.kb-table .doc-grade-badge,.state-mark {
+  font-weight: 500; font-size: 12px; padding: 3px 8px; line-height: 1.5;
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 6px;
+}
+.doc-info {margin-top: 5px; font-size: 12px}
+.doc-info summary {cursor: pointer; color: var(--green); width: fit-content}
+.doc-info[open] {padding: 9px; border-radius: 6px; background: var(--page)}
+.doc-info .doc-scope-line {display: block; padding: 0; background: transparent}
+.kb-panel > .source {
+  margin: 0; padding: 18px 4px; border: 0; border-top: 1px solid var(--border);
+  font-size: 13px; border-radius: 0; display: flex;
+  justify-content: space-between; gap: 15px; align-items: flex-start;
+}
+.kb-panel > .source .actions {max-width: 36%; justify-content: flex-end}
+.kb-panel > .source > div:first-child {min-width: 0}
+.kb-panel > .source strong {font-weight: 600; font-size: 14px}
+.kb-panel .library-empty {background: #f8faf8; font-size: 13px; padding: 42px 16px}
+/* Account, help and chat retain the same hierarchy and controls. */
+.login {background: #edf4ef}
+.login-card {padding: 38px; border-radius: 18px; box-shadow: 0 16px 64px #193d3010}
+.login-card h1 {font-size: 21px; letter-spacing: .01em}
+.login-card :is(p,label) {font-size: 14px}
+.login-card .primary {min-height: 44px}
+@container (max-width: 1050px) {
+  .unified-admin > .library {padding: 24px 20px 36px}
+  .stat-grid {gap: 10px}
+  .stat-grid > * {gap: 10px; padding: 12px; min-height: 88px}
+  .stat-symbol {width: 34px; height: 34px; border-radius: 9px}
+  .stat-value {font-size: 12px}
+  .stat-value strong {font-size: 22px}
+  .kb-panel {padding: 18px 16px}
+  .kb-table :is(th,td) {padding-inline: 8px}
+  .kb-panel .library-filters {justify-content: flex-end}
+  .catalog-panel .library-filters {justify-content: flex-start}
+  .kb-panel .library-toolbar {justify-content: space-between}
+  .catalog-panel .library-filters {flex-basis: 100%}
+  .kb-panel .library-search {flex: 1 1 200px; max-width: 320px}
+  .kb-table .doc-grade-badge {padding-inline: 5px}
+}
+@container (max-width: 705px) {
+  .stat-grid {grid-template-columns: repeat(2,minmax(0,1fr))}
+  .kb-table,.kb-table tbody,.kb-table tr,.kb-table td {display: block; width: 100%}
+  .kb-table thead {position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%)}
+  .kb-table tr {padding: 12px 0}
+  .kb-table td {padding: 3px 0}
+  .kb-table td[data-label] {display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap}
+  .kb-table td[data-label]::before {content: attr(data-label); font-size: 12px; color: var(--muted); min-width: 70px}
+  .kb-table tbody {border-top: 1px solid var(--border)}
+  .kb-panel > .source {flex-direction: column; gap: 5px}
+  .kb-panel > .source .actions {max-width: 100%; justify-content: flex-start}
+  .kb-heading {align-items: flex-start; flex-direction: column}
+  .kb-panel .library-toolbar {align-items: flex-start; flex-direction: column; margin-bottom: 12px}
+  .kb-panel .library-filters {flex: none; width: 100%}
+  .kb-panel .library-search {max-width: none}
+}
+@container (max-width: 540px) {
+  .unified-admin > .library {padding: 18px 12px 32px; scrollbar-gutter: auto}
+  .unified-admin .library h1 {font-size: 21px}
+  .stat-grid > * {gap: 6px; padding: 10px 8px; min-height: 74px}
+  .stat-symbol {width: 26px; height: 30px; border-radius: 7px}
+  .stat-symbol svg {width: 17px; height: 17px}
+  .stat-value strong {font-size: 20px}
+  .kb-tools {gap: 6px}
+  .kb-tools :is(button,.file-button) {padding: 7px 9px; font-size: 12px}
+  .kb-panel {padding: 14px 12px}
+  .kb-panel .library-search {flex-basis: 100%; order: -1}
+  .kb-panel .library-category {min-width: 90px; padding-inline: 5px; font-size: 12px}
+  .kb-panel .review-filter-toggle {font-size: 12px; padding-inline: 6px}
+  .kb-panel .library-view-tabs button {font-size: 12px; padding: 6px}
+  .grade-notes {justify-content: flex-start; gap: 6px}
+}
+@media(max-width: 760px) {
+  .layout .sidebar {gap: 6px; flex: none; max-height: 40dvh}
+  .sidebar .sidebar-heading {min-height: 38px; flex: 1 0 auto}
+  .sidebar .model {display: none}
+  .sidebar .sidebar-nav {gap: 2px}
+  .sidebar .sidebar-nav button {font-size: 13px; gap: 5px; padding: 9px 8px}
+  .workspace-header {min-height: 52px; padding: 5px 12px}
+  .workspace-title span:first-child {display: none}
+  .unified-admin-tabs, main > .unified-admin-tabs {
+    display: flex; width: 100%; flex-wrap: nowrap; gap: 6px; overflow-x: auto;
+    padding: 4px; border: 0; border-radius: 8px; align-items: center; scrollbar-width: thin;
+  }
+  .unified-admin-group {flex: none; flex-wrap: nowrap; padding: 0; border: none; box-shadow: none}
+  .unified-admin-group button {font-size: 12px; padding: 7px; white-space: nowrap}
+  .unified-admin-group svg {display: none}
+  .unified-admin-group.is-expanded {box-shadow: none}
+  .unified-admin-tabs, main > .unified-admin-tabs {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    gap: 3px;
+    overflow-x: visible;
+  }
+  .unified-admin-tabs .unified-admin-group {display: contents}
+  .unified-admin-group .admin-group-toggle {grid-row: 1; justify-content: center; width: 100%; gap: 5px}
+  .unified-admin-group .admin-group-links:not([hidden]) {
+    grid-column: 1 / -1; grid-row: 2; width: 100%; justify-content: space-evenly; padding: 0; border: 0; margin: 0;
+  }
+  .admin-group-links button {font-size: 12px; padding: 7px 4px}
+  .unified-admin-group .admin-group-links {gap: 0}
+  .login-card {padding: 24px}
+}
+@media(max-width: 360px) {
+  .sidebar:not(.sidebar-collapsed) .sidebar-nav svg {display:none}
+}
+
+.record-pages {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px;
+  padding-top: 16px; border-top: 1px solid var(--border); font-size: 13px;
+}
+.record-pages span {margin-right: auto; color: var(--muted)}
+.record-pages :is(select,button) {
+  padding: 6px 10px; border-radius: 7px; border: 1px solid var(--border);
+  background: #fff; color: var(--green); cursor: pointer;
+}
+.record-pages button:disabled {cursor: default}
+.kb-panel {scroll-margin-top: 12px}
+@container (min-width: 706px) and (max-width: 1050px) {
+  .kb-table th:nth-child(4) {width: 18%}
+  .kb-table th:nth-child(2) {width: 14%}
+  .kb-table th:first-child {width: 31%}
+  .kb-table .state-mark {padding-inline: 5px; font-size: 11px}
+}
+@container (max-width: 540px) {
+  .record-pages {justify-content: space-between; font-size: 12px}
+  .record-pages span {width: 100%}
+  .record-pages :is(select,button) {padding: 6px}
+  .catalog-panel .library-category {min-width: 0; flex: 1 1 80px; width: 0}
+}

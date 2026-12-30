@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 235 255" fill="none">
+  <defs>
+    <linearGradient id="fade" x2="0" y2="1">
+      <stop stop-color="#91cbae" stop-opacity=".02"/>
+      <stop offset=".52" stop-color="#91cbae" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#91cbae" stop-opacity=".03"/>
+    </linearGradient>
+  </defs>
+  <g stroke="url(#fade)" stroke-width=".8">
+    <path d="M-12 32 C65 -16, 106 128, 251 65"/>
+    <path d="M-12 38 C65 -7, 106 133, 251 72"/>
+    <path d="M-12 44 C65 2, 106 138, 251 79"/>
+    <path d="M-12 50 C65 11, 106 143, 251 86"/>
+    <path d="M-12 56 C65 20, 106 148, 251 93"/>
+    <path d="M-12 62 C65 29, 106 153, 251 100"/>
+    <path d="M-12 68 C65 38, 106 158, 251 107"/>
+    <path d="M-12 74 C65 47, 106 163, 251 114"/>
+    <path d="M-12 80 C65 56, 106 168, 251 121"/>
+    <path d="M-12 86 C65 65, 106 173, 251 128"/>
+    <path d="M-12 92 C65 74, 106 178, 251 135"/>
+    <path d="M-12 98 C65 83, 106 183, 251 142"/>
+    <path d="M-12 104 C65 92, 106 188, 251 149"/>
+    <path d="M-12 110 C65 101, 106 193, 251 156"/>
+    <path d="M-12 116 C65 110, 106 198, 251 163"/>
+    <path d="M-12 122 C65 119, 106 203, 251 170"/>
+    <path d="M-12 128 C65 128, 106 208, 251 177"/>
+    <path d="M-12 134 C65 137, 106 213, 251 184"/>
+  </g>
+</svg>

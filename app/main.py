@@ -7,6 +7,8 @@ import re
 import secrets
 import unicodedata
 from .auth import hash_password, verify_password, token_hash
+from .qa_scope import alert_fields, chat_title, public_answer
+from .core_standards import lookup_limits
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -1791,7 +1793,19 @@ def chats(request: Request, q: str = "", page: int = 1, size: int = 10):
     if page < 1 or not 1 <= size <= 50 or len(q) > 200:
         raise HTTPException(400, "查询参数无效。")
     with db() as conn:
-        return conn.execute("SELECT * FROM chat_session WHERE user_id=%s AND strpos(lower(title),lower(%s))>0 ORDER BY updated_at DESC,id LIMIT %s OFFSET %s", (request.state.user["id"], q.strip(), size, (page-1)*size)).fetchall()
+        rows = conn.execute("SELECT * FROM chat_session WHERE user_id=%s AND strpos(lower(title),lower(%s))>0 ORDER BY updated_at DESC,id LIMIT %s OFFSET %s", (request.state.user["id"], q.strip(), size, (page-1)*size)).fetchall()
+        # Display old auto-titles without rewriting stored or manually renamed sessions.
+        legacy = {row["id"]: row for row in rows if row["title"].startswith(
+            ("请结合我国现行食品安全法律法规", "以下为黄色参考提醒"))}
+        if legacy:
+            for first in conn.execute(
+                """SELECT DISTINCT ON (session_id) session_id, content FROM chat_message
+                   WHERE session_id=ANY(%s) AND role='user' ORDER BY session_id,id""", (list(legacy),)
+            ).fetchall():
+                row = legacy[first["session_id"]]
+                if row["title"] == first["content"][:24]:
+                    row["title"] = chat_title(first["content"])
+        return rows
 
 class ChatTitle(BaseModel):
     title: str = Field(min_length=1, max_length=100)
@@ -1813,11 +1827,21 @@ def new_chat(request: Request):
 @app.get("/api/chats/{session_id}")
 def history(session_id: UUID):
     with db() as conn:
-        return conn.execute(
+        rows = conn.execute(
             """SELECT id, role, content, citations, fallback_eligible, web_fallback
                FROM chat_message WHERE session_id=%s ORDER BY id""",
             (session_id,),
         ).fetchall()
+        linked = False
+        for row in rows:
+            if row["role"] == "user":
+                linked = bool(alert_fields(row["content"]))
+            elif linked and row["role"] == "assistant":
+                row["content"] = public_answer(row["content"], len(row["citations"] or []))
+                web = row.get("web_fallback")
+                if isinstance(web, dict) and web.get("summary"):
+                    web["summary"] = public_answer(web["summary"], 0)
+        return rows
 
 
 def remove_chat(session_id):
@@ -1922,10 +1946,9 @@ def should_offer_web_fallback(
 
 def build_gap_payload(question: str, context_state: dict | None = None) -> tuple[str, str | None, str | None]:
     # The warning form includes a multi-product bulletin and generic examples after the case fields.
-    food = re.search(r"(?m)^- (?:涉事食品|涉及原料/品类)：([^\r\n]+)", question)
-    factor = re.search(r"(?m)^- (?:风险因素|风险线索)：([^\r\n]+)", question)
-    if food and factor:
-        question = f"{food[1]} {factor[1]}"
+    alert = alert_fields(question)
+    if alert:
+        question = " ".join(alert[:2]).strip()
     sanitized = sanitize_web_query(question, expand_terms=False)
     std = sanitized["standards"][0] if sanitized["standards"] else None
     topic = "、".join(sanitized["foods"][:3]) if sanitized["foods"] else None
@@ -2061,7 +2084,7 @@ def save_turn(
     with db() as conn, conn.transaction():
         conn.execute(
             "UPDATE chat_session SET title=CASE WHEN title='新对话' THEN %s ELSE title END,updated_at=now() WHERE id=%s",
-            (question[:24], session_id),
+            (chat_title(question), session_id),
         )
         user_row = conn.execute(
             "INSERT INTO chat_message (session_id,role,content,citations) VALUES (%s,'user',%s,'[]') RETURNING id",
@@ -2163,6 +2186,9 @@ def _persist_auto_web_fallback(
 @app.post("/api/chats/{session_id}/ask")
 async def ask(session_id: UUID, request: Question, http_request: Request):
     question = request.question.strip()
+    alert = alert_fields(question)
+    if alert:
+        question = re.sub(r"(?m)^[ \t-]*(?:事件摘要|事件标题|线索标题|原文证据摘录)[：:].*(?:\n|$)", "", question)
     user_info = getattr(http_request.state, "user", None) or {}
     check_citations = requires_standard_evidence(question)
     multi_standard = len(standard_references(question)) > 1
@@ -2222,8 +2248,12 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                 search, session_id, question, as_of, as_of < today, (key, base_url, model) if key else None
             )
 
-            if inventory is not None:
-                answer = format_catalog_inventory_answer(inventory, as_of, date_source)
+            limits = lookup_limits(question, as_of, context_state or {}) if as_of == today and not alert else None
+            if inventory is not None or limits:
+                if limits:
+                    answer, citations = limits
+                else:
+                    answer = format_catalog_inventory_answer(inventory, as_of, date_source)
                 fb_eligible = not citations
                 saved = await asyncio.to_thread(
                     save_turn,
@@ -2239,7 +2269,7 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                 if citations:
                     yield event("citations", citations)
                 yield event("text", answer)
-                yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="catalog_inventory"))
+                yield event("meta", _build_meta_event_payload(question, saved, fallback_eligible=fb_eligible, intent="standard_lookup" if limits else "catalog_inventory"))
                 if fb_eligible and auto_web_fallback():
                     auto_result = await asyncio.to_thread(
                         _persist_auto_web_fallback,
@@ -2414,6 +2444,7 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                 multi_standard=multi_standard,
                 external_case_has_results=bool(external_case_status and external_case_status.get("has_results")),
             )
+            system_content += "\n用通俗中文描述资料是否充足，不输出内部字段名。没有可引用资料时不写数字角标。"
             messages = [
                 {"role": "system", "content": system_content},
                 {"role": "user", "content": json.dumps(user_prompt_obj, ensure_ascii=False)},
@@ -2438,12 +2469,16 @@ async def ask(session_id: UUID, request: Question, http_request: Request):
                         token = choices[0].get("delta", {}).get("content") if choices else None
                         if token:
                             chunks.append(token)
-                            if not enforce_citations:
+                            if not enforce_citations and not (alert or case_lookup):
                                 yield event("text", token)
             if not complete or not chunks:
                 yield event("error", "模型回答不完整，请重试。")
                 return
             answer = "".join(chunks)
+            if alert or case_lookup:
+                answer = public_answer(answer, len(citations)) or NO_STANDARD_EVIDENCE
+                if not enforce_citations:
+                    yield event("text", answer)
             if enforce_citations:
                 if (not has_valid_standard_citations(answer, len(citations))
                         or (measurement_terms and not has_grounded_measurements(answer, evidence, measurement_terms))):

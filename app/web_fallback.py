@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from .ingest import STANDARD, standard_key
+from .qa_scope import alert_fields, case_matches, public_answer
 from .search import (COLLOQUIAL_SYNONYMS, METRIC_TOPIC, PRODUCT_TOPIC,
                      expand_colloquial_terms, is_case_lookup_question)
 
@@ -180,6 +181,11 @@ def _format_standard_display(raw_std: str) -> str:
 def sanitize_web_query(question: str, context_state: dict | None = None, *, expand_terms: bool = True) -> dict:
     """Strip all company/brand/batch/spec/measurement/goods-value details and emit safe generic terms only."""
     raw = (question or "").strip()
+    alert = alert_fields(raw)
+    if alert:
+        raw = " ".join(alert[:2])
+        context_state = None
+        expand_terms = False
     stripped_categories: list[str] = []
 
     # 1) Protect valid standard numbers before scrubbing numbers/names
@@ -243,7 +249,10 @@ def sanitize_web_query(question: str, context_state: dict | None = None, *, expa
             if len(intent_terms) >= 3:
                 break
 
-    parts: list[str] = []
+    parts = [word for word in ("国内", "境内", "抽检", "不合格") if word in scrubbed]
+    if alert:
+        foods = list(dict.fromkeys(PRODUCT_TOPIC.findall(alert[0])))
+        intent_terms = ["食品安全国家标准", "限量"]
     for item in standards_raw[:2] + foods[:2] + metrics[:3] + intent_terms[:2]:
         cleaned_item = item.strip()
         if cleaned_item and cleaned_item not in parts:
@@ -789,6 +798,8 @@ def _search_foodmate_cases(
     blocked_reasons: list[str] = []
 
     for col_url, col_label in columns:
+        if "国内" in sanitized_info["sanitized_query"] and "/yujing/" in col_url:
+            continue
         try:
             resp, err = _safe_get(client, col_url, allowed_domains)
             if err:
@@ -1106,7 +1117,8 @@ def run_web_fallback(
     sanitized_info = sanitize_web_query(question, context_state=context_state)
     sanitized_query = sanitized_info["sanitized_query"]
     fetched_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
-    case_mode = (bool(force_case_mode) or is_case_lookup_question(question)) and not sanitized_info["standards"]
+    alert = alert_fields(question)
+    case_mode = not alert and (bool(force_case_mode) or is_case_lookup_question(question)) and not sanitized_info["standards"]
 
     # Build targeted search terms: prefer exact standard no first, then food topic, then full sanitized query
     search_terms: list[str] = []
@@ -1116,6 +1128,8 @@ def run_web_fallback(
     for food in sanitized_info["foods"]:
         if food not in search_terms:
             search_terms.append(food)
+    if alert:
+        search_terms = [sanitized_query]
     if not search_terms and sanitized_query:
         search_terms.append(sanitized_query)
 
@@ -1161,6 +1175,13 @@ def run_web_fallback(
             continue
         title = (item.get("title") or "").strip()[:180]
         snippet = (item.get("snippet") or "").strip()[:380]
+        source_text = f"{title} {snippet}"
+        if case_mode and not case_matches(sanitized_query, source_text):
+            continue
+        if alert and (not any(food in source_text for food in sanitized_info["foods"])
+                      or (sanitized_info["metrics"] and not any(
+                          metric.split("及其")[0] in source_text for metric in sanitized_info["metrics"]))):
+            continue
         if case_mode and not _case_subject_match_score(f"{title} {snippet}", sanitized_info.get("foods"))[0]:
             continue
         seen_urls.add(url)
@@ -1187,7 +1208,7 @@ def run_web_fallback(
             "sanitized_query": sanitized_query,
             "stripped_categories": sanitized_info["stripped_categories"],
             "allowed_domains": domains,
-            "summary": summary,
+            "summary": public_answer(summary, 0),
             "sources": safe_sources,
             "sources_meta": summarize_web_sources_meta(safe_sources),
             "blocked_reasons": list(dict.fromkeys(blocked_reasons)),

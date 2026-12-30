@@ -30,7 +30,9 @@ h2 {font-size: 1.05rem}
 .login-card > p {margin: 0; line-height: 1.6}
 .brand small {display: block; margin-top: .2rem; font-weight: 400}
 .history {flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: .3rem; margin-top: .65rem}
-.brand-logo {width: 38px; height: 38px; flex: none}
+.brand-logo {width: 32px; height: 32px; flex: none}
+.sidebar-heading .brand {gap: 6px}
+.sidebar-heading .brand > div {font-size: 14px; white-space: nowrap; line-height: 1.45}
 .welcome-logo {display: block; width: 64px; height: 64px; margin-bottom: 1.35rem}
 .history-row {display: flex; align-items: center; min-width: 0; border-radius: .65rem}
 .history-row.selected {background: var(--accent-soft)}
